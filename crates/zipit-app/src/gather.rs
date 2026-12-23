@@ -28,8 +28,22 @@ impl Gathering {
         fs::create_dir_all(folder)?;
         let started = SystemTime::now();
         leave_note(folder, paths)?;
-        let folder = folder.to_path_buf();
-        Ok(try_lock(&folder)?.map(|lock| Self { folder, lock, started }))
+        Self::first(folder, started)
+    }
+
+    fn first(folder: &Path, started: SystemTime) -> io::Result<Option<Self>> {
+        while let Some(lock) = try_lock(folder)? {
+            if !notes(folder).is_empty() {
+                return Ok(Some(Self { folder: folder.to_path_buf(), lock, started }));
+            }
+            // An earlier one has taken the note already and shows the paths.
+            drop(lock);
+            // Somebody may have relied on this one in the meantime.
+            if notes(folder).is_empty() {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     /// Every path, once nobody has left a note for as long as `quiet`. Notes are taken as
@@ -174,6 +188,17 @@ mod tests {
         }
         // Nothing stays behind.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// Windows can hold a process back between leaving its note and opening the lock.
+    #[test]
+    fn a_start_that_was_held_back_opens_no_empty_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = SystemTime::now();
+        leave_note(dir.path(), &paths([1])).unwrap();
+        let first = Gathering::join(dir.path(), &paths([0])).unwrap().unwrap();
+        assert_eq!(first.all(Duration::ZERO), paths([0, 1]));
+        assert!(Gathering::first(dir.path(), started).unwrap().is_none());
     }
 
     #[test]
