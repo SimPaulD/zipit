@@ -34,6 +34,25 @@ pub fn default_folder(archive: &Path) -> PathBuf {
     folder
 }
 
+/// `name (2).zipit`, or the next number that is free.
+pub fn another_name(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default();
+    let numbered = |n: u32| {
+        let mut name = stem.to_owned();
+        name.push(format!(" ({n})"));
+        if let Some(extension) = path.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        path.with_file_name(name)
+    };
+    let mut n = 2;
+    while numbered(n).symlink_metadata().is_ok() {
+        n += 1;
+    }
+    numbered(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +84,16 @@ mod tests {
         assert_eq!(archive(&[Path::new(r"C:\")]), None);
         assert_eq!(archive(&[&dir.path().join("a.zipit")]), None);
         assert_eq!(archive(&[&dir.path().join("b.txt"), &dir.path().join("B.ZIPIT")]), None);
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let (v1, v1_2) = (dir.path().join("My v1.2.zipit"), dir.path().join("My v1.2 (2).zipit"));
+        assert_eq!(another_name(&v1), v1_2);
+        fs::create_dir(&v1_2).unwrap();
+        assert_eq!(another_name(&v1), dir.path().join("My v1.2 (3).zipit"));
+        assert_eq!(another_name(&dir.path().join("plain")), dir.path().join("plain (2)"));
     }
 
     #[test]

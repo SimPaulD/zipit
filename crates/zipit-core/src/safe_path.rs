@@ -105,7 +105,7 @@ impl NameSet {
 }
 
 /// Two names are the same to Windows if this is equal for both.
-pub(crate) fn fold_case(name: &str) -> String {
+pub fn fold_case(name: &str) -> String {
     name.chars()
         .map(|c| match u16::try_from(c) {
             _ if c.is_ascii() => c.to_ascii_uppercase(),

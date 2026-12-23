@@ -1,0 +1,323 @@
+//! What a screen shows for the files the user dropped, chose or opened.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Serialize;
+use zipit_core::format::{Entry, EntryKind, looks_like_archive};
+use zipit_core::names::{another_name, default_archive, default_folder};
+use zipit_core::safe_path::fold_case;
+use zipit_core::scan::{self, ItemKind, ScanItem};
+use zipit_core::words::count;
+use zipit_core::{Archive, Progress};
+
+use crate::words::{Message, explain};
+
+pub enum Screen {
+    Start,
+    Pack(PackView),
+    Open(ArchiveView),
+}
+
+pub struct PackView {
+    pub title: String,
+    pub files: u64,
+    pub bytes: u64,
+    /// How many items can't be packed.
+    pub unreadable: u64,
+    pub paths: Vec<PathBuf>,
+    pub dest: PathBuf,
+}
+
+pub struct ArchiveView {
+    pub title: String,
+    pub archive: Arc<Archive>,
+    pub files: u64,
+    pub bytes: u64,
+    pub dest: PathBuf,
+}
+
+/// One line in the list of an archive's contents.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Row {
+    pub name: String,
+    /// The full name in the archive.
+    pub path: String,
+    pub bytes: u64,
+    pub folder: bool,
+}
+
+/// The list is sent to the page in parts of this size.
+pub const ROWS: usize = 500;
+
+/// An archive on its own is opened, anything else is going to be packed. Reads only the
+/// names and sizes of the files.
+pub fn describe(paths: Vec<PathBuf>, progress: &dyn Progress) -> Result<Screen, Message> {
+    let screen = match &*paths {
+        [] => return Ok(Screen::Start),
+        [path] if is_archive(path) => open(path).map(Screen::Open),
+        _ => describe_pack(paths, progress).map(Screen::Pack),
+    };
+    screen.map_err(|error| explain(&error))
+}
+
+/// Something that is only named like one is opened too, to say what is wrong with it.
+fn is_archive(path: &Path) -> bool {
+    let is_named_so = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zipit"));
+    looks_like_archive(path) || (is_named_so && path.is_file())
+}
+
+fn open(path: &Path) -> zipit_core::Result<ArchiveView> {
+    let archive = Archive::open(path)?;
+    let is_file = |entry: &&Entry| matches!(entry.kind, EntryKind::File { .. });
+    Ok(ArchiveView {
+        title: name(path),
+        files: archive.entries().iter().filter(is_file).count() as u64,
+        bytes: archive.total_size(),
+        dest: default_folder(path),
+        archive: Arc::new(archive),
+    })
+}
+
+fn describe_pack(paths: Vec<PathBuf>, progress: &dyn Progress) -> zipit_core::Result<PackView> {
+    let list = scan::list(&paths, &[], progress)?;
+    let is_file = |item: &&ScanItem| matches!(item.kind, ItemKind::File { .. });
+    Ok(PackView {
+        title: match &*paths {
+            [path] => name(path),
+            _ => count(paths.len() as u64, "item"),
+        },
+        files: list.items.iter().filter(is_file).count() as u64,
+        bytes: list.total_bytes,
+        unreadable: list.skipped.len() as u64,
+        dest: default_archive(&paths).unwrap_or_else(|| unnamed_archive(&paths)),
+        paths,
+    })
+}
+
+fn name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+/// Where a drive, or an archive with other files, is packed to.
+fn unnamed_archive(paths: &[PathBuf]) -> PathBuf {
+    let first = paths.first().map_or(Path::new(""), |path| path);
+    let dest = first.parent().unwrap_or(first).join("Archive.zipit");
+    if dest.exists() { another_name(&dest) } else { dest }
+}
+
+/// What is directly in `folder`, starting with line `from`: folders first, then files.
+pub fn rows(entries: &[Entry], folder: &str, from: usize) -> Vec<Row> {
+    let mut folders: HashMap<&str, u64> = HashMap::new();
+    let mut files = Vec::new();
+    for entry in entries {
+        let inside = match folder {
+            "" => Some(&*entry.path),
+            _ => entry.path.strip_prefix(folder).and_then(|rest| rest.strip_prefix('/')),
+        };
+        let Some(inside) = inside else { continue };
+        let bytes = if let EntryKind::File { size, .. } = entry.kind { size } else { 0 };
+        match inside.split_once('/') {
+            Some((name, _)) if !name.is_empty() => {
+                let total = folders.entry(name).or_default();
+                *total = total.saturating_add(bytes);
+            }
+            _ if matches!(entry.kind, EntryKind::Dir) => {
+                folders.entry(inside).or_default();
+            }
+            _ => files.push((inside, bytes)),
+        }
+    }
+    let by_name = |rows: &mut Vec<(&str, u64)>| rows.sort_by_cached_key(|row| fold_case(row.0));
+    let mut folders: Vec<_> = folders.into_iter().collect();
+    by_name(&mut folders);
+    by_name(&mut files);
+    let row = |(name, bytes): (&str, u64), is_folder| Row {
+        name: name.to_owned(),
+        path: if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") },
+        bytes,
+        folder: is_folder,
+    };
+    let folders = folders.into_iter().map(|line| row(line, true));
+    folders.chain(files.into_iter().map(|line| row(line, false))).skip(from).take(ROWS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    use zipit_core::{Mode, PackOptions, pack};
+
+    fn archive(dir: &Path, name: &str) -> PathBuf {
+        let (folder, out) = (dir.join("MyGame"), dir.join(name));
+        fs::create_dir_all(folder.join("data")).unwrap();
+        fs::write(folder.join("data/level.dat"), [7; 3000]).unwrap();
+        fs::write(folder.join("readme.txt"), "hi").unwrap();
+        pack(&[folder], &out, &PackOptions::new(Mode::Fast), &()).unwrap();
+        out
+    }
+
+    fn pack_view(paths: &[&Path]) -> PackView {
+        match describe(paths.iter().map(|path| path.to_path_buf()).collect(), &()) {
+            Ok(Screen::Pack(view)) => view,
+            Ok(Screen::Open(view)) => panic!("opened {}", view.title),
+            Ok(Screen::Start) => panic!("start screen"),
+            Err(message) => panic!("{message:?}"),
+        }
+    }
+
+    fn problem(path: &Path) -> Message {
+        describe(vec![path.to_path_buf()], &()).err().expect("no problem was reported")
+    }
+
+    #[test]
+    fn nothing_leads_to_the_start_screen() {
+        assert!(matches!(describe(vec![], &()), Ok(Screen::Start)));
+    }
+
+    #[test]
+    fn an_archive_is_opened_whatever_its_name_is() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, folder) in [("MyGame.zipit", "MyGame"), ("renamed.bak", "renamed")] {
+            let path = archive(dir.path(), name);
+            let Ok(Screen::Open(view)) = describe(vec![path], &()) else { panic!("{name}") };
+            assert_eq!((view.files, view.bytes), (2, 3002));
+            assert_eq!(view.title, name);
+            assert_eq!(view.dest, dir.path().join(folder));
+            assert_eq!(view.archive.entries().len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_folder_is_packed() {
+        let dir = tempfile::tempdir().unwrap();
+        archive(dir.path(), "other.zipit");
+        let view = pack_view(&[&dir.path().join("MyGame")]);
+        assert_eq!((&*view.title, view.files, view.bytes, view.unreadable), ("MyGame", 2, 3002, 0));
+        assert_eq!(view.paths, [dir.path().join("MyGame")]);
+        assert_eq!(view.dest, dir.path().join("MyGame.zipit"));
+    }
+
+    #[test]
+    fn an_archive_among_other_files_is_packed_with_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, readme) = (archive(dir.path(), "a.zipit"), dir.path().join("MyGame/readme.txt"));
+        let view = pack_view(&[&path, &readme]);
+        assert_eq!((&*view.title, view.files), ("2 items", 2));
+        // Named after the first item, it would replace that item.
+        assert_eq!(view.dest, dir.path().join("Archive.zipit"));
+        let archive_first = dir.path().join("Archive.zipit");
+        fs::rename(path, &archive_first).unwrap();
+        let view = pack_view(&[&archive_first, &readme]);
+        assert_eq!(view.dest, dir.path().join("Archive (2).zipit"));
+    }
+
+    #[test]
+    fn items_that_cant_be_packed_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, outside) = (dir.path().join("folder"), dir.path().join("outside"));
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&outside).unwrap();
+        zipit_testkit::junction(&folder.join("jump"), &outside);
+        assert_eq!(pack_view(&[&folder]).unreadable, 1);
+    }
+
+    #[test]
+    fn a_damaged_archive_is_called_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = archive(dir.path(), "a.zipit");
+        let data = fs::read(&path).unwrap();
+        fs::write(&path, &data[..data.len() - 20]).unwrap();
+        assert_eq!(problem(&path).title, "This archive is damaged");
+        fs::write(&path, "").unwrap();
+        assert_eq!(problem(&path).title, "This isn't a zipit archive");
+    }
+
+    #[test]
+    fn a_missing_file_is_reported_with_its_name() {
+        let message = problem(Path::new(r"C:\does not exist\a.txt"));
+        assert_eq!(message.title, "Something wasn't found");
+        assert!(message.detail.starts_with(r"C:\does not exist\a.txt"), "{}", message.detail);
+    }
+
+    fn entry(path: &str, size: Option<u64>) -> Entry {
+        let kind = match size {
+            Some(size) => EntryKind::File { size, runs: vec![] },
+            None => EntryKind::Dir,
+        };
+        Entry { path: path.into(), kind, modified_ns: 0, readonly: false, hidden: false }
+    }
+
+    fn row(name: &str, path: &str, bytes: u64, folder: bool) -> Row {
+        Row { name: name.into(), path: path.into(), bytes, folder }
+    }
+
+    #[test]
+    fn folders_come_first_and_show_their_total_size() {
+        let entries = [
+            entry("b.txt", Some(5)),
+            entry("Zebra", None),
+            entry("Zebra/deep/x", Some(10)),
+            entry("Zebra/y", Some(1)),
+            entry("A.txt", Some(2)),
+            // Folders need not be listed themselves.
+            entry("audio/song", Some(7)),
+        ];
+        assert_eq!(
+            rows(&entries, "", 0),
+            [
+                row("audio", "audio", 7, true),
+                row("Zebra", "Zebra", 11, true),
+                row("A.txt", "A.txt", 2, false),
+                row("b.txt", "b.txt", 5, false),
+            ]
+        );
+        assert_eq!(
+            rows(&entries, "Zebra", 0),
+            [row("deep", "Zebra/deep", 10, true), row("y", "Zebra/y", 1, false)]
+        );
+        assert_eq!(rows(&entries, "Zeb", 0), []);
+    }
+
+    #[test]
+    fn long_lists_come_in_parts() {
+        let entries: Vec<_> = (0..1200).map(|i| entry(&format!("{i:04}"), Some(i))).collect();
+        assert_eq!(rows(&entries, "", 0).len(), 500);
+        let last = rows(&entries, "", 1000);
+        assert_eq!((last.len(), &*last[0].name), (200, "1000"));
+        assert_eq!(rows(&entries, "", 1200), []);
+    }
+
+    #[test]
+    fn odd_names_from_a_hostile_archive_do_no_harm() {
+        let entries = [entry("", Some(1)), entry("/x", Some(2)), entry("a//b", Some(u64::MAX))];
+        let all = rows(&entries, "", 0);
+        assert_eq!(
+            all,
+            [row("a", "a", u64::MAX, true), row("", "", 1, false), row("/x", "/x", 2, false)]
+        );
+        assert_eq!(rows(&entries, "a", 0), [row("/b", "a//b", u64::MAX, false)]);
+    }
+
+    struct Cancelled;
+    impl Progress for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn reading_a_large_folder_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..2000 {
+            fs::write(dir.path().join(i.to_string()), "").unwrap();
+        }
+        let start = Instant::now();
+        let message = describe(vec![dir.path().to_path_buf()], &Cancelled).err().unwrap();
+        assert_eq!(message.title, "Cancelled");
+        assert!(start.elapsed() < Duration::from_millis(100), "{:?}", start.elapsed());
+    }
+}

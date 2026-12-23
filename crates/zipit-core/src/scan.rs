@@ -53,6 +53,14 @@ pub struct Scan {
 /// A single folder is stored without its own name, because extracting creates a folder
 /// named after the archive. Several inputs each keep their name.
 pub fn scan(inputs: &[PathBuf], exclude: &[PathBuf], progress: &dyn Progress) -> Result<Scan> {
+    let mut scan = list(inputs, exclude, progress)?;
+    scan.finish(progress)?;
+    Ok(scan)
+}
+
+/// Like [`scan`], but without opening every file, which takes a virus scanner much longer.
+/// The kinds are not known, and the order is the one on the disk.
+pub fn list(inputs: &[PathBuf], exclude: &[PathBuf], progress: &dyn Progress) -> Result<Scan> {
     if inputs.is_empty() {
         return Err(Error::NothingToPack);
     }
@@ -80,7 +88,11 @@ pub fn scan(inputs: &[PathBuf], exclude: &[PathBuf], progress: &dyn Progress) ->
         };
         scan.walk(input, &prefix, &exclude, &mut names, progress)?;
     }
-    scan.finish(progress)?;
+    scan.total_bytes = scan
+        .items
+        .iter()
+        .map(|item| if let ItemKind::File { size, .. } = item.kind { size } else { 0 })
+        .sum();
     Ok(scan)
 }
 
@@ -227,11 +239,6 @@ impl Scan {
             };
             (group, kind, extension, item.stored.clone())
         });
-        self.total_bytes = self
-            .items
-            .iter()
-            .map(|item| if let ItemKind::File { size, .. } = item.kind { size } else { 0 })
-            .sum();
         Ok(())
     }
 }
@@ -388,6 +395,15 @@ mod tests {
         }
         let scan = scan(&[dir.path().to_path_buf()], &[], &()).unwrap();
         assert_eq!(names(&scan), ["e.ini", "c.txt", "f.txt", "b.exe", "d.dat", "a.png"]);
+    }
+
+    #[test]
+    fn listing_does_not_look_into_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let listed = list(&[dir.path().to_path_buf()], &[], &()).unwrap();
+        assert_eq!(listed.total_bytes, 8);
+        assert_eq!(listed.items[0].kind, ItemKind::File { size: 8, kind: FileKind::Other });
     }
 
     #[test]
