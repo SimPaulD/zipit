@@ -34,6 +34,8 @@ The comparison is NanaZip, the 7-Zip-based app already on this PC.
 
 These are starting goals, not promises. The first benchmark may show that the SSD limits both tools, or that NanaZip already extracts on many cores, and either would narrow the lead. If so, we look at the numbers together and adjust. Max is judged after stage 3, when its special methods exist.
 
+First results: [benchmark after stage 1](../../benchmarks/2026-12-stage-1.md). Packing is far beyond its target. Extraction to disk is limited by Windows, not by zipit, so its target is proposed to become: at least 3x faster when testing an archive, and at least as fast as NanaZip when writing files, once signed.
+
 ### What would make this a failure
 
 - One corrupted or lost file, however fast the app is.
