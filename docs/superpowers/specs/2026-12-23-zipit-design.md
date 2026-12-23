@@ -215,7 +215,7 @@ The full licence text follows on the same page.
 
 ## Publishing on GitHub
 
-zipit is free, and its source code is public under the **MIT licence (call)**: anyone may use, change and share it, also in paid products, as long as the licence text stays with it. GPL-3.0 is the alternative if changed versions must stay open source too.
+zipit is free, and its source code is public under the **MIT licence (call)**: anyone may use, change and share it, also in paid products, as long as the licence text stays with it. You had no preference between MIT and GPL-3.0, so this is the simpler one. It can still be changed until the first upload.
 
 - **Releases are built by GitHub, not on this PC.** Pushing a version tag runs all tests on a clean Windows machine, builds the installer and the command line, adds SHA-256 checksums and prepares a draft release. You read it and press Publish. Building there is also what SignPath Foundation requires.
 - **The project page** has a README with a screenshot, download link, benchmark results, how to build, the privacy promise and, once accepted, the code signing policy. The first releases explain the Windows warning honestly.
