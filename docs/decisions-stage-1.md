@@ -9,7 +9,7 @@ What was decided while building the engine and the command line, beyond the [des
 | `notes.txt` is packed as `notes.zipit` | Extracting then makes a folder `notes`, which can't collide with the file | `a.txt` and `a.jpg`, packed separately, want the same name; the second is refused |
 | Packing a `.zipit` asks for a name | The default name would be the file itself | One more thing to type |
 | The archive never replaces a file that should be packed, even with `--overwrite` | The file would be lost. An older archive inside the folder may be replaced | None |
-| `--overwrite` replaces the old archive even if some files couldn't be read | Other tools do the same. Exit code 3 and a list show what is missing | An unreadable file was perhaps only in the old archive |
+| `--overwrite` keeps the old archive if some files couldn't be read, and the new one gets another name. Changed in [stage 2a](decisions-stage-2a.md) | An unreadable file is perhaps only in the old archive | Numbered archives can pile up |
 | With `--overwrite`, existing folders get the archive's dates and flags | The result should look like the archive. Otherwise existing folders aren't touched | A folder's date changes |
 | Links in the destination are not followed; files behind them are listed as skipped | Nothing may be written outside the chosen folder | Who redirects folders with junctions must extract elsewhere |
 | Links that lead outside the packed folder are listed as skipped | Following them could pack a whole drive | Pack that content separately |

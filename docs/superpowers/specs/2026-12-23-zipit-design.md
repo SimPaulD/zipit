@@ -75,7 +75,7 @@ First results: [benchmark after stage 1](../../benchmarks/2026-12-stage-1.md). P
 5. **Choose a method** per block. A quick sample detects data that won't shrink, and that is stored as is.
 6. **Compress** blocks on all cores.
 7. **Check** each block by decompressing it and comparing it with the original before writing it. If a special method fails the check, that data falls back to plain zstd.
-8. **Write** to a temporary name, then rename when complete. A cancelled or failed run removes its own unfinished archive. A finished one that can't get its name is kept, and the message says where. The archive never replaces a file that was meant to be packed. Original files are never changed or deleted.
+8. **Write** to a temporary name, then rename when complete. A cancelled or failed run removes its own unfinished archive. A finished one that can't get its name is kept, and the message says where. The archive never replaces a file that was meant to be packed, and one that lacks files that couldn't be read never replaces an older archive. Original files are never changed or deleted.
 
 | | Fast | Balanced (default) | Max |
 |---|---|---|---|
@@ -96,6 +96,8 @@ Exact levels and block sizes are tuned by benchmark. In Max, zstd wins ties with
 - Free disk space is checked first, and file space is reserved up front.
 - A new destination folder is filled under a temporary name on the same drive, then renamed once everything is checked. Nothing is copied twice.
 - When extracting into an existing folder, unfinished files are removed on cancel or error, and finished ones stay.
+- If the drive or folder disappears, zipit stops and says that the work isn't complete.
+- Several archives selected in Explorer are extracted one after another in one window.
 - **Existing files are never overwritten silently.** The window asks. The command line stops unless told to overwrite or skip.
 
 ## The `.zipit` file
@@ -201,7 +203,7 @@ It returns a non-zero code if anything failed or was skipped.
 The full licence text follows on the same page.
 
 - This is a plain draft, not legal advice.
-- To keep the promise about your files true, zipit makes no network connections at all in the first version, so it doesn't check for updates. Microsoft's browser component, which draws the window, would contact Microsoft and a DNS service by itself. zipit switches that off, and a test reads the component's own network log to prove it. The one exception is the installer, which downloads that component if a PC doesn't have it.
+- To keep the promise about your files true, zipit makes no network connections at all in the first version, so it doesn't check for updates. Microsoft's browser component, which draws the window, would contact Microsoft and a DNS service by itself, and report its crashes. zipit switches that off, and a test reads the component's own network log to prove it. The one exception is the installer, which downloads that component if a PC doesn't have it.
 - The licences of the libraries require their notices to be included. The list is generated at build time, and the build fails if a library has a licence that isn't on the allowed list.
 
 **Publisher name.** It appears in the installer, in Windows' app list and in a signature, where everyone can read it. It is "zipit" **(call)** until you choose one. Your own name is never used without your OK. In a signature from SignPath Foundation, the publisher is "SignPath Foundation".

@@ -5,7 +5,7 @@
 !define ZIPIT_HERE "${ZIPIT_CLASSES}\SystemFileAssociations\.zipit"
 
 ; An entry of the right-click menu for the files of KIND.
-; Player: Explorer runs it for any number of selected files, not only for up to 15.
+; Player: Explorer shows it for up to 100 selected files, not only for up to 15.
 !macro ZIPIT_ADD_MENU KIND NAME LABEL OPTION
   WriteRegStr HKCU "${KIND}\shell\${NAME}" "" "${LABEL}"
   WriteRegStr HKCU "${KIND}\shell\${NAME}" "Icon" "$INSTDIR\${MAINBINARYNAME}.exe,0"
