@@ -90,6 +90,22 @@ impl Tar {
     pub fn end(&self) -> Vec<u8> {
         [&self.0[..], &[0; 1024]].concat()
     }
+
+    /// The same files, but every header has this in the place of `ustar\x0000`.
+    pub fn marked(&self, mark: &[u8; 8]) -> Self {
+        let mut tar = self.0.clone();
+        let mut at = 0;
+        while at < tar.len() {
+            let header = &mut tar[at..at + 512];
+            header[257..265].copy_from_slice(mark);
+            header[148..156].fill(b' ');
+            let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+            header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+            let size = str::from_utf8(&header[124..135]).unwrap();
+            at += 512 + usize::from_str_radix(size, 8).unwrap().next_multiple_of(512);
+        }
+        Self(tar)
+    }
 }
 
 pub fn gz(data: &[u8]) -> Vec<u8> {

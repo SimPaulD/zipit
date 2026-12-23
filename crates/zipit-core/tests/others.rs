@@ -1055,3 +1055,38 @@ fn make_samples() {
     nanazip("tar", "notes.txt.xz", "a -txz OUT notes.txt");
     nanazip("tar", "notes.txt.zst", "a -tzstd OUT notes.txt");
 }
+
+/// Some programs mark headers in a way of their own, but store long names like `tar`.
+#[test]
+fn long_names_after_every_kind_of_mark() {
+    let name = "a long name, ".repeat(12) + "txt";
+    let mut tar = Tar(Vec::new());
+    tar.add("././@LongLink", b'L', "", format!("{name}\0").as_bytes()).file(&name, b"first");
+    tar.file("short.txt", b"second");
+    tar.add("././@LongLink", b'K', "", format!("{name}\0").as_bytes());
+    tar.add("hard link", b'1', &name[..100], b"");
+    for mark in [b"ustar\x0000", b"ustar  \0", b"ustar\0 \0", &[0; 8]] {
+        let tar = tar.marked(mark).end();
+        for (file, bytes) in [("a.tar", tar.clone()), ("a.tgz", gz(&tar))] {
+            let (files, skipped) = extracted(file, &bytes);
+            let mut want =
+                pairs(&[(&*name, "first"), ("short.txt", "second"), ("hard link", "first")]);
+            want.sort();
+            assert_eq!((files, skipped), (want, vec![]), "{mark:?}");
+        }
+    }
+}
+
+/// The start of a long name can also be in a field of its own.
+#[test]
+fn names_in_two_parts_after_every_kind_of_mark() {
+    for mark in [b"ustar\x0000", b"ustar\0\0\0", b"ustar\0 \0"] {
+        let mut tar = Tar(Vec::new());
+        tar.file("name.txt", b"content");
+        tar.0[345..351].copy_from_slice(b"folder");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tar");
+        fs::write(&path, tar.marked(mark).end()).unwrap();
+        assert_eq!(Archive::open(&path).unwrap().entries()[0].path, "folder/name.txt", "{mark:?}");
+    }
+}

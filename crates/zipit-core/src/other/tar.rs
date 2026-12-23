@@ -98,6 +98,7 @@ fn list<R: Read>(
     let mut by_name: HashMap<String, (Option<usize>, usize)> = HashMap::new();
     // For each entry, the number of the header with its data.
     let mut sources: Vec<Option<usize>> = Vec::new();
+    let (mut long_name, mut long_link) = (None, None);
     let (mut end, mut is_cut) = (0, false);
     budget.set(LONGEST_HEADER);
     for (number, item) in entries.enumerate() {
@@ -116,11 +117,27 @@ fn list<R: Read>(
         budget.set(stored.saturating_add(LONGEST_HEADER));
         end = item.raw_file_position().saturating_add(stored);
 
-        let name = text(&item.path_bytes());
-        let (path, is_folder) = (tidy(&name), name.ends_with('/'));
-        let link = item.link_name_bytes().map(|name| text(&name)).unwrap_or_default();
-        let details = Details::of(&mut item);
         let kind = item.header().entry_type();
+        // The library does this itself, but only after the usual marks.
+        if kind.is_gnu_longname() || kind.is_gnu_longlink() {
+            let mut name = Vec::new();
+            let result = item.by_ref().take(LONGEST_HEADER).read_to_end(&mut name);
+            if let Err(e) = result.map_err(problem) {
+                match e {
+                    Error::Damaged(_) => is_cut = true,
+                    e => return Err(e),
+                }
+                break;
+            }
+            name.truncate(name.iter().position(|&byte| byte == 0).unwrap_or(name.len()));
+            *(if kind.is_gnu_longname() { &mut long_name } else { &mut long_link }) = Some(name);
+            continue;
+        }
+        let name = text(&long_name.take().unwrap_or_else(|| name_of(&item)));
+        let (path, is_folder) = (tidy(&name), name.ends_with('/'));
+        let link = long_link.take().or_else(|| Some(item.link_name_bytes()?.into_owned()));
+        let link = link.map(|name| text(&name)).unwrap_or_default();
+        let details = Details::of(&mut item);
         if kind.is_pax_global_extensions() || path.is_empty() {
             continue;
         }
@@ -172,6 +189,17 @@ fn list<R: Read>(
     let mut files: Files = sources.filter_map(|(at, number)| Some((number?, at))).collect();
     files.sort_unstable();
     Ok((list, files))
+}
+
+fn name_of<R: Read>(item: &tar::Entry<R>) -> Vec<u8> {
+    let (name, header) = (item.path_bytes(), item.header());
+    // The library ignores the start of the name if the version after the mark is odd.
+    let raw = header.as_bytes();
+    let start = raw[345..500].split(|&byte| byte == 0).next().unwrap_or_default();
+    if header.as_ustar().is_none() && raw[257..263] == *b"ustar\0" && !start.is_empty() {
+        return [start, b"/", &name].concat();
+    }
+    name.into_owned()
 }
 
 struct Details {

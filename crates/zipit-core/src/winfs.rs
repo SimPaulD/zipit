@@ -109,7 +109,6 @@ pub fn file_time_to_ns(ticks: u64) -> Option<i64> {
     i64::try_from(ticks).ok()?.checked_sub(FROM_1601_TO_1970)?.checked_mul(100)
 }
 
-/// Physical memory in bytes, or 4 GB if Windows won't say.
 /// Reads a line from standard input. If a person types it, it isn't shown.
 pub fn read_hidden_line() -> io::Result<String> {
     struct Echo(io::Stdin, u32);
@@ -139,6 +138,7 @@ pub fn read_hidden_line() -> io::Result<String> {
     Ok(String::from_utf8(line).unwrap_or_else(|e| from_oem(e.as_bytes())))
 }
 
+/// Physical memory in bytes, or 4 GB if Windows won't say.
 pub fn total_ram() -> u64 {
     let mut status =
         MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
