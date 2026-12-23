@@ -69,7 +69,7 @@ fn a_compressed_file_is_an_archive_with_one_file() {
 
 /// Writes `content` as an archive and extracts it. Returns the files and folders, which
 /// end with `/`, and what was left out.
-fn extracted(name: &str, content: &[u8]) -> (Vec<(String, String)>, Vec<(String, String)>) {
+fn extracted(name: &str, content: &[u8]) -> (Pairs, Pairs) {
     let dir = tempfile::tempdir().unwrap();
     let (path, dest) = (dir.path().join(name), dir.path().join("dest"));
     fs::write(&path, content).unwrap();
@@ -97,7 +97,9 @@ fn extracted(name: &str, content: &[u8]) -> (Vec<(String, String)>, Vec<(String,
     (items, skipped)
 }
 
-fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+type Pairs = Vec<(String, String)>;
+
+fn pairs(items: &[(&str, &str)]) -> Pairs {
     items.iter().map(|&(a, b)| (a.to_owned(), b.to_owned())).collect()
 }
 
@@ -236,6 +238,284 @@ fn what_follows_a_gz_file_is_ignored() {
     assert_eq!((files, skipped), (pairs(&[("a.txt", "one two")]), vec![]));
 }
 
+#[test]
+fn zip_files_of_other_programs() {
+    let open = |name: &str| !name.contains("explorer") && !name.contains("password");
+    // Without an exact time, the date is one of every 2 seconds.
+    check_all(samples("zip", open), None, Duration::from_secs(2));
+    let locked = |name: &str| name.contains("-password-");
+    check_all(samples("zip", locked), Some("correct horse"), Duration::from_secs(2));
+}
+
+#[test]
+fn a_password_in_another_encoding() {
+    // The bytes of the password as old programs, newer ones and the newest would use it.
+    let script = "[Console]::OutputEncoding, [Text.Encoding]::Default, [Text.Encoding]::UTF8 \
+                  | % { [BitConverter]::ToString($_.GetBytes('gr' + [char]252 + [char]223 + 'e')) }";
+    let output = Command::new("powershell").args(["-NoProfile", "-Command", script]).output();
+    let output = String::from_utf8(output.unwrap().stdout).unwrap();
+    let bytes = |line: &str| -> Vec<u8> {
+        line.split('-').map(|byte| u8::from_str_radix(byte, 16).unwrap()).collect()
+    };
+    let encodings: Vec<_> = output.lines().map(bytes).collect();
+    assert_eq!((encodings.len(), encodings[2].len()), (3, 7), "{output}");
+    let dir = tempfile::tempdir().unwrap();
+    for password in encodings {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .with_aes_encryption_bytes(zip::AesMode::Aes256, &password);
+        zip.start_file("a.txt", options).unwrap();
+        std::io::Write::write_all(&mut zip, b"open").unwrap();
+        let path = dir.path().join("a.zip");
+        fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+        let archive = Archive::open(&path).unwrap();
+        archive.unlock(&Password::new("grüße".into())).unwrap();
+        assert_eq!(test_archive(&archive, &()).unwrap(), []);
+        let wrong = Password::new("grüsse".into());
+        assert!(matches!(archive.unlock(&wrong), Err(Error::WrongPassword)));
+    }
+}
+
+/// It has no entries for folders, and the old encoding of this PC for names.
+#[test]
+fn the_zip_of_explorer() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(&fixtures("zip").join("explorer.zip")).unwrap();
+    let report = extract(&archive, dir.path(), &ExtractOptions::default(), &()).unwrap();
+    assert_eq!((report.files, report.skipped.len()), (4, 0));
+    for (name, data) in zipit_testkit::small_tree() {
+        if !name.ends_with('/') && !name.starts_with('日') {
+            let path = dir.path().join(&name);
+            assert!(fs::read(&path).unwrap() == data, "{name}");
+            let date = fs::metadata(&path).unwrap().modified().unwrap();
+            let date = date.duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap();
+            assert!(date.abs_diff(zipit_testkit::SMALL_TREE_DATE).as_secs() <= 2, "{date:?}");
+        }
+    }
+}
+
+#[test]
+fn a_locked_zip_needs_the_right_password() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["nanazip-password-classic.zip", "nanazip-password-aes.zip"] {
+        let archive = Archive::open(&fixtures("zip").join(name)).unwrap();
+        assert!(archive.locked());
+        let options = ExtractOptions::default();
+        let result = extract(&archive, dir.path(), &options, &());
+        assert!(matches!(result, Err(Error::PasswordNeeded)));
+        assert!(matches!(test_archive(&archive, &()), Err(Error::PasswordNeeded)));
+        // The classic check lets one in 256 wrong ones pass.
+        for n in 0..if name.contains("aes") { 20 } else { 1500 } {
+            let result = archive.unlock(&Password::new(format!("wrong {n}")));
+            assert!(matches!(result, Err(Error::WrongPassword)), "{name} {n} {result:?}");
+        }
+        assert!(archive.locked());
+        assert_eq!(listing(dir.path()), [""; 0]);
+        archive.unlock(&Password::new("correct horse".into())).unwrap();
+        assert!(!archive.locked());
+        assert_eq!(test_archive(&archive, &()).unwrap(), []);
+    }
+}
+
+#[test]
+fn a_file_with_another_password_replaces_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures("zip").join("nanazip-two-passwords.zip");
+    for (password, opened, other) in
+        [("one", "日本語.txt", "notes.txt"), ("two", "notes.txt", "日本語.txt")]
+    {
+        fs::write(dir.path().join(other), "old").unwrap();
+        let archive =
+            Archive::open_with(&path, Some(&Password::new(password.into())), &()).unwrap();
+        let options =
+            ExtractOptions { existing: zipit_core::Existing::Overwrite, ..Default::default() };
+        let report = extract(&archive, dir.path(), &options, &()).unwrap();
+        assert_eq!(report.files, 1, "{password}");
+        assert_eq!(report.skipped[0].path, Path::new(other));
+        assert_eq!(report.skipped[0].reason, "it has a different password");
+        assert_eq!(fs::read(dir.path().join(other)).unwrap(), b"old");
+        assert!(dir.path().join(opened).metadata().unwrap().modified().is_ok());
+        assert_eq!(listing(dir.path()), ["notes.txt", "日本語.txt"]);
+    }
+}
+
+#[test]
+fn zip_names_in_every_encoding() {
+    let unicode = |header: &[u8], name: &str| {
+        let mut crc = flate2::Crc::new();
+        crc.update(header);
+        let content = [&[1], &crc.sum().to_le_bytes()[..], name.as_bytes()].concat();
+        [&[0x75, 0x70], &(content.len() as u16).to_le_bytes()[..], &content].concat()
+    };
+    let extra = unicode(b"wrong.txt", "right ü.txt");
+    let outdated = unicode(b"another.txt", "renamed.txt");
+    let mut zip = Zip::default();
+    let file = ZipFile { data: b"x", ..Default::default() };
+    zip.add(&ZipFile { name: "utf8 ü日.txt".as_bytes(), flags: 0x800, ..file });
+    zip.add(&ZipFile { name: "unmarked ü日.txt".as_bytes(), ..file });
+    zip.add(&ZipFile { name: b"wrong.txt", extra: &extra, ..file });
+    zip.add(&ZipFile { name: b"kept.txt", extra: &outdated, ..file });
+    zip.add(&ZipFile { name: b"folder\\sub\\file.txt", ..file });
+    zip.add(&ZipFile { name: b"empty folder\\", data: b"", ..file });
+    zip.add(&ZipFile { name: b"old folder", data: b"", attributes: 0x10, ..file });
+    zip.add(&ZipFile { name: b"..\\out.txt", ..file });
+    zip.add(&ZipFile { name: b"C:\\out.txt", ..file });
+    let (files, skipped) = extracted("a.zip", &zip.end(0));
+    let mut want = vec![("empty folder/", ""), ("folder/", ""), ("folder/sub/", "")];
+    want.extend(["folder/sub/file.txt", "kept.txt"].map(|name| (name, "x")));
+    want.push(("old folder/", ""));
+    want.extend(["right ü.txt", "unmarked ü日.txt", "utf8 ü日.txt"].map(|name| (name, "x")));
+    assert_eq!(files, pairs(&want));
+    let paths: Vec<_> = skipped.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, ["../out.txt", "C:/out.txt"]);
+}
+
+/// Asks Windows, by way of PowerShell, when this was here.
+fn local_time(text: &str) -> i64 {
+    let script = format!("([datetime]'{text}').ToUniversalTime().ToFileTimeUtc()");
+    let output = Command::new("powershell").args(["-NoProfile", "-Command", &script]).output();
+    let time: i64 = String::from_utf8(output.unwrap().stdout).unwrap().trim().parse().unwrap();
+    (time - 116_444_736_000_000_000) * 100
+}
+
+#[test]
+fn zip_dates_are_local_unless_there_is_an_exact_one() {
+    let dos = |month: u16| (41 << 9 | month << 5 | 15, 12 << 11 | 30 << 5 | 7);
+    let unix = [&b"UT\x05\0\x01"[..], &1_000_000_000u32.to_le_bytes()].concat();
+    let ntfs_time = 116_444_736_000_000_000u64 + 1_000_000_000_1234567;
+    let ntfs = [&b"\x0a\0\x20\0\0\0\0\0\x01\0\x18\0"[..], &ntfs_time.to_le_bytes(), &[1; 16]];
+    let both = [&unix[..], &ntfs.concat()].concat();
+    let mut zip = Zip::default();
+    let file = ZipFile::default();
+    zip.add(&ZipFile { name: b"january", date: dos(1), ..file });
+    zip.add(&ZipFile { name: b"july", date: dos(7), ..file });
+    zip.add(&ZipFile { name: b"unix", extra: &unix, ..file });
+    zip.add(&ZipFile { name: b"ntfs", extra: &both, ..file });
+    zip.add(&ZipFile { name: b"none", date: (0, 0), ..file });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.zip"), zip.end(0)).unwrap();
+    let archive = Archive::open(&dir.path().join("a.zip")).unwrap();
+    let dates: Vec<_> = archive.entries().iter().map(|e| e.modified_ns).collect();
+    let second = 1_000_000_000;
+    let want = [
+        local_time("2021-01-15T12:30:14"),
+        local_time("2021-07-15T12:30:14"),
+        second * second,
+        second * second + 123_456_700,
+        zipit_core::NO_DATE,
+    ];
+    assert_eq!(dates, want);
+}
+
+#[test]
+fn a_download_marks_what_comes_out_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.zip");
+    fs::write(&path, Zip::default().add(&ZipFile { name: b"a.exe", ..Default::default() }).end(0))
+        .unwrap();
+    let mark = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    fs::write(dir.path().join("a.zip:Zone.Identifier"), mark).unwrap();
+    let archive = Archive::open(&path).unwrap();
+    extract(&archive, &dir.path().join("out"), &ExtractOptions::default(), &()).unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("out/a.exe:Zone.Identifier")).unwrap(), mark);
+}
+
+#[test]
+fn many_files_are_read_at_once() {
+    let name = |i: usize| format!("folder {}/file {i}.txt", i % 70);
+    let data = |i: usize| format!("{i} ").repeat(i % 900);
+    let mut zip = Zip::default();
+    for i in 0..5000 {
+        let (name, data) = (name(i), data(i));
+        let (name, data) = (name.as_bytes(), data.as_bytes());
+        zip.add(&ZipFile { name, data, method: 8, ..Default::default() });
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.zip");
+    fs::write(&path, zip.end(0)).unwrap();
+    let archive = Archive::open(&path).unwrap();
+    for threads in [1, 8] {
+        let dest = dir.path().join(threads.to_string());
+        let options = ExtractOptions { threads, ..Default::default() };
+        let report = extract(&archive, &dest, &options, &()).unwrap();
+        assert_eq!((report.files, report.skipped.len()), (5000, 0));
+        for i in 0..5000 {
+            assert!(fs::read_to_string(dest.join(name(i))).unwrap() == data(i), "{i}");
+        }
+    }
+}
+
+#[test]
+fn only_what_a_zip_declares_is_written() {
+    let mut zip = Zip::default();
+    let big = vec![b'0'; 10 << 20];
+    let mut crc = flate2::Crc::new();
+    crc.update(&big[..10]);
+    let crc = Some(crc.sum());
+    zip.add(&ZipFile { name: b"small", data: b"small", ..Default::default() });
+    zip.list(&ZipFile { name: b"same", data: b"small", ..Default::default() }, 5, 0);
+    zip.add(&ZipFile {
+        name: b"bomb",
+        data: &big,
+        method: 8,
+        size: Some(10),
+        crc,
+        ..Default::default()
+    });
+    zip.add(&ZipFile { name: b"short", data: b"abc", size: Some(9), ..Default::default() });
+    zip.add(&ZipFile { name: b"bad sum", data: b"abc", crc: Some(1), ..Default::default() });
+    zip.add(&ZipFile { name: b"odd", data: b"abc", method: 77, ..Default::default() });
+    zip.list(&ZipFile { name: b"nowhere", ..Default::default() }, 5, 1 << 30);
+    let (files, skipped) = extracted("a.zip", &zip.end(0));
+    assert_eq!(files, pairs(&[("same", "small"), ("small", "small")]));
+    let paths: Vec<_> = skipped.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, ["bad sum", "bomb", "nowhere", "odd", "short"], "{skipped:?}");
+    assert_eq!(skipped[3].1, "it is compressed in a way zipit can't read (method 77)");
+}
+
+#[test]
+fn links_in_a_zip() {
+    let mut zip = Zip::default();
+    let unix = |mode: u32| (3, mode << 16);
+    let file = ZipFile { system: 3, ..Default::default() };
+    zip.add(&ZipFile { name: b"a.txt", data: b"a", ..file });
+    let (system, attributes) = unix(0o120777);
+    zip.add(&ZipFile { name: b"link", data: b"a.txt", system, attributes, ..file });
+    zip.add(&ZipFile { name: b"bad", data: b"../../a.txt", system, attributes, ..file });
+    let (system, attributes) = unix(0o010644);
+    zip.add(&ZipFile { name: b"pipe", system, attributes, ..file });
+    let (files, skipped) = extracted("a.zip", &zip.end(0));
+    let reason = |name| skipped.iter().find(|(path, _)| path == name).map(|(_, why)| why.as_str());
+    match reason("link") {
+        None => assert_eq!(files, pairs(&[("a.txt", "a"), ("link", "-> a.txt")])),
+        Some(_) => assert_eq!(files, pairs(&[("a.txt", "a")])),
+    }
+    assert_eq!(reason("bad"), Some("the link points outside the folder"));
+    assert_eq!(reason("pipe"), Some("Windows doesn't have this type of file"));
+}
+
+#[test]
+fn a_zip_that_is_not_whole_says_why() {
+    let mut zip = Zip::default();
+    zip.add(&ZipFile { name: b"a", data: b"a", ..Default::default() });
+    let dir = tempfile::tempdir().unwrap();
+    let error = |name: &str, content: &[u8]| {
+        let path = dir.path().join(name);
+        fs::write(&path, content).unwrap();
+        Archive::open(&path).err().unwrap().to_string()
+    };
+    let split = "zipit can't open archives that are split this way";
+    assert_eq!(error("a.zip", &zip.end(1)), split);
+    assert_eq!(error("a.z01", &[b"PK\x07\x08", &zip.files[..]].concat()), split);
+    let whole = zip.end(0);
+    let cut = &whole[..whole.len() - 30];
+    let text = error("cut.zip", cut);
+    assert!(text.contains("the end is missing"), "{text}");
+    let text = error("cut.zip.001", cut);
+    assert!(text.ends_with("cut.zip.002 is missing, which is a part of this archive"), "{text}");
+}
+
 /// Makes the samples again. Needs NanaZip's `7z` and Windows' own `tar`.
 #[test]
 #[ignore = "changes the samples"]
@@ -244,13 +524,17 @@ fn make_samples() {
     write_small_tree(dir.path());
     let run = |program: &str, folder: &str, name: &str, options: &str| {
         let out = fixtures(folder).join(name);
-        let _ = fs::remove_file(&out);
+        if !options.starts_with("d ") && !options.ends_with("-ptwo") {
+            for old in listing(&fixtures(folder)).iter().filter(|old| old.starts_with(name)) {
+                fs::remove_file(fixtures(folder).join(old)).unwrap();
+            }
+        }
         let mut command = Command::new(program);
         for option in options.split(' ') {
             match option {
                 "OUT" => command.arg(&out),
                 "ALL" => command.args(listing(dir.path())),
-                option => command.arg(option),
+                option => command.arg(option.replace('\u{a0}', " ")),
             };
         }
         let output = command.current_dir(dir.path()).output().unwrap();
@@ -271,6 +555,26 @@ fn make_samples() {
     windows("tar", "windows.tar.bz2", "-cjf OUT ALL");
     windows("tar", "windows.tar.xz", "-cJf OUT ALL");
     windows("tar", "windows.tar.zst", "--zstd -cf OUT ALL");
+    for (name, method) in [
+        ("deflate", "Deflate"),
+        ("deflate64", "Deflate64"),
+        ("bzip2", "BZip2"),
+        ("lzma", "LZMA"),
+        ("ppmd", "PPMd"),
+        ("zstd", "zstd"),
+        ("xz", "xz"),
+        ("stored", "Copy"),
+        ("password-classic", "Deflate -pcorrect\u{a0}horse -mem=ZipCrypto"),
+        ("password-aes", "Deflate -pcorrect\u{a0}horse -mem=AES256"),
+        ("parts", "Copy -v30k"),
+    ] {
+        let name = format!("nanazip-{name}.zip");
+        run("7z", "zip", &name, &format!("a -tzip OUT ALL -mm={method}"));
+    }
+    nanazip("zip", "nanazip-two-passwords.zip", "a -tzip OUT 日本語.txt notes.txt -pone");
+    nanazip("zip", "nanazip-two-passwords.zip", "d OUT notes.txt");
+    nanazip("zip", "nanazip-two-passwords.zip", "a -tzip OUT notes.txt -ptwo");
+    windows("zip", "windows.zip", "-a --options zip:hdrcharset=UTF-8 -cf OUT ALL");
     nanazip("tar", "notes.txt.gz", "a -tgzip OUT notes.txt");
     nanazip("tar", "notes.txt.bz2", "a -tbzip2 OUT notes.txt");
     nanazip("tar", "notes.txt.xz", "a -txz OUT notes.txt");

@@ -16,8 +16,8 @@ use lzma_rust2::XzReader;
 
 use super::parts::Parts;
 use super::{
-    Kind, List, NO_DATE, Opened, Password, Reader, Run, TAR_HEADER, fill, is_tar, memory_limit,
-    problem, tidy,
+    Kind, List, NO_DATE, NOT_ON_WINDOWS, Opened, Password, Reader, Run, TAR_HEADER, fill, is_tar,
+    memory_limit, problem, tidy,
 };
 use crate::format::{Entry, EntryKind};
 use crate::{Error, Progress, Result, winfs};
@@ -104,9 +104,8 @@ fn list<R: Read>(
     // For each entry, the number of the header with its data.
     let mut sources: Vec<Option<usize>> = Vec::new();
     let (mut end, mut is_cut) = (0, false);
-    let mut entries = entries.enumerate();
     budget.set(LONGEST_HEADER);
-    while let Some((number, item)) = entries.next() {
+    for (number, item) in entries.enumerate() {
         crate::go_on(progress)?;
         let mut item = match item.map_err(problem) {
             Ok(item) => item,
@@ -150,7 +149,7 @@ fn list<R: Read>(
             number = original.and_then(|&(number, _)| number);
             EntryKind::File { size, runs: Vec::new() }
         } else {
-            list.leave_out(&path, "Windows doesn't have this type of file")?;
+            list.leave_out(&path, NOT_ON_WINDOWS)?;
             continue;
         };
         let is_file = matches!(kind, EntryKind::File { .. });

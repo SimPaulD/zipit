@@ -13,7 +13,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
-use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
+use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::Globalization::{
+    CP_ACP, CP_OEMCP, MultiByteToWideChar, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
     GetDiskFreeSpaceExW, MoveFileExW, SetFileInformationByHandle,
@@ -22,6 +25,7 @@ use windows_sys::Win32::System::Power::{
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTimeEx};
 
 use crate::other::NO_DATE;
 
@@ -45,6 +49,63 @@ pub fn from_oem(text: &[u8]) -> String {
     let written =
         unsafe { MultiByteToWideChar(CP_OEMCP, 0, text.as_ptr(), len, wide.as_mut_ptr(), len) };
     String::from_utf16_lossy(&wide[..usize::try_from(written).unwrap_or(0)])
+}
+
+/// Text in the encodings that Windows programs used before Unicode: the one of the command
+/// line, and the one of windows. Leaves out those that lack a character of it.
+pub fn to_old_encodings(text: &str) -> Vec<Vec<u8>> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let encoded = |code_page| {
+        let len = i32::try_from(wide.len()).ok()?;
+        // No encoding needs more than 4 bytes for a unit.
+        let mut bytes = vec![0u8; wide.len().checked_mul(4)?];
+        let room = i32::try_from(bytes.len()).ok()?;
+        let mut lossy = 0;
+        // SAFETY: both buffers are valid for the lengths given, and don't overlap.
+        let written = unsafe {
+            WideCharToMultiByte(
+                code_page,
+                WC_NO_BEST_FIT_CHARS,
+                wide.as_ptr(),
+                len,
+                bytes.as_mut_ptr(),
+                room,
+                std::ptr::null(),
+                &mut lossy,
+            )
+        };
+        bytes.truncate(usize::try_from(written).ok()?);
+        (lossy == 0 && written > 0).then_some(bytes)
+    };
+    [CP_OEMCP, CP_ACP].into_iter().filter_map(encoded).collect()
+}
+
+/// What a clock on this PC showed, as nanoseconds since 1970 in UTC. Knows when summer time
+/// began and ended in that year.
+pub fn local_to_utc_ns(date: (u16, u8, u8), time: (u8, u8, u8)) -> Option<i64> {
+    let local = SYSTEMTIME {
+        wYear: date.0,
+        wMonth: date.1.into(),
+        wDay: date.2.into(),
+        wHour: time.0.into(),
+        wMinute: time.1.into(),
+        wSecond: time.2.into(),
+        ..Default::default()
+    };
+    let (mut utc, mut file_time) = (SYSTEMTIME::default(), FILETIME::default());
+    // SAFETY: valid structures; no time zone means the PC's own.
+    let converted = unsafe {
+        TzSpecificLocalTimeToSystemTimeEx(std::ptr::null(), &local, &mut utc) != 0
+            && SystemTimeToFileTime(&utc, &mut file_time) != 0
+    };
+    let ticks = u64::from(file_time.dwHighDateTime) << 32 | u64::from(file_time.dwLowDateTime);
+    converted.then(|| file_time_to_ns(ticks))?
+}
+
+/// From Windows' own unit, 100 nanoseconds since 1601.
+pub fn file_time_to_ns(ticks: u64) -> Option<i64> {
+    const FROM_1601_TO_1970: i64 = 116_444_736_000_000_000;
+    i64::try_from(ticks).ok()?.checked_sub(FROM_1601_TO_1970)?.checked_mul(100)
 }
 
 /// Physical memory in bytes, or 4 GB if Windows won't say.

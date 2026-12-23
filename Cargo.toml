@@ -40,6 +40,7 @@ walkdir = "3"
 webview2-com = "0.39"
 windows-core = "0.62"
 windows-sys = "0.101"
+zip = { version = "9.10", default-features = false }
 zstd = "0.14"
 
 # Unoptimised compression makes tests very slow.

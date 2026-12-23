@@ -7,6 +7,7 @@
 
 pub(crate) mod parts;
 mod tar;
+mod zip;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -15,7 +16,8 @@ use std::io::{self, Read, Seek};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::thread;
 
 use self::parts::Parts;
 use crate::extract::Piece;
@@ -146,6 +148,11 @@ pub(crate) struct Run<'a> {
 /// Files are handed on in pieces of this size.
 pub(crate) const PIECE: usize = 1 << 20;
 
+/// For what a link leads to, which other programs store as a file's content.
+pub(crate) const LONGEST_PATH: u64 = 32 << 10;
+
+pub(crate) const NOT_ON_WINDOWS: &str = "Windows doesn't have this type of file";
+
 const TOO_SHORT: &str = "part of its data is missing";
 const TOO_LONG: &str = "it has more data than its size says";
 
@@ -241,7 +248,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    fn damaged(&self, files: &[usize], e: io::Error) -> Result<()> {
+    pub fn damaged(&self, files: &[usize], e: io::Error) -> Result<()> {
         // It may be no damage at all, but cancelled in the middle of a read.
         match e.downcast::<Error>() {
             Ok(Error::Damaged(reason)) => self.fail(files, &reason),
@@ -289,8 +296,68 @@ pub(crate) fn open(
     progress: &dyn Progress,
 ) -> Result<Opened> {
     match kind {
+        Kind::Zip => zip::open(parts, progress),
         Kind::Tar | Kind::Gz | Kind::Bz2 | Kind::Xz | Kind::Zst => tar::open(parts, kind, progress),
         _ => Err(Error::NotSupported("this type of archive".into())),
+    }
+}
+
+/// Does `work` for every item, several at once, each thread with its own `start()`. Damage
+/// is for `work` to report. Stops after any other error.
+pub(crate) fn in_parallel<T: Sync, S>(
+    threads: usize,
+    items: &[T],
+    start: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> Result<()> + Sync,
+) -> Result<()> {
+    let items = Mutex::new(items.iter());
+    let failed = Mutex::new(None);
+    let run = || {
+        let mut state = start();
+        loop {
+            let stop = failed.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+            let item = items.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some(item) = item.filter(|_| !stop) else { break };
+            if let Err(e) = work(&mut state, item) {
+                failed.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
+            }
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(run);
+        }
+        run();
+    });
+    failed.into_inner().unwrap_or_else(PoisonError::into_inner).map_or(Ok(()), Err)
+}
+
+/// Memory that several threads share. One that needs more than there is waits for the others.
+pub(crate) struct Room {
+    limit: u64,
+    left: Mutex<u64>,
+    freed: Condvar,
+}
+
+impl Room {
+    pub fn new(limit: u64) -> Self {
+        Self { limit, left: Mutex::new(limit), freed: Condvar::new() }
+    }
+
+    /// Takes this much until the result is dropped, or everything if that isn't enough.
+    pub fn take(&self, amount: u64) -> impl Drop + '_ {
+        struct Taken<'a>(&'a Room, u64);
+        impl Drop for Taken<'_> {
+            fn drop(&mut self) {
+                *self.0.left.lock().unwrap_or_else(PoisonError::into_inner) += self.1;
+                self.0.freed.notify_all();
+            }
+        }
+        let amount = amount.min(self.limit);
+        let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = self.freed.wait_while(left, |left| *left < amount);
+        *left.unwrap_or_else(PoisonError::into_inner) -= amount;
+        Taken(self, amount)
     }
 }
 
@@ -630,5 +697,55 @@ mod tests {
         }
         let missing: PathBuf = dir.path().join("missing.zip");
         assert!(matches!(Archive::open(&missing), Err(Error::Io { path, .. }) if path == missing));
+    }
+
+    #[test]
+    fn work_stops_after_an_error() {
+        let done = Mutex::new(Vec::new());
+        let result = in_parallel(
+            1,
+            &[1, 2, 3, 4],
+            || 10,
+            |state, item| {
+                *state += item;
+                done.lock().unwrap().push(*state);
+                if *item == 2 { Err(Error::Cancelled) } else { Ok(()) }
+            },
+        );
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(*done.lock().unwrap(), [11, 13]);
+        let sum = Mutex::new(0);
+        let add = |_: &mut (), item: &i32| {
+            *sum.lock().unwrap() += item;
+            Ok(())
+        };
+        in_parallel(4, &[1; 100], || (), add).unwrap();
+        assert_eq!(*sum.lock().unwrap(), 100);
+    }
+
+    #[test]
+    fn memory_is_shared_by_taking_turns() {
+        let room = Room::new(10);
+        let used = Mutex::new((0, 0));
+        let change = |by: i32| {
+            let mut used = used.lock().unwrap();
+            used.0 += by;
+            used.1 = used.1.max(used.0);
+        };
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for amount in [4, 10, 6, 1000, 1] {
+                        let _taken = room.take(amount);
+                        change(amount.min(10) as i32);
+                        thread::yield_now();
+                        change(-(amount.min(10) as i32));
+                    }
+                });
+            }
+        });
+        assert_eq!(used.lock().unwrap().0, 0);
+        assert!(used.lock().unwrap().1 <= 10);
+        assert_eq!(*room.left.lock().unwrap(), 10);
     }
 }

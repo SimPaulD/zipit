@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 pub use error::{Error, Result};
 pub use extract::{Archive, ExtractOptions, extract, test_archive};
-pub use other::{Kind, Password};
+pub use other::{Kind, NO_DATE, Password};
 pub use pack::{PackOptions, PackReport, pack};
 pub use sink::{Existing, ExtractReport};
 

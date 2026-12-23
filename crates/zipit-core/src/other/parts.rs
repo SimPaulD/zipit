@@ -126,6 +126,11 @@ impl Files {
     }
 }
 
+/// So that a drive that was pulled out isn't mistaken for a damaged archive.
+fn real(e: io::Error) -> io::Error {
+    io::Error::other(Error::from(e))
+}
+
 impl Read for Parts {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let within = |parts: &Self| {
@@ -134,7 +139,7 @@ impl Read for Parts {
         };
         if within(self).is_none() {
             if out.len() >= BUFFER {
-                let n = self.files.read_at(out, self.at)?;
+                let n = self.files.read_at(out, self.at).map_err(real)?;
                 self.at += n as u64;
                 return Ok(n);
             }
@@ -142,7 +147,7 @@ impl Read for Parts {
             self.buffer_at = self.at;
             let read = self.files.read_at(&mut self.buffer, self.at);
             self.buffer.truncate(*read.as_ref().unwrap_or(&0));
-            read?;
+            read.map_err(real)?;
         }
         let rest = &self.buffer[self.buffer.len() - within(self).unwrap_or(0)..];
         let n = rest.len().min(out.len());

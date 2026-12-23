@@ -29,6 +29,18 @@ windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Power",
     "Win32_System_SystemInformation",
+    "Win32_System_Time",
+] }
+zip = { workspace = true, features = [
+    "aes-crypto",
+    "bzip2",
+    "deflate-flate2",
+    "deflate64",
+    "legacy-zip",
+    "lzma",
+    "ppmd",
+    "xz",
+    "zstd",
 ] }
 zstd.workspace = true
 

@@ -53,7 +53,7 @@ impl Archive {
         progress: &dyn Progress,
     ) -> Result<Self> {
         let mut parts = Parts::open(path)?;
-        match Kind::of_parts(&mut parts).map_err(|e| Error::from(e).at(path))? {
+        match Kind::of_parts(&mut parts).map_err(|e| other::problem(e).at(path))? {
             None => Err(Error::NotAnArchive),
             Some(Kind::Zipit) => Self::open_zipit(path),
             Some(kind) => {
