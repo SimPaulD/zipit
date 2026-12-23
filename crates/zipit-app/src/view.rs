@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use zipit_core::format::{Entry, EntryKind, looks_like_archive};
 use zipit_core::names::{another_name, default_archive, default_folder};
 use zipit_core::safe_path::fold_case;
 use zipit_core::scan::{self, ItemKind, ScanItem};
-use zipit_core::words::count;
+use zipit_core::words::{count, size};
 use zipit_core::{Archive, Progress};
 
 use crate::words::{Message, explain};
@@ -44,8 +44,13 @@ pub struct Row {
     pub name: String,
     /// The full name in the archive.
     pub path: String,
+    #[serde(rename = "size", serialize_with = "in_words")]
     pub bytes: u64,
     pub folder: bool,
+}
+
+fn in_words<S: Serializer>(bytes: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&size(*bytes))
 }
 
 /// The list is sent to the page in parts of this size.
@@ -54,12 +59,24 @@ pub const ROWS: usize = 500;
 /// An archive on its own is opened, anything else is going to be packed. Reads only the
 /// names and sizes of the files.
 pub fn describe(paths: Vec<PathBuf>, progress: &dyn Progress) -> Result<Screen, Message> {
-    let screen = match &*paths {
-        [] => return Ok(Screen::Start),
-        [path] if is_archive(path) => open(path).map(Screen::Open),
-        _ => describe_pack(paths, progress).map(Screen::Pack),
-    };
-    screen.map_err(|error| explain(&error))
+    match &*paths {
+        [] => Ok(Screen::Start),
+        [path] if is_archive(path) => open(path).map(Screen::Open).map_err(|error| explain(&error)),
+        _ => to_pack(paths, progress),
+    }
+}
+
+/// Packs even a single archive.
+pub fn to_pack(paths: Vec<PathBuf>, progress: &dyn Progress) -> Result<Screen, Message> {
+    describe_pack(paths, progress).map(Screen::Pack).map_err(|error| explain(&error))
+}
+
+/// The name of the item, or how many there are.
+pub fn title(paths: &[PathBuf]) -> String {
+    match paths {
+        [path] => name(path),
+        _ => count(paths.len() as u64, "item"),
+    }
 }
 
 /// Something that is only named like one is opened too, to say what is wrong with it.
@@ -84,10 +101,7 @@ fn describe_pack(paths: Vec<PathBuf>, progress: &dyn Progress) -> zipit_core::Re
     let list = scan::list(&paths, &[], progress)?;
     let is_file = |item: &&ScanItem| matches!(item.kind, ItemKind::File { .. });
     Ok(PackView {
-        title: match &*paths {
-            [path] => name(path),
-            _ => count(paths.len() as u64, "item"),
-        },
+        title: title(&paths),
         files: list.items.iter().filter(is_file).count() as u64,
         bytes: list.total_bytes,
         unreadable: list.skipped.len() as u64,

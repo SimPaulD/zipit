@@ -74,8 +74,8 @@ pub fn pack(
         return Err(Error::OutputIsInput(out.to_path_buf()));
     }
 
-    let (part, file) = PartFile::create(part_path)?;
     let io_error = |source| Error::Io { path: out.to_path_buf(), source };
+    let (part, file) = PartFile::create(part_path).map_err(io_error)?;
     let mut file = BufWriter::with_capacity(1 << 20, file);
     write_header(&mut file).map_err(io_error)?;
 
@@ -112,15 +112,10 @@ struct PartFile(Option<PathBuf>);
 
 impl PartFile {
     /// Replaces what a crashed run may have left, but not a file another zipit is writing.
-    fn create(path: PathBuf) -> Result<(Self, File)> {
+    fn create(path: PathBuf) -> io::Result<(Self, File)> {
         use std::os::windows::fs::OpenOptionsExt;
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .share_mode(0)
-            .open(&path)
-            .map_err(|source| Error::Io { path: path.clone(), source })?;
+        let file =
+            File::options().write(true).create(true).truncate(true).share_mode(0).open(&path)?;
         Ok((Self(Some(path)), file))
     }
 
