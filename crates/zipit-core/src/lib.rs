@@ -3,6 +3,7 @@
 pub mod codec;
 pub mod format;
 mod error;
+pub mod safe_path;
 pub mod winfs;
 
 pub use error::{Error, Result};

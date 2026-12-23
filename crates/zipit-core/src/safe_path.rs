@@ -1,0 +1,152 @@
+//! Turns names stored in an archive into destination paths that can't escape.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+/// The destination for a stored name, or the reason it is refused.
+pub fn safe_join(dest: &Path, stored: &str) -> Result<PathBuf, &'static str> {
+    let mut path = dest.to_path_buf();
+    for part in stored.split('/') {
+        check_part(part)?;
+        path.push(part);
+    }
+    Ok(path)
+}
+
+fn check_part(part: &str) -> Result<(), &'static str> {
+    if matches!(part, "" | "." | "..") {
+        return Err("the name leads outside the folder");
+    }
+    if part.chars().any(|c| c < ' ' || r#"<>:"|?*\"#.contains(c)) {
+        return Err("the name has characters Windows doesn't allow");
+    }
+    if part.ends_with(['.', ' ']) {
+        return Err("the name ends with a dot or space, which Windows doesn't allow");
+    }
+    if is_device(part) {
+        return Err("the name is reserved by Windows");
+    }
+    Ok(())
+}
+
+/// `CON`, `nul.txt` and the like open a device instead of a file.
+fn is_device(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end().to_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let number = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    number.is_some_and(|n| {
+        let mut chars = n.chars();
+        matches!((chars.next(), chars.next()), (Some('1'..='9' | '¹' | '²' | '³'), None))
+    })
+}
+
+/// Whether a link stored at `link_path` can only lead to somewhere in the same folder tree.
+///
+/// `..` is accepted only at the start, because after another name it could pass
+/// through a second link and end up somewhere else.
+pub fn link_stays_inside(link_path: &str, target: &str) -> bool {
+    if target.is_empty() || target.contains(':') || target.starts_with(['/', '\\']) {
+        return false;
+    }
+    let mut depth = link_path.split('/').count() - 1;
+    let mut went_down = false;
+    for part in target.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." if went_down || depth == 0 => return false,
+            ".." => depth -= 1,
+            _ => went_down = true,
+        }
+    }
+    true
+}
+
+/// Remembers names the way Windows compares them: without regard to case.
+#[derive(Default)]
+pub struct NameSet(HashSet<String>);
+
+impl NameSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// False if Windows would treat `stored` as a name that is already in the set.
+    pub fn insert(&mut self, stored: &str) -> bool {
+        self.0.insert(fold_case(stored))
+    }
+
+    pub fn contains(&self, stored: &str) -> bool {
+        self.0.contains(&fold_case(stored))
+    }
+}
+
+/// Windows maps case one character at a time, so letters that grow stay as they are.
+fn fold_case(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn ordinary_names_are_fine() {
+        for (stored, want) in [
+            ("a.txt", r"D:\out\a.txt"),
+            ("dir/sub/b.bin", r"D:\out\dir\sub\b.bin"),
+            ("日本語/ünï.txt", r"D:\out\日本語\ünï.txt"),
+            (".gitignore", r"D:\out\.gitignore"),
+            ("console.log", r"D:\out\console.log"),
+            ("a..b", r"D:\out\a..b"),
+            ("COM10", r"D:\out\COM10"),
+        ] {
+            assert_eq!(safe_join(Path::new(r"D:\out"), stored).unwrap(), Path::new(want));
+        }
+    }
+
+    #[test]
+    fn dangerous_names_are_refused() {
+        for bad in [
+            "", "..", ".", "../x", "a/../../x", "/x", "//srv/x", r"a\b", r"C:\x", "C:x", "a//b", "a/",
+            "./a", "file.txt:hidden", "a\0b", "a\nb", "a?b", "a*b", "a<b", "a>b", "a|b", "a\"b", "end.",
+            "end ", "dir./x", "CON", "con.txt", "a/NUL", "com1.log", "LPT9", "COM¹", "CONIN$", "aux .txt",
+        ] {
+            assert!(safe_join(Path::new(r"D:\out"), bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn links_must_stay_inside() {
+        assert!(link_stays_inside("a/link", "../b.txt"));
+        assert!(link_stays_inside("a/link", "b.txt"));
+        assert!(link_stays_inside("a/link", r"..\c\b.txt"));
+        assert!(!link_stays_inside("a/link", "../../b.txt"));
+        assert!(!link_stays_inside("a/link", "x/../../../b.txt"));
+        assert!(!link_stays_inside("link", r"C:\Windows"));
+        assert!(!link_stays_inside("link", "C:x"));
+        assert!(!link_stays_inside("link", "/x"));
+        assert!(!link_stays_inside("link", r"\\srv\share"));
+        assert!(!link_stays_inside("link", ""));
+    }
+
+    #[test]
+    fn names_differing_only_by_case_collide() {
+        let mut names = NameSet::new();
+        assert!(names.insert("Dir/A.txt"));
+        assert!(!names.insert("dir/a.TXT"));
+        assert!(names.insert("Dir/b.txt"));
+        assert!(names.insert("Ünï"));
+        assert!(!names.insert("üNÏ"));
+    }
+}
