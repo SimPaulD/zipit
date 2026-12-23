@@ -59,7 +59,9 @@ impl Archive {
             Some(kind) => {
                 let size = parts.len();
                 let opened = guarded(|| other::open(parts, kind, password, progress));
-                let archive = Self::new_other(path, kind, size, opened.map_err(|e| e.at(path))?);
+                let opened = opened.map_err(|e| e.at(path))?;
+                let size = opened.size.unwrap_or(size);
+                let archive = Self::new_other(path, kind, size, opened);
                 if let Some(password) = password {
                     archive.unlock(password)?;
                 }

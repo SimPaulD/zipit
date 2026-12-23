@@ -8,8 +8,8 @@ use zip::{CompressionMethod, ZipArchive};
 
 use super::parts::Parts;
 use super::{
-    LONGEST_PATH, List, NO_DATE, NO_END, NOT_ON_WINDOWS, Opened, Password, Reader, Room, Run, fill,
-    guarded, in_parallel, memory_limit, problem, tidy,
+    DIFFERENT_PASSWORD, LONGEST_PATH, List, NO_DATE, NO_END, NOT_ON_WINDOWS, Opened, Password,
+    Reader, Room, Run, fill, guarded, in_parallel, memory_limit, problem, tidy,
 };
 use crate::format::{Entry, EntryKind};
 use crate::{Error, Progress, Result, go_on, winfs};
@@ -60,7 +60,13 @@ pub(crate) fn open(mut parts: Parts, progress: &dyn Progress) -> Result<Opened> 
     let locked = locked.into_iter().filter(|&(is_empty, ..)| is_empty == only_empty);
     let locked = locked.map(|(.., number)| number).take(50).collect();
     let reader = Box::new(ZipReader { archive, files, locked, encoding: AtomicUsize::new(0) });
-    Ok(Opened { entries: list.entries, left_out: list.left_out, locked: is_locked, reader })
+    Ok(Opened {
+        size: None,
+        entries: list.entries,
+        left_out: list.left_out,
+        locked: is_locked,
+        reader,
+    })
 }
 
 /// Looks at the end of the file, where the list is announced.
@@ -227,7 +233,7 @@ fn reason(e: &ZipError) -> String {
         ZipError::CompressionMethodNotSupported(method) => {
             format!("it is compressed in a way zipit can't read (method {method})")
         }
-        ZipError::InvalidPassword => "it has a different password".into(),
+        ZipError::InvalidPassword => DIFFERENT_PASSWORD.into(),
         ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) => {
             "it is a link that needs a password".into()
         }

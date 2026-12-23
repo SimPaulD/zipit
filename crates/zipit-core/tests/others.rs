@@ -5,9 +5,11 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
+use rars::{ArchiveVersion, Builder};
+use zipit_core::format::EntryKind;
 use zipit_core::{Archive, Error, ExtractOptions, Password, extract, test_archive};
 use zipit_testkit::{check_small_tree, write_small_tree};
 
@@ -639,6 +641,18 @@ fn seven_zip_items_without_data() {
     assert_eq!((files, skipped), (pairs(&want), vec![]));
 }
 
+/// Extracting must take long enough to be cancelled in the middle.
+fn check_cancelling(archive: &Archive, dest: &Path, options: &ExtractOptions) {
+    let start = Instant::now();
+    assert_eq!(extract(archive, dest, options, &()).unwrap().files, 1);
+    let needed = start.elapsed();
+    let options = ExtractOptions { existing: zipit_core::Existing::Overwrite, ..options.clone() };
+    let start = Instant::now();
+    let result = extract(archive, dest, &options, &CancelAt(start + needed / 8));
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(start.elapsed() < needed / 2, "{:?} of {needed:?}", start.elapsed());
+}
+
 #[test]
 fn one_file_from_the_end_of_a_block() {
     let zeros = 200 << 20;
@@ -654,11 +668,7 @@ fn one_file_from_the_end_of_a_block() {
     fs::write(&path, archive.bytes()).unwrap();
     let archive = Archive::open(&path).unwrap();
     let options = ExtractOptions { only: Some("last.txt".into()), ..Default::default() };
-    let start = std::time::Instant::now();
-    let result = extract(&archive, &dest, &options, &CancelSoon::default());
-    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
-    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
-    assert_eq!(extract(&archive, &dest, &options, &()).unwrap().files, 1);
+    check_cancelling(&archive, &dest, &options);
     assert_eq!(listing(&dest), ["last.txt"]);
     assert_eq!(fs::read(dest.join("last.txt")).unwrap(), b"last");
 }
@@ -684,6 +694,268 @@ fn a_block_that_needs_too_much_memory_is_refused() {
             assert_eq!(report.skipped[0].reason, reason);
         }
         Err(e) => assert!(matches!(e, Error::NotEnoughSpace { .. }), "{e:?}"),
+    }
+}
+
+/// What is in an archive once it is extracted, in the form of `rar/expected.txt`.
+fn contents(archive: &Archive) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(test_archive(archive, &()).unwrap(), []);
+    let report = extract(archive, dir.path(), &ExtractOptions::default(), &()).unwrap();
+    let describe = |entry: &zipit_core::format::Entry| {
+        let name = &entry.path;
+        let path = dir.path().join(name);
+        if let EntryKind::Link { target, .. } = &entry.kind {
+            return format!("link {target} {name}");
+        }
+        assert!(report.skipped.iter().all(|skipped| skipped.path != Path::new(name)), "{report:?}");
+        if path.is_dir() {
+            return format!("dir {name}");
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&fs::read(path).unwrap());
+        format!("{:08x} {} {name}", crc.sum(), crc.amount())
+    };
+    let mut contents: Vec<_> = archive.entries().iter().map(describe).collect();
+    contents.sort();
+    contents
+}
+
+fn open_with(path: &Path, password: &str) -> Result<Archive, Error> {
+    let password = (!password.is_empty()).then(|| Password::new(password.to_owned()));
+    Archive::open_with(path, password.as_ref(), &())
+}
+
+#[test]
+fn rar_files_of_other_programs() {
+    let expected = fs::read_to_string(fixtures("rar").join("expected.txt")).unwrap();
+    for sample in expected.replace('\r', "").split("\n\n") {
+        let mut lines = sample.lines();
+        let name = lines.next().unwrap();
+        let (name, password) = name.split_once(' ').unwrap_or((name, ""));
+        let archive = open_with(&fixtures("rar").join(name), password).unwrap();
+        assert_eq!(contents(&archive), lines.collect::<Vec<_>>(), "{name}");
+        assert!(archive.left_out().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn rar_dates_and_attributes() {
+    let entries = |name| Archive::open(&fixtures("rar").join(name)).unwrap().entries().to_vec();
+    let date = |name, path| {
+        let entry = entries(name).into_iter().find(|entry| entry.path == path);
+        entry.unwrap().modified_ns
+    };
+    // Old ones store the time on the clock.
+    assert_eq!(date("rar.rar", "test.txt"), local_time("2011-06-26T14:53:46"));
+    assert_eq!(date("rar5_win32.rar", "test.bin") / 1_000_000, 1_538_456_715_410);
+    assert_eq!(date("rar5_win32.rar", "testdir") / 1_000_000, 1_556_872_382_089);
+    let marks: Vec<_> = entries("rar5_fileattr.rar")
+        .into_iter()
+        .filter(|entry| !matches!(entry.kind, EntryKind::Dir))
+        .map(|entry| (entry.path, entry.readonly, entry.hidden))
+        .collect();
+    let want = [
+        ("readonly.txt", true, false),
+        ("hidden.txt", false, true),
+        ("system.txt", false, false),
+        ("ro_hidden.txt", true, true),
+    ];
+    assert_eq!(marks, want.map(|(name, readonly, hidden)| (name.to_owned(), readonly, hidden)));
+}
+
+#[test]
+fn a_locked_rar_needs_the_right_password() {
+    for name in ["rar4_encrypted_filenames", "rar4_solid_encrypted_filenames"]
+        .into_iter()
+        .chain(["rar5_encrypted_filenames", "rar5_solid_encrypted_filenames"])
+    {
+        let path = fixtures("rar").join(format!("{name}.rar"));
+        assert!(matches!(open_with(&path, ""), Err(Error::PasswordNeeded)), "{name}");
+        let result = open_with(&path, "wrong");
+        assert!(matches!(result, Err(Error::WrongPassword)), "{name}: {:?}", result.err());
+        assert!(!open_with(&path, "password").unwrap().locked(), "{name}");
+    }
+    for name in ["rar4_encrypted", "rar4_solid_encrypted", "rar5_encrypted", "rar5_solid_encrypted"]
+    {
+        let archive = Archive::open(&fixtures("rar").join(format!("{name}.rar"))).unwrap();
+        assert!(archive.locked(), "{name}");
+        assert!(matches!(test_archive(&archive, &()), Err(Error::PasswordNeeded)), "{name}");
+        for wrong in ["wrong", "Password", "", "correct horse battery staple"] {
+            let result = archive.unlock(&Password::new(wrong.into()));
+            assert!(matches!(result, Err(Error::WrongPassword)), "{name} {wrong} {result:?}");
+        }
+        assert!(archive.locked(), "{name}");
+        archive.unlock(&Password::new("password".into())).unwrap();
+        assert!(!archive.locked(), "{name}");
+    }
+}
+
+#[test]
+fn a_rar_with_two_passwords() {
+    for name in ["rar4_encrypted.rar", "rar5_encrypted.rar"] {
+        for (password, other) in [("password", "d.txt"), ("password2", "b.txt")] {
+            let archive = open_with(&fixtures("rar").join(name), password).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let report = extract(&archive, dir.path(), &Default::default(), &()).unwrap();
+            assert_eq!((report.files, report.skipped.len()), (3, 1), "{name} {password}");
+            assert_eq!(report.skipped[0].path, Path::new(other), "{name}");
+            let reason = &report.skipped[0].reason;
+            assert!(reason.ends_with("a different password"), "{name}: {reason}");
+        }
+    }
+}
+
+const PARTS: [&str; 4] = ["a.part1.rar", "a.part2.rar", "a.part3.rar", "a.part4.rar"];
+const OLD_PARTS: [&str; 4] = ["a.rar", "a.r00", "a.r01", "a.r02"];
+
+fn rar(version: ArchiveVersion, files: &[(&str, Vec<u8>)]) -> Builder {
+    let mut rar = Builder::new(version);
+    for (name, data) in files {
+        rar.add_bytes(name.as_bytes().to_vec(), data.clone(), None, None).unwrap();
+    }
+    rar
+}
+
+#[test]
+fn a_split_rar_opens_from_any_part() {
+    let files = ["one", "two", "three"].map(|name| (name, zipit_testkit::noise(name, 45_000)));
+    for (version, names) in [(ArchiveVersion::Rar50, PARTS), (ArchiveVersion::Rar40, OLD_PARTS)] {
+        for solid in [false, true] {
+            let rar = rar(version, &files).solid(solid).volume_size(Some(40_000));
+            let parts = rar.password(Some(b"secret".to_vec())).build_volumes(None).unwrap();
+            assert_eq!(parts.len(), names.len());
+            let dir = tempfile::tempdir().unwrap();
+            let file = |name: &str| dir.path().join(name);
+            for (name, part) in names.iter().zip(&parts) {
+                fs::write(file(name), part).unwrap();
+            }
+            for opened in names {
+                let archive = open_with(&file(opened), "secret").unwrap();
+                let out = tempfile::tempdir().unwrap();
+                let report = extract(&archive, out.path(), &Default::default(), &()).unwrap();
+                assert_eq!((report.files, report.skipped), (3, vec![]), "{opened}");
+                for (name, data) in &files {
+                    assert!(fs::read(out.path().join(name)).unwrap() == *data, "{name}");
+                }
+            }
+            for (missing, part) in names.iter().zip(&parts) {
+                fs::remove_file(file(missing)).unwrap();
+                for opened in names.iter().filter(|name| *name != missing) {
+                    let result = open_with(&file(opened), "secret");
+                    let is_named =
+                        matches!(&result, Err(Error::MissingPart(path)) if *path == file(missing));
+                    assert!(is_named, "{opened} without {missing}: {:?}", result.err());
+                }
+                fs::write(file(missing), part).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn names_that_only_look_like_parts_of_a_rar() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name| dir.path().join(name);
+    let sample = |name| fs::read(fixtures("rar").join(name)).unwrap();
+    let (solid, other) = (sample("rar5_multiple_files_solid.rar"), sample("rar5_blake2.rar"));
+    fs::write(file("book.part2.rar"), &solid).unwrap();
+    assert_eq!(Archive::open(&file("book.part2.rar")).unwrap().entries().len(), 4);
+    fs::write(file("book.part1.rar"), &other).unwrap();
+    assert_eq!(Archive::open(&file("book.part2.rar")).unwrap().entries().len(), 4);
+    // Cut by a program that knows nothing about archives.
+    fs::write(file("cut.rar.001"), &solid[..300]).unwrap();
+    fs::write(file("cut.rar.002"), &solid[300..]).unwrap();
+    let archive = Archive::open(&file("cut.rar.002")).unwrap();
+    assert_eq!(contents(&archive).len(), 4);
+}
+
+#[test]
+fn many_files_of_a_rar_are_read_at_once() {
+    let names: Vec<_> = (0..300).map(|n| format!("folder {}/{n}.txt", n % 7)).collect();
+    let data = |n: usize| format!("{n} ").repeat(1 + n * n % 9000).into_bytes();
+    let files: Vec<_> = names.iter().enumerate().map(|(n, name)| (&**name, data(n))).collect();
+    let dir = tempfile::tempdir().unwrap();
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar40] {
+        let path = dir.path().join("a.rar");
+        fs::write(&path, rar(version, &files).to_bytes().unwrap()).unwrap();
+        let archive = Archive::open(&path).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let report = extract(&archive, out.path(), &Default::default(), &()).unwrap();
+        assert_eq!((report.files, report.skipped), (300, vec![]));
+        for (name, data) in &files {
+            assert!(fs::read(out.path().join(name)).unwrap() == *data, "{name}");
+        }
+        let out = tempfile::tempdir().unwrap();
+        let options = ExtractOptions { only: Some("folder 3".into()), ..Default::default() };
+        let report = extract(&archive, out.path(), &options, &()).unwrap();
+        assert_eq!(
+            report.files,
+            names.iter().filter(|name| name.starts_with("folder 3")).count() as u64
+        );
+    }
+}
+
+#[test]
+fn one_file_from_the_end_of_a_solid_rar() {
+    let letters = zipit_testkit::noise("letters", 4 << 20).into_iter().map(|n| b'a' + n % 16);
+    let files = [("letters", letters.collect()), ("last.txt", b"last".to_vec())];
+    let method = rars::rar15_40::Rar29Method::Ppmd; // the slowest to read
+    let rar = rar(ArchiveVersion::Rar40, &files).solid(true).compression_method(Some(method));
+    let dir = tempfile::tempdir().unwrap();
+    let (path, dest) = (dir.path().join("a.rar"), dir.path().join("out"));
+    fs::write(&path, rar.to_bytes().unwrap()).unwrap();
+    let archive = Archive::open(&path).unwrap();
+    let options = ExtractOptions { only: Some("last.txt".into()), ..Default::default() };
+    check_cancelling(&archive, &dest, &options);
+    assert_eq!(listing(&dest), ["last.txt"]);
+    assert_eq!(fs::read(dest.join("last.txt")).unwrap(), b"last");
+}
+
+#[test]
+fn a_copy_without_its_original() {
+    let archive = Archive::open(&fixtures("rar").join("rar5_hardlink.rar")).unwrap();
+    let options = ExtractOptions { only: Some("hardlink.txt".into()), ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(extract(&archive, dir.path(), &options, &()).unwrap().files, 1);
+    assert_eq!(listing(dir.path()), ["hardlink.txt"]);
+    assert_eq!(fs::read(dir.path().join("hardlink.txt")).unwrap().len(), 5);
+}
+
+#[test]
+fn a_damaged_file_in_a_rar_costs_only_itself() {
+    let files = ["one", "two", "three"].map(|name| (name, zipit_testkit::noise(name, 3000)));
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar40] {
+        let mut bytes = rar(version, &files).store(true).to_bytes().unwrap();
+        let at = bytes.windows(20).position(|part| part == &files[1].1[..20]).unwrap();
+        bytes[at + 1000] ^= 1;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rar"), bytes).unwrap();
+        let archive = Archive::open(&dir.path().join("a.rar")).unwrap();
+        let report = extract(&archive, &dir.path().join("out"), &Default::default(), &()).unwrap();
+        assert_eq!((report.files, report.skipped.len()), (2, 1));
+        assert_eq!(report.skipped[0].path, Path::new("two"));
+        let reason = &report.skipped[0].reason;
+        assert!(reason.starts_with("it is damaged"), "{reason}");
+        assert_eq!(listing(&dir.path().join("out")), ["one", "three"]);
+    }
+}
+
+#[test]
+fn a_rar_that_needs_too_much_memory_is_refused() {
+    let files = [("a.bin", zipit_testkit::noise("a", 5000).repeat(3))];
+    let rar = rar(ArchiveVersion::Rar50, &files).dictionary_size(Some(1 << 30));
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rar"), rar.to_bytes().unwrap()).unwrap();
+    let archive = Archive::open(&dir.path().join("a.rar")).unwrap();
+    for (memory_limit, extracted) in [(512 << 20, 0), (2 << 30, 1)] {
+        let options = ExtractOptions { memory_limit, ..Default::default() };
+        let report = extract(&archive, &dir.path().join("out"), &options, &()).unwrap();
+        assert_eq!(report.files, extracted);
+        if extracted == 0 {
+            let reason = "it needs more memory than this PC can spare";
+            assert_eq!(report.skipped[0].reason, reason);
+        }
     }
 }
 

@@ -23,7 +23,9 @@ struct Files {
     /// Each part and where it starts.
     parts: Vec<(File, u64)>,
     len: u64,
-    /// The name of the first part.
+    /// The first part.
+    path: PathBuf,
+    /// Its name.
     name: String,
     modified: Option<SystemTime>,
     /// What the part after the last one would be called, if this is a split archive.
@@ -44,8 +46,8 @@ impl Parts {
             }
             next = Some(part(missing));
         }
-        let name = paths.first().and_then(|path| path.file_name());
-        let name = name.unwrap_or_default().to_string_lossy().into_owned();
+        let first = paths.first().cloned().unwrap_or_default();
+        let name = first.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let (mut parts, mut len, mut modified) = (Vec::new(), 0, None);
         for path in paths {
             let io_error = |source| Error::Io { path: path.clone(), source };
@@ -55,7 +57,7 @@ impl Parts {
             parts.push((file, len));
             len += meta.len();
         }
-        Ok(Self::new(Files { parts, len, name, modified, next }.into()))
+        Ok(Self::new(Files { parts, len, path: first, name, modified, next }.into()))
     }
 
     fn new(files: Arc<Files>) -> Self {
@@ -64,6 +66,11 @@ impl Parts {
 
     pub fn len(&self) -> u64 {
         self.files.len
+    }
+
+    /// The file, or the first part.
+    pub fn path(&self) -> &Path {
+        &self.files.path
     }
 
     /// The archive's name, without the number of a part.

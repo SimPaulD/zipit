@@ -20,10 +20,26 @@ pub fn default_archive(paths: &[PathBuf]) -> Option<PathBuf> {
 /// or of another file, " (extracted)" is added.
 pub fn default_folder(archive: &Path) -> PathBuf {
     let name = archive.file_name().unwrap_or_default().to_string_lossy();
-    let mut stem = Path::new(&*name).file_stem().unwrap_or_default().to_string_lossy();
-    if let Some((before, "tar")) = stem.to_lowercase().rsplit_once('.') {
-        stem = stem[..before.len()].to_owned().into();
-    }
+    let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+    // `a.7z.001` is a part of `a.7z`.
+    let whole = match name.rsplit_once('.') {
+        Some((whole, part)) if part.len() >= 3 && digits(part) && whole.contains('.') => whole,
+        _ => &*name,
+    };
+    let stem = Path::new(whole).file_stem().unwrap_or_default().to_string_lossy();
+    let is_rar = whole.to_lowercase().ends_with(".rar");
+    let stem = match stem.rsplit_once('.') {
+        Some((before, end)) => match &*end.to_lowercase() {
+            "tar" => before,
+            end if is_rar
+                && end.strip_prefix("part").is_some_and(|n| !n.is_empty() && digits(n)) =>
+            {
+                before
+            }
+            _ => &*stem,
+        },
+        None => &*stem,
+    };
     // Windows drops spaces and dots at the end of names.
     let stem = stem.trim_end_matches([' ', '.']);
     let folder = archive.with_file_name(stem);
@@ -121,6 +137,15 @@ mod tests {
             (r"D:\a.tar.gz", r"D:\a"),
             (r"D:\a.TAR.zst", r"D:\a"),
             (r"D:\a.tgz", r"D:\a"),
+            (r"D:\a.part1.rar", r"D:\a"),
+            (r"D:\a.PART01.rar", r"D:\a"),
+            (r"D:\a.r00", r"D:\a"),
+            (r"D:\a.7z.001", r"D:\a"),
+            (r"D:\a.tar.gz.002", r"D:\a"),
+            (r"D:\a.001", r"D:\a"),
+            (r"D:\a.part1.zip", r"D:\a.part1"),
+            (r"D:\a.part.rar", r"D:\a.part"),
+            (r"D:\1.2.001.rar", r"D:\1.2.001"),
             (r"D:\notes.txt.gz", r"D:\notes.txt"),
             (r"D:\noext", r"D:\noext (extracted)"),
             (r"D:\.zipit", r"D:\.zipit (extracted)"),

@@ -1,0 +1,125 @@
+rar.rar
+bec8a242 20 test.txt
+bec8a242 20 testdir/test.txt
+dir testdir
+dir testemptydir
+link test.txt testlink
+
+rar_unicode.rar
+00000000 0 表だよ/新しいフォルダ/新規テキスト ドキュメント.txt
+15b6d005 16 abcdefghijklmnopqrsテスト.txt
+426f9ddc 5 表だよ/漢字長いファイル名long-filename-in-漢字.txt
+dir 表だよ
+dir 表だよ/新しいフォルダ
+link 漢字長いファイル名long-filename-in-漢字.txt 表だよ/ファイル
+
+rar_windows.rar
+5b5cd737 441 testshortcut.lnk
+97d612f1 16 test.txt
+97d612f1 16 testdir/test.txt
+dir testdir
+dir testemptydir
+
+rar_compress_best.rar
+5e05a663 20111 LibarchiveAddingTest.html
+5e05a663 20111 testdir/LibarchiveAddingTest.html
+bec8a242 20 testdir/test.txt
+dir testdir
+dir testemptydir
+link LibarchiveAddingTest.html testlink
+
+rar_multi_lzss_blocks.rar
+6ba21570 20131111 multi_lzss_blocks_test.txt
+
+rar3_lowdist_reset.rar
+6ff838dc 64 lowdist-reset.bin
+
+rar4_encrypted_filenames.rar password
+26bae125 18 d.txt
+949a3d35 18 c.txt
+a9fa1485 18 b.txt
+ee5a6e55 18 a.txt
+
+rar4_solid_encrypted.rar password
+26bae125 18 d.txt
+949a3d35 18 c.txt
+a9fa1485 18 b.txt
+ee5a6e55 18 a.txt
+
+rar4_solid_encrypted_filenames.rar password
+26bae125 18 d.txt
+949a3d35 18 c.txt
+a9fa1485 18 b.txt
+ee5a6e55 18 a.txt
+
+rar_encryption_partially.rar 12345678
+a6ad865c 16 foo.txt
+cd90e2be 16 bar.txt
+
+rar5_encrypted_filenames.rar password
+26bae125 18 d.txt
+949a3d35 18 c.txt
+a9fa1485 18 b.txt
+ee5a6e55 18 a.txt
+
+rar5_solid_encrypted.rar password
+26bae125 18 d.txt
+949a3d35 18 c.txt
+a9fa1485 18 b.txt
+ee5a6e55 18 a.txt
+
+rar5_solid_encrypted_filenames.rar password
+26bae125 18 d.txt
+949a3d35 18 c.txt
+a9fa1485 18 b.txt
+ee5a6e55 18 a.txt
+
+rar5_hardlink.rar
+7d931721 5 file.txt
+7d931721 5 hardlink.txt
+
+rar5_symlink.rar
+7d931721 5 file.txt
+dir dir
+link dir dirlink
+link file.txt symlink.txt
+
+rar5_unicode.rar
+ebe6c6e6 13 Ⓗⓐⓡⓓ Ⓛⓘⓝⓚ.txt
+ebe6c6e6 13 👋🌎.txt
+link 👋🌎.txt 𝒮𝓎𝓂𝒷𝑜𝓁𝒾𝒸 𝐿𝒾𝓃𝓀.txt
+
+rar5_win32.rar
+10c43ed4 4096 test4.bin
+36a448ff 4096 test6.bin
+7cca70cd 1200 test.bin
+7e13b2c6 4096 test1.bin
+9fb123d9 4096 test3.bin
+b9d155f2 4096 test5.bin
+dir testdir
+f166afcb 4096 test2.bin
+
+rar5_blake2.rar
+7e5ec49e 814 cebula.txt
+
+rar5_multiple_files_solid.rar
+10c43ed4 4096 test4.bin
+7e13b2c6 4096 test1.bin
+9fb123d9 4096 test3.bin
+f166afcb 4096 test2.bin
+
+rar5_stored_manyfiles.rar
+49478adc 405 make_uue.tcl
+7cca70cd 1200 test.bin
+7e5ec49e 814 cebula.txt
+
+rar5_multiarchive_solid.part01.rar
+10c43ed4 4096 test4.bin
+36a448ff 4096 test6.bin
+7cca70cd 1200 test.bin
+7e13b2c6 4096 test1.bin
+7e5ec49e 814 cebula.txt
+886f91eb 90808 elf-Linux-ARMv7-ls
+9fb123d9 4096 test3.bin
+b9d155f2 4096 test5.bin
+f166afcb 4096 test2.bin

@@ -17,6 +17,7 @@ fastcdc.workspace = true
 flate2.workspace = true
 lzma-rust2.workspace = true
 postcard.workspace = true
+rars = { workspace = true, features = ["cjk-names", "encryption", "parallel"] }
 rayon.workspace = true
 serde.workspace = true
 sevenz-rust2 = { workspace = true, features = [
@@ -55,5 +56,6 @@ zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rars = { workspace = true, features = ["write"] }
 tempfile.workspace = true
 zipit-testkit.workspace = true

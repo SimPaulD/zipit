@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use zipit_core::format::{Index, read_index};
 use zipit_core::{Mode, PackOptions, Progress, pack};
@@ -43,6 +44,16 @@ impl Progress for CancelSoon {
     }
     fn cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// Reports "cancelled" from this moment on.
+pub struct CancelAt(pub Instant);
+
+impl Progress for CancelAt {
+    fn update(&self, _: u64, _: u64, _: u64) {}
+    fn cancelled(&self) -> bool {
+        Instant::now() >= self.0
     }
 }
 

@@ -45,7 +45,7 @@ pub(crate) fn open(
     let is_locked = |block: &Block| block.coders.iter().any(|c| c.encoder_method_id() == AES);
     let locked = archive.blocks.iter().any(is_locked);
     let reader = Box::new(SevenReader { archive, parts, entries, header_password });
-    Ok(Opened { entries: list.entries, left_out: list.left_out, locked, reader })
+    Ok(Opened { size: None, entries: list.entries, left_out: list.left_out, locked, reader })
 }
 
 const AES: &[u8] = EncoderMethod::ID_AES256_SHA256;

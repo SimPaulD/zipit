@@ -15,8 +15,8 @@ use lzma_rust2::XzReader;
 
 use super::parts::Parts;
 use super::{
-    Kind, List, NO_DATE, NOT_ON_WINDOWS, Opened, Password, Reader, Run, TAR_HEADER, fill, is_tar,
-    memory_limit, problem, tidy,
+    CUT, Kind, List, NO_DATE, NO_ORIGINAL, NOT_ON_WINDOWS, NOT_READABLE_YET, Opened, Password,
+    Reader, Run, TAR_HEADER, fill, is_tar, memory_limit, problem, tidy,
 };
 use crate::format::{Entry, EntryKind};
 use crate::{Error, Progress, Result, winfs};
@@ -59,11 +59,9 @@ pub(crate) fn open(parts: Parts, kind: Kind, progress: &dyn Progress) -> Result<
     Ok(opened(list, TarReader { parts, kind, files }))
 }
 
-const CUT: &str = "the archive is cut short or damaged, so files may be missing";
-
 fn opened(list: List, reader: impl Reader + 'static) -> Opened {
     let reader = Box::new(reader);
-    Opened { entries: list.entries, left_out: list.left_out, locked: false, reader }
+    Opened { size: None, entries: list.entries, left_out: list.left_out, locked: false, reader }
 }
 
 /// `notes.txt` in `notes.txt.gz`.
@@ -130,7 +128,7 @@ fn list<R: Read>(
         let kind = if kind.is_dir() || (kind.is_file() && is_folder) {
             EntryKind::Dir
         } else if details.is_sparse {
-            list.leave_out(&path, "it is stored in a way zipit can't read yet")?;
+            list.leave_out(&path, NOT_READABLE_YET)?;
             continue;
         } else if kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse() {
             EntryKind::File { size: item.size(), runs: Vec::new() }
@@ -140,7 +138,7 @@ fn list<R: Read>(
             let original = by_name.get(&tidy(&link));
             let size = original.and_then(|&(_, entry)| list.entries.get(entry)?.file_size());
             let Some(size) = size else {
-                list.leave_out(&path, "the file it is linked to isn't in the archive")?;
+                list.leave_out(&path, NO_ORIGINAL)?;
                 continue;
             };
             number = original.and_then(|&(number, _)| number);

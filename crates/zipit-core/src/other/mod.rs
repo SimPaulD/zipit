@@ -3,9 +3,9 @@
 //! Each type has a reader that wraps a library, which only supplies names and data.
 //! Everything is written by the [`Sink`](crate::sink::Sink), like the files of a
 //! `.zipit` archive.
-#![allow(dead_code)] // until every reader is there
 
 pub(crate) mod parts;
+mod rar;
 mod seven;
 mod tar;
 mod zip;
@@ -112,6 +112,8 @@ pub const NO_DATE: i64 = i64::MIN;
 
 /// What a type's `open` returns.
 pub(crate) struct Opened {
+    /// The size of all its parts, if there are some that [`Parts`] doesn't know.
+    pub size: Option<u64>,
     pub entries: Vec<Entry>,
     /// What can't be extracted at all, such as a type of link that Windows doesn't have.
     pub left_out: Vec<Skipped>,
@@ -157,6 +159,14 @@ pub(crate) const NOT_ON_WINDOWS: &str = "Windows doesn't have this type of file"
 pub(crate) const NO_END: &str = "the end is missing, so the file isn't complete";
 
 pub(crate) const TOO_BIG: &str = "it needs more memory than this PC can spare";
+
+pub(crate) const CUT: &str = "the archive is cut short or damaged, so files may be missing";
+
+pub(crate) const NO_ORIGINAL: &str = "the file it is linked to isn't in the archive";
+
+pub(crate) const NOT_READABLE_YET: &str = "it is stored in a way zipit can't read yet";
+
+pub(crate) const DIFFERENT_PASSWORD: &str = "it has a different password";
 
 const TOO_SHORT: &str = "part of its data is missing";
 const TOO_LONG: &str = "it has more data than its size says";
@@ -304,7 +314,8 @@ pub(crate) fn open(
         Kind::Zip => zip::open(parts, progress),
         Kind::SevenZip => seven::open(parts, password, progress),
         Kind::Tar | Kind::Gz | Kind::Bz2 | Kind::Xz | Kind::Zst => tar::open(parts, kind, progress),
-        _ => Err(Error::NotSupported("this type of archive".into())),
+        Kind::Rar => rar::open(parts, password, progress),
+        Kind::Zipit => Err(Error::NotAnArchive),
     }
 }
 
@@ -512,7 +523,8 @@ mod tests {
             hidden: false,
         };
         let entries = files.iter().map(entry).collect();
-        let opened = Opened { entries, left_out: Vec::new(), locked, reader: Box::new(reader) };
+        let reader = Box::new(reader);
+        let opened = Opened { size: None, entries, left_out: Vec::new(), locked, reader };
         Archive::new_other(Path::new("a.zip"), Kind::Zip, 1000, opened)
     }
 
