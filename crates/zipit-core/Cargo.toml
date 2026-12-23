@@ -19,6 +19,15 @@ lzma-rust2.workspace = true
 postcard.workspace = true
 rayon.workspace = true
 serde.workspace = true
+sevenz-rust2 = { workspace = true, features = [
+    "aes256",
+    "brotli",
+    "bzip2",
+    "deflate",
+    "lz4",
+    "ppmd",
+    "zstd",
+] }
 tar.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true

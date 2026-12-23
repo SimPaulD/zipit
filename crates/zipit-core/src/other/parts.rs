@@ -76,6 +76,17 @@ impl Parts {
         }
     }
 
+    /// The archive's name without its extension.
+    pub fn stem(&self) -> String {
+        let name = Path::new(self.name());
+        name.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    /// Reads a little from anywhere, without a buffer. Returns how much there was.
+    pub fn read_at(&self, out: &mut [u8], at: u64) -> io::Result<usize> {
+        self.files.read_at(out, at).map_err(real)
+    }
+
     pub fn modified(&self) -> Option<SystemTime> {
         self.files.modified
     }

@@ -383,7 +383,7 @@ fn local_time(text: &str) -> i64 {
 fn zip_dates_are_local_unless_there_is_an_exact_one() {
     let dos = |month: u16| (41 << 9 | month << 5 | 15, 12 << 11 | 30 << 5 | 7);
     let unix = [&b"UT\x05\0\x01"[..], &1_000_000_000u32.to_le_bytes()].concat();
-    let ntfs_time = 116_444_736_000_000_000u64 + 1_000_000_000_1234567;
+    let ntfs_time = 116_444_736_000_000_000u64 + 10_000_000_001_234_567;
     let ntfs = [&b"\x0a\0\x20\0\0\0\0\0\x01\0\x18\0"[..], &ntfs_time.to_le_bytes(), &[1; 16]];
     let both = [&unix[..], &ntfs.concat()].concat();
     let mut zip = Zip::default();
@@ -516,6 +516,177 @@ fn a_zip_that_is_not_whole_says_why() {
     assert!(text.ends_with("cut.zip.002 is missing, which is a part of this archive"), "{text}");
 }
 
+#[test]
+fn seven_zip_files_of_other_programs() {
+    let open = |name: &str| name.starts_with("nanazip-") && !name.contains("password");
+    check_all(samples("7z", open), None, Duration::from_micros(1));
+    let locked = |name: &str| name.contains("password");
+    check_all(samples("7z", locked), Some("correct horse"), Duration::from_micros(1));
+}
+
+/// Like a program: the same place called from everywhere, and tables of numbers.
+fn program() -> Vec<u8> {
+    let noise = zipit_testkit::noise("program", 4000);
+    let mut data = b"MZ".to_vec();
+    for i in 0..4000u32 {
+        data.push(0xe8);
+        data.extend((0x20_0000u32.wrapping_sub(i * 6)).to_le_bytes());
+        data.push(noise[i as usize]);
+    }
+    data
+}
+
+/// Over a megabyte for each of several threads.
+fn long_text() -> Vec<u8> {
+    let line = |n: u32| format!("line {} of something long\n", n * 7919 % 4096);
+    (0..240_000).map(line).collect::<String>().into_bytes()
+}
+
+#[test]
+fn seven_zip_files_with_filters_and_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    for (starts, name, data) in
+        [("program-", "program.exe", program()), ("long-", "long.txt", long_text())]
+    {
+        for path in samples("7z", |name| name.starts_with(starts)) {
+            let archive = Archive::open(&path).unwrap();
+            for threads in [1, 8] {
+                let options = ExtractOptions {
+                    threads,
+                    existing: zipit_core::Existing::Overwrite,
+                    ..Default::default()
+                };
+                let report = extract(&archive, dir.path(), &options, &()).unwrap();
+                assert_eq!(report.skipped, [], "{}", path.display());
+                assert!(fs::read(dir.path().join(name)).unwrap() == data, "{}", path.display());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_locked_seven_zip_needs_the_right_password() {
+    let (right, wrong) = ("correct horse", "correct mouse");
+    let (right, wrong) = (Password::new(right.into()), Password::new(wrong.into()));
+    let hidden = fixtures("7z").join("nanazip-password-hidden.7z");
+    assert!(matches!(Archive::open(&hidden), Err(Error::PasswordNeeded)));
+    let result = Archive::open_with(&hidden, Some(&wrong), &());
+    assert!(matches!(result, Err(Error::WrongPassword)), "{:?}", result.err());
+    assert!(!Archive::open_with(&hidden, Some(&right), &()).unwrap().locked());
+    for name in ["nanazip-password-solid.7z", "nanazip-password-stored.7z"] {
+        let archive = Archive::open(&fixtures("7z").join(name)).unwrap();
+        assert!(archive.locked(), "{name}");
+        assert!(matches!(archive.unlock(&wrong), Err(Error::WrongPassword)), "{name}");
+        assert!(archive.locked(), "{name}");
+        archive.unlock(&right).unwrap();
+        assert!(!archive.locked(), "{name}");
+    }
+}
+
+#[test]
+fn a_damaged_block_costs_only_its_own_files() {
+    let whole = fs::read(fixtures("7z").join("nanazip-not-solid.7z")).unwrap();
+    let mut damaged = whole.clone();
+    damaged[32 + 20] ^= 1;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.7z");
+    fs::write(&path, damaged).unwrap();
+    let archive = Archive::open(&path).unwrap();
+    let report = extract(&archive, &dir.path().join("out"), &Default::default(), &()).unwrap();
+    assert_eq!((report.files, report.skipped.len()), (4, 1), "{:?}", report.skipped);
+    assert!(report.skipped[0].reason.starts_with("it is damaged"), "{:?}", report.skipped);
+}
+
+#[test]
+fn a_missing_part_of_a_seven_zip_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    for part in ["nanazip-parts.7z.001", "nanazip-parts.7z.002"] {
+        fs::copy(fixtures("7z").join(part), dir.path().join(part)).unwrap();
+    }
+    let result = Archive::open(&dir.path().join("nanazip-parts.7z.002"));
+    let missing = dir.path().join("nanazip-parts.7z.003");
+    assert!(
+        matches!(&result, Err(Error::MissingPart(path)) if *path == missing),
+        "{:?}",
+        result.err()
+    );
+    let cut = dir.path().join("cut.7z");
+    fs::copy(fixtures("7z").join("nanazip-parts.7z.001"), &cut).unwrap();
+    let text = Archive::open(&cut).err().unwrap().to_string();
+    assert!(text.contains("the end is missing"), "{text}");
+}
+
+const DEFLATE: &[u8] = &[4, 1, 8];
+const LZMA2: &[u8] = &[0x21];
+const COPY: &[u8] = &[0];
+
+fn deflated(data: &[u8]) -> Vec<u8> {
+    let mut packed = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut packed, data).unwrap();
+    packed.finish().unwrap()
+}
+
+#[test]
+fn seven_zip_items_without_data() {
+    let archive = SevenZip {
+        method: (COPY, &[]),
+        packed: b"abc",
+        files: &[("a.txt", 1), (r"old\b.txt", 2)],
+        empty: &[("nothing", false), ("deleted", true)],
+    };
+    let (files, skipped) = extracted("a.7z", &archive.bytes());
+    let want = [("a.txt", "a"), ("nothing", ""), ("old/", ""), ("old/b.txt", "bc")];
+    assert_eq!((files, skipped), (pairs(&want), vec![]));
+}
+
+#[test]
+fn one_file_from_the_end_of_a_block() {
+    let zeros = 200 << 20;
+    let packed = deflated(&[&vec![0; zeros][..], b"last"].concat());
+    let archive = SevenZip {
+        method: (DEFLATE, &[]),
+        packed: &packed,
+        files: &[("zeros", zeros as u64), ("last.txt", 4)],
+        empty: &[],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (path, dest) = (dir.path().join("a.7z"), dir.path().join("out"));
+    fs::write(&path, archive.bytes()).unwrap();
+    let archive = Archive::open(&path).unwrap();
+    let options = ExtractOptions { only: Some("last.txt".into()), ..Default::default() };
+    let start = std::time::Instant::now();
+    let result = extract(&archive, &dest, &options, &CancelSoon::default());
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    assert_eq!(extract(&archive, &dest, &options, &()).unwrap().files, 1);
+    assert_eq!(listing(&dest), ["last.txt"]);
+    assert_eq!(fs::read(dest.join("last.txt")).unwrap(), b"last");
+}
+
+#[test]
+fn a_block_that_needs_too_much_memory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.7z");
+    let archive = SevenZip {
+        method: (LZMA2, &[39]), // a dictionary of 3 GB
+        packed: &[0],
+        files: &[("huge", 5 << 30)],
+        empty: &[("small", false)],
+    };
+    fs::write(&path, archive.bytes()).unwrap();
+    let archive = Archive::open(&path).unwrap();
+    let options =
+        ExtractOptions { memory_limit: 1 << 30, only: Some("huge".into()), ..Default::default() };
+    // Free space is checked first, so this may stop there on a full drive.
+    match extract(&archive, &dir.path().join("out"), &options, &()) {
+        Ok(report) => {
+            let reason = "it needs more memory than this PC can spare";
+            assert_eq!(report.skipped[0].reason, reason);
+        }
+        Err(e) => assert!(matches!(e, Error::NotEnoughSpace { .. }), "{e:?}"),
+    }
+}
+
 /// Makes the samples again. Needs NanaZip's `7z` and Windows' own `tar`.
 #[test]
 #[ignore = "changes the samples"]
@@ -574,6 +745,38 @@ fn make_samples() {
     nanazip("zip", "nanazip-two-passwords.zip", "a -tzip OUT 日本語.txt notes.txt -pone");
     nanazip("zip", "nanazip-two-passwords.zip", "d OUT notes.txt");
     nanazip("zip", "nanazip-two-passwords.zip", "a -tzip OUT notes.txt -ptwo");
+    for (name, options) in [
+        ("lzma2", "-m0=LZMA2"),
+        ("lzma", "-m0=LZMA"),
+        ("ppmd", "-m0=PPMd"),
+        ("bzip2", "-m0=BZip2"),
+        ("deflate", "-m0=Deflate"),
+        ("zstd", "-m0=zstd"),
+        ("lz4", "-m0=lz4"),
+        ("brotli", "-m0=brotli"),
+        ("stored", "-m0=Copy"),
+        ("not-solid", "-ms=off"),
+        ("plain-header", "-mhc=off"),
+        ("password-solid", "-pcorrect\u{a0}horse"),
+        ("password-stored", "-m0=Copy -pcorrect\u{a0}horse"),
+        ("password-hidden", "-pcorrect\u{a0}horse -mhe=on"),
+        ("parts", "-m0=Copy -v20k"),
+    ] {
+        run("7z", "7z", &format!("nanazip-{name}.7z"), &format!("a -t7z OUT ALL {options}"));
+    }
+    fs::write(dir.path().join("program.exe"), program()).unwrap();
+    for (name, options) in [
+        ("bcj2", "-mf=BCJ2"),
+        ("bcj", "-mf=BCJ -m0=LZMA"),
+        ("arm64", "-mf=ARM64"),
+        ("delta", "-mf=Delta:4"),
+    ] {
+        let name = format!("program-{name}.7z");
+        run("7z", "7z", &name, &format!("a -t7z OUT program.exe {options}"));
+    }
+    fs::write(dir.path().join("long.txt"), long_text()).unwrap();
+    nanazip("7z", "long-chunks.7z", "a -t7z OUT long.txt -m0=LZMA2:d64k:c1m -mmt4");
+    nanazip("7z", "long-one-chunk.7z", "a -t7z OUT long.txt -m0=LZMA2:d1m -mmt1");
     windows("zip", "windows.zip", "-a --options zip:hdrcharset=UTF-8 -cf OUT ALL");
     nanazip("tar", "notes.txt.gz", "a -tgzip OUT notes.txt");
     nanazip("tar", "notes.txt.bz2", "a -tbzip2 OUT notes.txt");

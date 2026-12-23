@@ -172,3 +172,61 @@ impl Zip {
         end
     }
 }
+
+/// A `.7z` with one block, written byte by byte.
+pub struct SevenZip<'a> {
+    /// The method's number and its settings.
+    pub method: (&'a [u8], &'a [u8]),
+    pub packed: &'a [u8],
+    /// The files in the block, with their sizes.
+    pub files: &'a [(&'a str, u64)],
+    /// Files without data; `true` means that extracting should delete them.
+    pub empty: &'a [(&'a str, bool)],
+}
+
+impl SevenZip<'_> {
+    pub fn bytes(&self) -> Vec<u8> {
+        let number = |n: u64| [&[0xff], &n.to_le_bytes()[..]].concat();
+        let bits = |bits: Vec<bool>| -> Vec<u8> {
+            let byte = |bits: &[bool]| {
+                (0..8).map(|i| u8::from(bits.get(i) == Some(&true)) << (7 - i)).sum()
+            };
+            bits.chunks(8).map(byte).collect()
+        };
+        let property =
+            |id: u8, data: Vec<u8>| [&[id][..], &number(data.len() as u64), &data].concat();
+        let (id, settings) = self.method;
+        let total = self.files.iter().map(|(_, size)| size).sum();
+        let mut header = vec![1, 4, 6, 0, 1, 9];
+        header.extend([&number(self.packed.len() as u64)[..], &[0]].concat());
+        header.extend([7, 11, 1, 0, 1, id.len() as u8 | 0x20]);
+        header
+            .extend([id, &[settings.len() as u8], settings, &[12], &number(total), &[0]].concat());
+        header.extend([&[8, 13][..], &number(self.files.len() as u64), &[9]].concat());
+        for (_, size) in &self.files[..self.files.len() - 1] {
+            header.extend(number(*size));
+        }
+        header.extend([0, 0, 5]);
+        header.extend(number((self.files.len() + self.empty.len()) as u64));
+        if !self.empty.is_empty() {
+            let is_empty = self.files.iter().map(|_| false).chain(self.empty.iter().map(|_| true));
+            header.extend(property(14, bits(is_empty.collect())));
+            header.extend(property(15, bits(self.empty.iter().map(|_| true).collect())));
+            header.extend(property(16, bits(self.empty.iter().map(|&(_, anti)| anti).collect())));
+        }
+        let names =
+            self.files.iter().map(|(name, _)| name).chain(self.empty.iter().map(|(name, _)| name));
+        let names =
+            names.flat_map(|name| name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        header.extend(property(17, [0].into_iter().chain(names).collect()));
+        header.extend([0, 0]);
+        let crc = |data: &[u8]| {
+            let mut crc = flate2::Crc::new();
+            crc.update(data);
+            crc.sum().to_le_bytes()
+        };
+        let sizes = [self.packed.len() as u64, header.len() as u64].map(u64::to_le_bytes).concat();
+        let start = [&sizes[..], &crc(&header)].concat();
+        [b"7z\xbc\xaf\x27\x1c\0\x04", &crc(&start)[..], &start, self.packed, &header].concat()
+    }
+}

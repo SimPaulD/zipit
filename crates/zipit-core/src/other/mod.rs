@@ -6,6 +6,7 @@
 #![allow(dead_code)] // until every reader is there
 
 pub(crate) mod parts;
+mod seven;
 mod tar;
 mod zip;
 
@@ -153,6 +154,10 @@ pub(crate) const LONGEST_PATH: u64 = 32 << 10;
 
 pub(crate) const NOT_ON_WINDOWS: &str = "Windows doesn't have this type of file";
 
+pub(crate) const NO_END: &str = "the end is missing, so the file isn't complete";
+
+pub(crate) const TOO_BIG: &str = "it needs more memory than this PC can spare";
+
 const TOO_SHORT: &str = "part of its data is missing";
 const TOO_LONG: &str = "it has more data than its size says";
 
@@ -292,11 +297,12 @@ pub(crate) fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
 pub(crate) fn open(
     parts: Parts,
     kind: Kind,
-    _password: Option<&Password>,
+    password: Option<&Password>,
     progress: &dyn Progress,
 ) -> Result<Opened> {
     match kind {
         Kind::Zip => zip::open(parts, progress),
+        Kind::SevenZip => seven::open(parts, password, progress),
         Kind::Tar | Kind::Gz | Kind::Bz2 | Kind::Xz | Kind::Zst => tar::open(parts, kind, progress),
         _ => Err(Error::NotSupported("this type of archive".into())),
     }

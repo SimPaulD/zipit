@@ -8,7 +8,7 @@ use zip::{CompressionMethod, ZipArchive};
 
 use super::parts::Parts;
 use super::{
-    LONGEST_PATH, List, NO_DATE, NOT_ON_WINDOWS, Opened, Password, Reader, Room, Run, fill,
+    LONGEST_PATH, List, NO_DATE, NO_END, NOT_ON_WINDOWS, Opened, Password, Reader, Room, Run, fill,
     guarded, in_parallel, memory_limit, problem, tidy,
 };
 use crate::format::{Entry, EntryKind};
@@ -104,8 +104,6 @@ fn check_end(parts: &mut Parts) -> Result<()> {
     let memory = count.min(size / 46) * FILE_MEMORY + 3 * size;
     if memory > memory_limit() { Err(Error::NotEnoughMemory) } else { Ok(()) }
 }
-
-const NO_END: &str = "the end is missing, so the file isn't complete";
 
 fn split() -> Error {
     Error::NotSupported("archives that are split this way".into())

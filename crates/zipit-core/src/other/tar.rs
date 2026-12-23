@@ -6,7 +6,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
 use std::rc::Rc;
 use std::time::SystemTime;
 
@@ -69,14 +68,12 @@ fn opened(list: List, reader: impl Reader + 'static) -> Opened {
 
 /// `notes.txt` in `notes.txt.gz`.
 fn single_file(parts: &Parts, size: u64) -> Entry {
-    let name = Path::new(parts.name());
-    let name = if name.extension().is_some() { name.file_stem() } else { name.file_name() };
     let modified = parts.modified().and_then(|date| {
         let since = date.duration_since(SystemTime::UNIX_EPOCH).ok()?;
         i64::try_from(since.as_nanos()).ok()
     });
     Entry {
-        path: name.unwrap_or_default().to_string_lossy().into_owned(),
+        path: parts.stem(),
         kind: EntryKind::File { size, runs: Vec::new() },
         modified_ns: modified.unwrap_or(NO_DATE),
         readonly: false,
