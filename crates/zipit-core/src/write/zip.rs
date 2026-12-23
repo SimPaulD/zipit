@@ -5,16 +5,13 @@
 
 use std::fs::File;
 use std::io::{self, Read, SeekFrom};
-use std::os::windows::fs::FileExt;
-use std::path::Path;
 
 use flate2::Crc;
 
 use super::aes::Lock;
 use super::deflate::{self, WINDOW, deflate};
 use super::pipeline::{self, Emit, Part, Stop};
-use super::{Target, Written};
-use crate::codec::shrinks;
+use super::{GREW, Target, Written, read_all, seems_to_shrink};
 use crate::scan::{FileKind, ItemKind, Scan, ScanItem};
 use crate::{Error, PackOptions, Password, Progress, Result, Skipped, winfs};
 
@@ -50,7 +47,7 @@ pub(super) fn write(
                     for file in files {
                         match file {
                             Ok((head, data)) => {
-                                written.add(&head);
+                                written.add(head.file_size());
                                 zip.add(head, &data)?;
                             }
                             Err(skipped) => written.unreadable(skipped),
@@ -71,7 +68,7 @@ pub(super) fn write(
                         let start = large.head.at;
                         let head = large.finish(&mut zip)?;
                         if head.fits() {
-                            written.add(&head);
+                            written.add(head.file_size());
                             zip.finish_file(head)?;
                         } else {
                             zip.cut(start)?;
@@ -95,18 +92,6 @@ pub(super) fn write(
     )?;
     zip.finish()?;
     Ok(written)
-}
-
-const GREW: &str = "it grew while it was being packed";
-
-impl Written {
-    fn add(&mut self, head: &Head) {
-        self.entries += 1;
-        if let ItemKind::File { .. } = head.item.kind {
-            self.files += 1;
-            self.raw_bytes += head.size;
-        }
-    }
 }
 
 enum Job {
@@ -207,20 +192,6 @@ fn read_large(
     }
 }
 
-/// Looks at samples from everywhere in the file.
-fn seems_to_shrink(file: &File, size: u64) -> io::Result<bool> {
-    const SAMPLES: u64 = 16;
-    const SAMPLE: usize = 32 << 10;
-    let mut samples = vec![0; SAMPLES as usize * SAMPLE];
-    let mut len = 0;
-    for i in 0..SAMPLES {
-        len += file.seek_read(&mut samples[len..][..SAMPLE], size / SAMPLES * i)?;
-    }
-    // Reading at a place has moved the file's own one.
-    io::Seek::seek(&mut &*file, SeekFrom::Start(0))?;
-    Ok(shrinks(&samples[..len]).unwrap_or(true))
-}
-
 fn compress(job: Job, level: u32, password: Option<&Password>, part: &Part) -> Result<Done> {
     Ok(match job {
         Job::Items(items) => {
@@ -257,13 +228,18 @@ fn pack_item(
     level: u32,
     password: Option<&Password>,
 ) -> Result<std::result::Result<Packed, Skipped>> {
+    /// In case it has grown since it was found.
+    const MOST: u64 = 64 << 20;
     let (content, is_packed) = match &item.kind {
         ItemKind::Dir => (Vec::new(), true),
         ItemKind::Link { target, .. } => (target.clone().into_bytes(), true),
-        ItemKind::File { size, kind } => match read_small(&item.source, *size) {
-            Ok(content) => (content, *kind == FileKind::Packed),
-            Err(e) => return Ok(Err(Skipped { path: item.source, reason: e.to_string() })),
-        },
+        ItemKind::File { size, kind } => {
+            let mut content = Vec::with_capacity(*size as usize + 1);
+            if let Err(e) = read_all(&item.source, MOST, &mut content) {
+                return Ok(Err(Skipped { path: item.source, reason: e.to_string() }));
+            }
+            (content, *kind == FileKind::Packed)
+        }
     };
     // Links are read before anybody asks for a password, and names aren't secret here.
     let password = password.filter(|_| matches!(item.kind, ItemKind::File { .. }));
@@ -286,13 +262,6 @@ fn pack_item(
     }
     (head.crc, head.packed) = (crc.sum(), data.len() as u64);
     Ok(Ok((head, data)))
-}
-
-fn read_small(path: &Path, size: u64) -> io::Result<Vec<u8>> {
-    const MOST: u64 = 64 << 20;
-    let mut content = Vec::with_capacity(size as usize + 1);
-    let read = File::open(path)?.take(MOST).read_to_end(&mut content)?;
-    if (read as u64) < MOST { Ok(content) } else { Err(io::Error::other(GREW)) }
 }
 
 /// A file that is written piece by piece.
@@ -369,6 +338,11 @@ impl Head {
     fn new(item: ScanItem, method: u16) -> Self {
         let (crc, size, packed, at) = (0, 0, 0, 0);
         Self { item, method, crc, size, packed, is_locked: false, has_long_sizes: false, at }
+    }
+
+    /// None if it isn't a file.
+    fn file_size(&self) -> Option<u64> {
+        matches!(self.item.kind, ItemKind::File { .. }).then_some(self.size)
     }
 
     fn fits(&self) -> bool {

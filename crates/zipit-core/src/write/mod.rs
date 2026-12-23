@@ -4,12 +4,16 @@
 mod aes;
 mod deflate;
 mod pipeline;
+mod seven;
 mod zip;
 mod zipit;
 
-use std::io::{self, Seek, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::FileExt;
 use std::path::Path;
 
+use crate::codec::shrinks;
 use crate::scan::Scan;
 use crate::{Error, PackOptions, Progress, Result, Skipped};
 
@@ -110,6 +114,13 @@ impl Written {
         Self { skipped, unreadable: scan.unreadable, ..Default::default() }
     }
 
+    /// Without a size, it is a folder or a link.
+    fn add(&mut self, file_size: Option<u64>) {
+        self.entries += 1;
+        self.files += u64::from(file_size.is_some());
+        self.raw_bytes += file_size.unwrap_or(0);
+    }
+
     fn unreadable(&mut self, skipped: Skipped) {
         self.unreadable = true;
         self.skipped.push(skipped);
@@ -125,8 +136,36 @@ pub(crate) fn write(
     match opts.kind {
         PackKind::Zipit => zipit::write(scan, out, opts, progress),
         PackKind::Zip => zip::write(scan, out, opts, progress),
+        PackKind::SevenZip => seven::write(scan, out, opts, progress),
         kind => Err(Error::CantCreate(kind.ending().to_owned())),
     }
+}
+
+const GREW: &str = "it grew while it was being packed";
+
+/// Adds the content of a file that should be much smaller than `most` bytes.
+fn read_all(path: &Path, most: u64, content: &mut Vec<u8>) -> io::Result<()> {
+    let start = content.len();
+    let read = File::open(path).and_then(|file| file.take(most).read_to_end(content));
+    let read = match read {
+        Ok(n) if n as u64 == most => Err(io::Error::other(GREW)),
+        read => read.map(|_| ()),
+    };
+    read.inspect_err(|_| content.truncate(start))
+}
+
+/// Looks at samples from everywhere in the file.
+fn seems_to_shrink(file: &File, size: u64) -> io::Result<bool> {
+    const SAMPLES: u64 = 16;
+    const SAMPLE: usize = 32 << 10;
+    let mut samples = vec![0; SAMPLES as usize * SAMPLE];
+    let mut len = 0;
+    for i in 0..SAMPLES {
+        len += file.seek_read(&mut samples[len..][..SAMPLE], size / SAMPLES * i)?;
+    }
+    // Reading at a place has moved the file's own one.
+    (&mut &*file).seek(SeekFrom::Start(0))?;
+    Ok(shrinks(&samples[..len]).unwrap_or(true))
 }
 
 #[cfg(test)]

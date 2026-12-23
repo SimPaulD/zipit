@@ -4,11 +4,10 @@
 mod common;
 
 use std::fs::{self, File};
-use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use rayon::prelude::*;
@@ -17,9 +16,11 @@ use zipit_core::{
     pack, test_archive,
 };
 use zipit_testkit::{
-    check_small_tree, clear_readonly, compare_trees, noise, sample_tree, write_small_tree,
+    check_small_tree, clear_readonly, compare_trees, hex_noise, noise, sample_tree,
+    write_small_tree,
 };
 
+const ENDINGS: [&str; 2] = ["zip", "7z"];
 const MODES: [Mode; 3] = [Mode::Fast, Mode::Balanced, Mode::Max];
 /// Has a letter of old encodings, one that they lack, and one outside of the first 65,536.
 const PASSWORD: &str = "pä55 ț🔑";
@@ -129,6 +130,7 @@ fn mixed_tree(root: &Path) {
         ("large noise", noise("large", 3_333_333)),
         ("noise", noise("small", 100_001)),
         ("picture.png", [b"\x89PNG\r\n\x1a\n".to_vec(), noise("png", 2_500_000)].concat()),
+        ("program.exe", [b"MZ".to_vec(), hex_noise("program", 200_000)].concat()),
     ] {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -137,17 +139,50 @@ fn mixed_tree(root: &Path) {
 }
 
 #[test]
-fn everybody_reads_our_zip_files() {
+fn everybody_reads_our_archives() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     sample_tree(&src);
-    MODES.par_iter().for_each(|&mode| {
-        let out = dir.path().join(format!("{mode:?}.zip"));
-        let report = pack_all(&src, &out, &options(&out, mode));
-        assert!(report.packed_bytes < 61_000_000, "{mode:?}: {}", report.packed_bytes);
-        everybody_reads(&out, None, &src);
+    ENDINGS.par_iter().for_each(|ending| {
+        MODES.par_iter().for_each(|&mode| {
+            let out = dir.path().join(format!("{mode:?}.{ending}"));
+            let report = pack_all(&src, &out, &options(&out, mode));
+            assert!(report.packed_bytes < 61_000_000, "{mode:?}: {}", report.packed_bytes);
+            everybody_reads(&out, None, &src);
+        });
     });
     clear_readonly(dir.path());
+}
+
+#[test]
+fn a_7z_compresses_each_kind_of_file_its_own_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("src"), dir.path().join("a.7z"));
+    mixed_tree(&src);
+    // Larger than a block of this mode.
+    fs::write(src.join("huge.txt"), hex_noise("huge", 40_000_000)).unwrap();
+    fs::write(src.join("huge.jpg"), [b"\xff\xd8\xff", &noise("jpg", 17_000_000)[..]].concat())
+        .unwrap();
+    let report = pack_all(&src, &out, &options(&out, Mode::Fast));
+    assert_eq!(report.files, 16);
+    everybody_reads(&out, None, &src);
+    let (_, list) = run("7z", &["l", "-slt", "-sccUTF-8"], &[&out]);
+    for (name, method) in [
+        ("large noise", "Copy"),
+        ("picture.png", "Copy"),
+        ("huge.jpg", "Copy"),
+        ("large.txt", "LZMA2"),
+        ("huge.txt", "LZMA2"),
+        ("program.exe", "BCJ LZMA2"),
+    ] {
+        assert!(method_in(&list, name).starts_with(method), "{name}: {}", method_in(&list, name));
+    }
+}
+
+/// From what NanaZip says about each file.
+fn method_in<'a>(list: &'a str, name: &str) -> &'a str {
+    let at = list.find(&format!("Path = {name}\r\n")).unwrap_or_else(|| panic!("{list}"));
+    list[at..].split("Method = ").nth(1).unwrap().lines().next().unwrap()
 }
 
 #[test]
@@ -156,7 +191,7 @@ fn a_zip_holds_every_name_and_size() {
     let (src, out) = (dir.path().join("src"), dir.path().join("a.zip"));
     mixed_tree(&src);
     let report = pack_all(&src, &out, &options(&out, Mode::Balanced));
-    assert_eq!(report.files, 13);
+    assert_eq!(report.files, 14);
     everybody_reads(&out, None, &src);
     // What can't shrink is stored as it is.
     let (_, list) = run("7z", &["l", "-slt", "-sccUTF-8"], &[&out]);
@@ -167,9 +202,7 @@ fn a_zip_holds_every_name_and_size() {
         ("large.txt", "Deflate"),
         ("notes.txt", "Deflate"),
     ] {
-        let at = list.find(&format!("Path = {name}\r\n")).unwrap_or_else(|| panic!("{list}"));
-        let found = list[at..].split("Method = ").nth(1).unwrap().lines().next().unwrap();
-        assert_eq!(found, method, "{name}");
+        assert_eq!(method_in(&list, name), method, "{name}");
     }
 }
 
@@ -189,18 +222,15 @@ fn windows_reads_our_zip_files() {
 
 #[test]
 #[ignore = "takes long and needs 5 GB"]
-fn a_zip_holds_a_file_larger_than_the_old_format_could() {
+fn an_archive_holds_a_file_larger_than_4_gb() {
     let dir = tempfile::tempdir().unwrap();
-    let (src, out) = (dir.path().join("src"), dir.path().join("a.zip"));
+    let src = dir.path().join("src");
     fs::create_dir(&src).unwrap();
     File::create(src.join("zeros")).unwrap().set_len(4_500_000_000).unwrap();
     fs::write(src.join("zz after"), "after").unwrap();
-    for key in [None, Some(PASSWORD)] {
-        let opts = PackOptions {
-            overwrite: true,
-            password: key.map(password),
-            ..options(&out, Mode::Fast)
-        };
+    for (ending, key) in [("zip", None), ("zip", Some(PASSWORD)), ("7z", Some(PASSWORD))] {
+        let out = dir.path().join(format!("{}.{ending}", key.is_some()));
+        let opts = PackOptions { password: key.map(password), ..options(&out, Mode::Fast) };
         let report = pack_all(&src, &out, &opts);
         assert_eq!(report.raw_bytes, 4_500_000_005);
         let (ok, text) = nanazip("t", &out, key.unwrap_or(""));
@@ -222,19 +252,49 @@ fn a_password_protects_a_zip() {
 
     let (_, list) = run("7z", &["l", "-slt", "-sccUTF-8"], &[&out]);
     let methods: Vec<_> = list.lines().filter_map(|line| line.strip_prefix("Method = ")).collect();
-    let with_content = 12;
+    let with_content = 13;
     assert_eq!(methods.iter().filter(|m| m.contains("AES-256")).count(), with_content, "{list}");
-    for wrong in ["", "pä55 ț", "pa55 t"] {
-        assert!(!nanazip("t", &out, wrong).0, "NanaZip accepts {wrong:?}");
-        if !wrong.is_empty() {
-            let result = Archive::open_with(&out, Some(&password(wrong)), &());
-            assert!(matches!(result, Err(Error::WrongPassword)), "{wrong:?}");
-        }
-    }
+    refuses_wrong_passwords(&out);
     // Two archives of the same files have nothing in common that could be compared.
     let again = dir.path().join("b.zip");
     pack_all(&src, &again, &opts);
     assert!(fs::read(&out).unwrap() != fs::read(&again).unwrap());
+}
+
+fn refuses_wrong_passwords(archive: &Path) {
+    for wrong in ["", "pä55 ț", "pa55 t"] {
+        assert!(!nanazip("t", archive, wrong).0, "NanaZip accepts {wrong:?}");
+        if !wrong.is_empty() {
+            let result = Archive::open_with(archive, Some(&password(wrong)), &());
+            assert!(matches!(result, Err(Error::WrongPassword)), "{wrong:?}");
+        }
+    }
+}
+
+#[test]
+fn a_password_hides_even_the_names_in_a_7z() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("src"), dir.path().join("a.7z"));
+    mixed_tree(&src);
+    fs::write(src.join("huge.txt"), hex_noise("huge", 20_000_000)).unwrap();
+    let key = Some(password(PASSWORD));
+    let opts = PackOptions { password: key.clone(), ..options(&out, Mode::Fast) };
+    pack_all(&src, &out, &opts);
+    everybody_reads(&out, Some(PASSWORD), &src);
+    refuses_wrong_passwords(&out);
+    assert!(matches!(Archive::open(&out), Err(Error::PasswordNeeded)));
+    let (ok, list) = nanazip("l", &out, "");
+    assert!(!ok && !list.contains("notes.txt"), "{list}");
+    let (ok, list) = run("7z", &["l", "-slt", &format!("-p{PASSWORD}")], &[&out]);
+    let methods: Vec<_> = list.lines().filter_map(|line| line.strip_prefix("Method = ")).collect();
+    assert!(ok && methods.iter().all(|m| m.is_empty() || m.contains("7zAES")), "{methods:?}");
+
+    // Names are secrets too if there is nothing else.
+    let (names, out) = (dir.path().join("names"), dir.path().join("b.7z"));
+    fs::create_dir_all(names.join("secret folder")).unwrap();
+    pack_all(&names, &out, &PackOptions { password: key, ..options(&out, Mode::Fast) });
+    assert!(matches!(Archive::open(&out), Err(Error::PasswordNeeded)));
+    everybody_reads(&out, Some(PASSWORD), &names);
 }
 
 /// Keeps a part of a file locked, so that reading fails in the middle.
@@ -269,38 +329,60 @@ impl Drop for Locked {
 }
 
 #[test]
-fn what_cannot_be_read_is_left_out_of_a_zip() {
-    let dir = tempfile::tempdir().unwrap();
-    let (src, out) = (dir.path().join("src"), dir.path().join("a.zip"));
-    mixed_tree(&src);
-    let half = Locked::at(&src.join("large.txt"), 3_500_000);
-    let closed = [src.join("notes.txt"), src.join("large noise")];
-    let open = |path: &PathBuf| File::options().read(true).share_mode(0).open(path).unwrap();
-    let holds: Vec<_> = closed.iter().map(open).collect();
-    let report = pack(std::slice::from_ref(&src), &out, &options(&out, Mode::Fast), &()).unwrap();
-    let mut skipped: Vec<_> = report.skipped.iter().map(|s| s.path.clone()).collect();
-    skipped.sort();
-    assert_eq!(skipped, [src.join("large noise"), src.join("large.txt"), src.join("notes.txt")]);
-    assert_eq!(report.files, 10);
-    drop((half, holds));
-    for name in ["large noise", "large.txt", "notes.txt"] {
-        fs::remove_file(src.join(name)).unwrap();
-    }
-    everybody_reads(&out, None, &src);
-    // Nothing of them stays behind either.
-    let without = dir.path().join("b.zip");
-    pack_all(&src, &without, &options(&without, Mode::Fast));
-    assert!(fs::read(&out).unwrap() == fs::read(&without).unwrap());
-}
-
-#[test]
-fn cancelling_leaves_nothing_of_a_zip() {
+fn what_cannot_be_read_is_left_out() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     mixed_tree(&src);
-    File::create(src.join("huge")).unwrap().write_all(&noise("huge", 30_000_000)).unwrap();
-    let out = dir.path().join("a.zip");
-    let result = pack(&[src], &out, &options(&out, Mode::Max), &CancelSoon::default());
-    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
-    assert_eq!(listing(dir.path()), ["src"]);
+    fs::write(src.join("huge.txt"), hex_noise("huge", 24_000_000)).unwrap();
+    fs::write(src.join("huge.jpg"), [b"\xff\xd8\xff", &noise("jpg", 24_000_000)[..]].concat())
+        .unwrap();
+    let half = [
+        Locked::at(&src.join("large.txt"), 3_500_000),
+        Locked::at(&src.join("huge.txt"), 20_000_000),
+        Locked::at(&src.join("huge.jpg"), 20_000_000),
+    ];
+    let closed = [src.join("notes.txt"), src.join("large noise")];
+    let open = |path: &PathBuf| File::options().read(true).share_mode(0).open(path).unwrap();
+    let holds: Vec<_> = closed.iter().map(open).collect();
+    let names = ["huge.jpg", "huge.txt", "large noise", "large.txt", "notes.txt"]
+        .map(|name| src.join(name));
+    ENDINGS.par_iter().for_each(|ending| {
+        let out = dir.path().join(format!("a.{ending}"));
+        let opts = options(&out, Mode::Fast);
+        let report = pack(std::slice::from_ref(&src), &out, &opts, &()).unwrap();
+        let mut skipped: Vec<_> = report.skipped.iter().map(|s| s.path.clone()).collect();
+        skipped.sort();
+        assert_eq!(skipped, names, "{ending}");
+        assert_eq!(report.files, 11);
+    });
+    drop((half, holds));
+    names.iter().for_each(|path| fs::remove_file(path).unwrap());
+    ENDINGS.par_iter().for_each(|ending| {
+        let out = dir.path().join(format!("a.{ending}"));
+        everybody_reads(&out, None, &src);
+        // Nothing of them stays behind either.
+        let without = dir.path().join(format!("b.{ending}"));
+        pack_all(&src, &without, &options(&without, Mode::Fast));
+        assert!(fs::read(&out).unwrap() == fs::read(&without).unwrap(), "{ending}");
+    });
+}
+
+#[test]
+fn cancelling_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (many, huge) = (dir.path().join("many"), dir.path().join("huge"));
+    mixed_tree(&many);
+    // Larger than a block. In Max, it takes many times longer than the test allows.
+    fs::write(&huge, hex_noise("huge", 280_000_000)).unwrap();
+    for ending in ENDINGS {
+        let out = dir.path().join(format!("a.{ending}"));
+        for (src, wait) in [(&many, 0), (&many, 100), (&huge, 700)] {
+            let start = Instant::now() + Duration::from_millis(wait);
+            let result =
+                pack(std::slice::from_ref(src), &out, &options(&out, Mode::Max), &CancelAt(start));
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+            assert!(start.elapsed() < Duration::from_secs(4), "{ending}: {:?}", start.elapsed());
+            assert_eq!(listing(dir.path()), ["huge", "many"]);
+        }
+    }
 }
