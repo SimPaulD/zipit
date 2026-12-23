@@ -26,7 +26,6 @@ windows-sys = { workspace = true, features = [
 zstd.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true
 zipit-testkit.workspace = true
-["pure"] }
-zstd = { workspace = true, features = ["rust-backend"] }
