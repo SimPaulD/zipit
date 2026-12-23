@@ -14,7 +14,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::short_hash;
-use crate::{Error, Result};
+use crate::{Error, Result, winfs};
 
 pub const MAGIC: [u8; 8] = *b"ZIPIT\x1a\r\n";
 pub const VERSION: u16 = 1;
@@ -22,9 +22,12 @@ pub const MAX_BLOCK_RAW: u32 = 64 << 20;
 
 const HEADER_LEN: u64 = 16;
 const FOOTER_LEN: u64 = 48;
-/// These two limits stop a tiny hostile archive from filling the memory.
-const MAX_INDEX_RAW: u64 = 512 << 20;
-const MAX_ENTRIES: u32 = 20_000_000;
+/// About how many bytes each item takes in memory, here and later while extracting.
+/// A tiny hostile archive could otherwise fill the memory with its lists.
+const BLOCK_MEMORY: u64 = 64;
+const CHUNK_MEMORY: u64 = 24;
+const RUN_MEMORY: u64 = 100;
+const ENTRY_MEMORY: u64 = 500;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BlockInfo {
@@ -32,7 +35,8 @@ pub struct BlockInfo {
     pub packed_len: u32,
     pub raw_len: u32,
     pub method: u8,
-    /// Undone after decompression, last to first. Version 1 uses none.
+    /// What to undo after decompression: filter numbers and their settings. Version 1
+    /// knows none, and leaves out files that need one.
     pub filters: Vec<u8>,
     pub hash: [u8; 16],
 }
@@ -84,14 +88,12 @@ pub fn write_header(w: &mut impl Write) -> io::Result<()> {
 
 /// Writes the index and footer. `index_offset` is the current position in the archive.
 pub fn write_index(w: &mut impl Write, index: &Index, index_offset: u64) -> io::Result<()> {
-    let count = u32::try_from(index.entries.len()).unwrap_or(u32::MAX);
+    let count = u32::try_from(index.entries.len())
+        .map_err(|_| io::Error::other("too many files for one archive"))?;
     let mut raw =
         postcard::to_stdvec(&(&index.blocks, &index.chunks, count)).map_err(io::Error::other)?;
     for entry in &index.entries {
         raw = postcard::to_extend(entry, raw).map_err(io::Error::other)?;
-    }
-    if count > MAX_ENTRIES || raw.len() as u64 > MAX_INDEX_RAW {
-        return Err(io::Error::other("too many files for one archive"));
     }
     write_raw_index(w, &raw, index_offset)
 }
@@ -107,7 +109,13 @@ fn write_raw_index(w: &mut impl Write, raw: &[u8], index_offset: u64) -> io::Res
 }
 
 /// Reads the index and rejects anything that could not have been written by zipit.
+///
+/// Half of the memory is the limit for the index and what extracting it needs.
 pub fn read_index(file: &mut (impl Read + Seek)) -> Result<Index> {
+    read_index_within(file, winfs::total_ram() / 2)
+}
+
+fn read_index_within(file: &mut (impl Read + Seek), memory: u64) -> Result<Index> {
     let len = file.seek(SeekFrom::End(0))?;
     file.rewind()?;
     let mut header = Vec::new();
@@ -133,11 +141,11 @@ pub fn read_index(file: &mut (impl Read + Seek)) -> Result<Index> {
         number.copy_from_slice(&footer[at..at + 8]);
         u64::from_le_bytes(number)
     });
-    if offset < HEADER_LEN
-        || offset.checked_add(packed_len) != Some(len - FOOTER_LEN)
-        || raw_len > MAX_INDEX_RAW
-    {
+    if offset < HEADER_LEN || offset.checked_add(packed_len) != Some(len - FOOTER_LEN) {
         return Err(Error::damaged("the file list is not where it should be"));
+    }
+    if packed_len > memory {
+        return Err(Error::NotEnoughMemory);
     }
 
     file.seek(SeekFrom::Start(offset))?;
@@ -149,12 +157,13 @@ pub fn read_index(file: &mut (impl Read + Seek)) -> Result<Index> {
     // Grows as data arrives, so a false length can't reserve huge memory.
     let mut raw = Vec::new();
     zstd::stream::read::Decoder::new(&packed[..])
-        .and_then(|d| d.take(raw_len + 1).read_to_end(&mut raw))
+        .and_then(|d| d.take(raw_len.min(memory).saturating_add(1)).read_to_end(&mut raw))
         .map_err(|_| unreadable())?;
+    let memory = memory.checked_sub(raw.len() as u64).ok_or(Error::NotEnoughMemory)?;
     if raw.len() as u64 != raw_len {
         return Err(unreadable());
     }
-    let index = decode(&raw)?;
+    let index = Decoder { rest: &raw, memory }.index()?;
     index.validate(offset)?;
     Ok(index)
 }
@@ -167,30 +176,72 @@ fn unreadable() -> Error {
     Error::damaged("the file list can't be read")
 }
 
-fn decode(raw: &[u8]) -> Result<Index> {
-    let ((blocks, chunks, count), mut rest): ((_, _, u32), _) =
-        postcard::take_from_bytes(raw).map_err(|_| unreadable())?;
-    if count > MAX_ENTRIES {
-        return Err(Error::damaged("the file list claims too many files"));
+/// Reads what [`write_index`] wrote, item by item, and stops before the items take more
+/// than `memory` bytes.
+struct Decoder<'a> {
+    rest: &'a [u8],
+    memory: u64,
+}
+
+impl<'a> Decoder<'a> {
+    fn index(mut self) -> Result<Index> {
+        let blocks = self.list(BLOCK_MEMORY)?;
+        let chunks = self.list(CHUNK_MEMORY)?;
+        let count: u32 = self.item()?;
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            entries.push(self.entry()?);
+        }
+        if !self.rest.is_empty() {
+            return Err(unreadable());
+        }
+        Ok(Index { blocks, chunks, entries })
     }
-    let mut entries = Vec::new();
-    for _ in 0..count {
-        let (entry, after) = postcard::take_from_bytes(rest).map_err(|_| unreadable())?;
-        entries.push(entry);
-        rest = after;
+
+    /// The same as reading an [`Entry`] in one go, but its runs are counted first.
+    fn entry(&mut self) -> Result<Entry> {
+        let path: String = self.item()?;
+        // Extracting keeps about three copies of the name.
+        self.spend(ENTRY_MEMORY + 3 * path.len() as u64)?;
+        let kind = match self.item::<u32>()? {
+            0 => EntryKind::File { size: self.item()?, runs: self.list(RUN_MEMORY)? },
+            1 => EntryKind::Dir,
+            2 => EntryKind::Link { target: self.item()?, is_dir: self.item()? },
+            _ => return Err(unreadable()),
+        };
+        let (modified_ns, readonly, hidden) = self.item()?;
+        Ok(Entry { path, kind, modified_ns, readonly, hidden })
     }
-    if !rest.is_empty() {
-        return Err(unreadable());
+
+    fn list<T: Deserialize<'a>>(&mut self, memory_each: u64) -> Result<Vec<T>> {
+        let count: u64 = self.item()?;
+        // Every item takes at least a byte, so this is a false length.
+        if count > self.rest.len() as u64 {
+            return Err(unreadable());
+        }
+        self.spend(count.saturating_mul(memory_each))?;
+        let mut items = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            items.push(self.item()?);
+        }
+        Ok(items)
     }
-    Ok(Index { blocks, chunks, entries })
+
+    fn item<T: Deserialize<'a>>(&mut self) -> Result<T> {
+        let (item, rest) = postcard::take_from_bytes(self.rest).map_err(|_| unreadable())?;
+        self.rest = rest;
+        Ok(item)
+    }
+
+    fn spend(&mut self, bytes: u64) -> Result<()> {
+        self.memory = self.memory.checked_sub(bytes).ok_or(Error::NotEnoughMemory)?;
+        Ok(())
+    }
 }
 
 impl Index {
     fn validate(&self, index_offset: u64) -> Result<()> {
         for b in &self.blocks {
-            if !b.filters.is_empty() {
-                return Err(Error::NewerVersion);
-            }
             let end = b.offset.checked_add(b.packed_len.into());
             if b.offset < HEADER_LEN
                 || end.is_none_or(|end| end > index_offset)
@@ -340,15 +391,21 @@ mod tests {
     }
 
     #[test]
-    fn newer_versions_flags_and_filters_say_so() {
+    fn newer_versions_and_flags_say_so() {
         for (at, value) in [(8, 2), (10, 1)] {
             let mut b = bytes(&sample());
             b[at] = value;
             assert!(matches!(read(&b), Err(Error::NewerVersion)), "byte {at}");
         }
+    }
+
+    /// Whoever wants only the other files can still get them.
+    #[test]
+    fn a_block_from_a_newer_version_does_not_spoil_the_list() {
         let mut index = sample();
         index.blocks[0].filters = vec![1];
-        assert!(matches!(read(&bytes(&index)), Err(Error::NewerVersion)));
+        index.blocks[1].method = 9;
+        assert_eq!(read(&bytes(&index)).unwrap(), index);
     }
 
     #[test]
@@ -380,17 +437,37 @@ mod tests {
         assert!(matches!(read(&b), Err(Error::Damaged(_))));
     }
 
+    /// Tiny archives can hold huge lists, because lists of equal numbers shrink to nothing.
     #[test]
-    fn too_many_entries_are_refused_before_reading_them() {
-        let raw = postcard::to_stdvec(&([0u8; 0], [0u8; 0], 20_000_001u32)).unwrap();
-        // Empty lists are one zero byte each, whatever they hold.
-        let raw = [&[0, 0], &raw[..]].concat();
-        let mut b = Vec::new();
-        write_header(&mut b).unwrap();
-        write_raw_index(&mut b, &raw, 16).unwrap();
-        match read(&b) {
-            Err(Error::Damaged(why)) => assert!(why.contains("too many"), "{why}"),
-            other => panic!("{other:?}"),
+    fn a_list_that_needs_too_much_memory_is_refused() {
+        const MB: usize = 1 << 20;
+        let archive = |raw: &[u8]| {
+            let mut b = Vec::new();
+            write_header(&mut b).unwrap();
+            write_raw_index(&mut b, raw, 16).unwrap();
+            assert!(b.len() < 100_000);
+            b
+        };
+        let number = |n: usize| postcard::to_stdvec(&n).unwrap();
+        let file = |runs: usize| {
+            let start = [&[1, b'a', 0, 0][..], &number(runs)].concat();
+            [start, vec![0; 2 * runs], vec![0; 3]].concat()
+        };
+        let none = [0u8, 0];
+        let lists = [
+            ("blocks", [number(MB), vec![0; 21 * MB]].concat()),
+            ("chunks", [&[0][..], &number(5 * MB), &vec![0; 15 * MB]].concat()),
+            ("runs", [&none[..], &number(1), &file(4 * MB)].concat()),
+            ("files", [&none[..], &number(MB), &file(0).repeat(MB)].concat()),
+            ("text", vec![0; 65 * MB]),
+        ];
+        for (what, raw) in lists {
+            let result = read_index_within(&mut Cursor::new(archive(&raw)), 64 << 20);
+            assert!(matches!(result, Err(Error::NotEnoughMemory)), "{what}: {:?}", result.err());
+        }
+        // A false length is damage, and must not reserve anything.
+        for raw in [&number(usize::MAX)[..], &[&[0][..], &number(1 << 40)].concat()] {
+            assert!(matches!(read(&archive(raw)), Err(Error::Damaged(_))));
         }
     }
 }

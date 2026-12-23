@@ -58,8 +58,11 @@ pub struct Sink<'a> {
     links: Vec<(usize, Target)>,
     /// Folders that get the date the archive has for them.
     dated_folders: Vec<usize>,
-    /// Folders made here, parents first.
-    created: Vec<PathBuf>,
+    tree: Tree,
+    /// By folder number, whether it was made here.
+    made: Vec<bool>,
+    /// Folders above the destination that were made here, parents first.
+    made_above: Vec<PathBuf>,
     kept_existing: u64,
     skipped: Mutex<Vec<Skipped>>,
     finished: bool,
@@ -100,6 +103,7 @@ impl<'a> Sink<'a> {
         let mut skip = |path: &str, reason: &str| {
             skipped.push(Skipped { path: path.into(), reason: reason.to_owned() });
         };
+        let most_folders = winfs::total_ram() / 8 / FOLDER_MEMORY;
         let mut tree = Tree::default();
         let mut items = Vec::new();
         let mut listed_folders = Vec::new();
@@ -131,8 +135,8 @@ impl<'a> Sink<'a> {
             if let Err(reason) = added {
                 skip(&entry.path, reason);
             }
-            if tree.folders.len() > MAX_FOLDERS {
-                return Err(Error::damaged("it has too many folders"));
+            if tree.folders.len() as u64 > most_folders {
+                return Err(Error::NotEnoughMemory);
             }
         }
 
@@ -211,7 +215,9 @@ impl<'a> Sink<'a> {
             targets,
             links,
             dated_folders: Vec::new(),
-            created: Vec::new(),
+            made: vec![false; tree.folders.len() + 1],
+            made_above: Vec::new(),
+            tree,
             kept_existing,
             skipped: Mutex::new(skipped),
             finished: false,
@@ -219,9 +225,10 @@ impl<'a> Sink<'a> {
         if is_new {
             sink.create_new_root().map_err(io_error)?;
         }
-        let changeable = sink.create_folders(&tree, existing);
+        let changeable = sink.create_folders(existing);
         listed_folders.retain(|&(_, folder)| changeable.get(folder as usize) == Some(&true));
         sink.dated_folders = listed_folders.into_iter().map(|(i, _)| i).collect();
+        sink.tree.names = HashMap::new(); // only the folders are needed from here on
         Ok(sink)
     }
 
@@ -390,7 +397,7 @@ impl<'a> Sink<'a> {
         let missing: Vec<_> = missing.map(Path::to_path_buf).collect();
         for folder in missing.into_iter().rev() {
             fs::create_dir(&folder)?;
-            self.created.push(folder);
+            self.made_above.push(folder);
         }
         for n in 1.. {
             let mut name = OsString::from(&self.dest);
@@ -409,13 +416,13 @@ impl<'a> Sink<'a> {
 
     /// Returns, by folder number, whose dates may be changed: new folders, and with
     /// [`Existing::Overwrite`] also those that were there.
-    fn create_folders(&mut self, tree: &Tree, existing: Existing) -> Vec<bool> {
-        let mut changeable = vec![false; tree.folders.len() + 1];
-        for at in 0..tree.folders.len() {
-            let path = tree.path(&self.root, at);
+    fn create_folders(&mut self, existing: Existing) -> Vec<bool> {
+        let mut changeable = vec![false; self.made.len()];
+        for at in 0..self.tree.folders.len() {
+            let path = self.tree.path(&self.root, at);
             let problem = match fs::create_dir(&path) {
                 Ok(()) => {
-                    self.created.push(path);
+                    self.made[at + 1] = true;
                     changeable[at + 1] = true;
                     continue;
                 }
@@ -429,7 +436,7 @@ impl<'a> Sink<'a> {
                 }
                 Err(e) => e.to_string(),
             };
-            let name = tree.path(Path::new(""), at);
+            let name = self.tree.path(Path::new(""), at);
             lock(&self.skipped).push(Skipped { path: name, reason: problem });
         }
         changeable
@@ -516,14 +523,19 @@ impl Drop for Sink<'_> {
         }
         if self.root != self.dest {
             let _ = patiently(Duration::from_secs(1), || fs::remove_dir_all(&self.root));
+        } else {
+            for at in (0..self.tree.folders.len()).rev().filter(|&at| self.made[at + 1]) {
+                let _ = fs::remove_dir(self.tree.path(&self.root, at)); // only if it is empty
+            }
         }
-        for folder in self.created.iter().rev() {
-            let _ = fs::remove_dir(folder); // only works if it is empty
+        for folder in self.made_above.iter().rev() {
+            let _ = fs::remove_dir(folder); // only if it is empty
         }
     }
 }
 
-const MAX_FOLDERS: usize = 20_000_000;
+/// About how many bytes a folder takes in a [`Tree`]. One name can bring a thousand.
+const FOLDER_MEMORY: u64 = 200;
 /// The number of the destination itself in a [`Tree`]; its first folder is 1.
 const TOP: u32 = 0;
 

@@ -5,7 +5,7 @@ use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 use common::*;
-use zipit_core::format::EntryKind;
+use zipit_core::format::{EntryKind, write_index};
 use zipit_core::{Archive, Error, Existing, ExtractOptions, Mode, extract, test_archive};
 use zipit_testkit::{clear_readonly, compare_trees, noise, sample_tree};
 
@@ -174,6 +174,33 @@ fn a_damaged_block_only_affects_its_files() {
     let date = fs::metadata(dest.join("sub")).unwrap().modified().unwrap();
     zipit_testkit::set_modified(&src.join("sub"), date);
     assert_eq!(compare_trees(&src, &dest), Ok(()));
+}
+
+#[test]
+fn a_block_from_a_newer_version_only_affects_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out, dest) =
+        (dir.path().join("src"), dir.path().join("a.zipit"), dir.path().join("dest"));
+    tiny_tree(&src);
+    pack_to(&src, &out, Mode::Fast);
+    let mut index = index_of(&out);
+    index.blocks[0].filters = vec![200, 1, 2, 3]; // holds a.txt and sub/c.txt
+    let bytes = fs::read(&out).unwrap();
+    let last = index.blocks.last().unwrap();
+    let end = last.offset + u64::from(last.packed_len);
+    let mut changed = bytes[..end as usize].to_vec();
+    write_index(&mut changed, &index, end).unwrap();
+    fs::write(&out, changed).unwrap();
+
+    let archive = Archive::open(&out).unwrap();
+    let report = extract(&archive, &dest, &options(Existing::Stop), &()).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(report.skipped.len(), 2);
+    for item in &report.skipped {
+        assert!(item.reason.contains("newer version"), "{}", item.reason);
+    }
+    assert_eq!(fs::read(dest.join("sub/b.bin")).unwrap(), fs::read(src.join("sub/b.bin")).unwrap());
+    assert_eq!(test_archive(&archive, &()).unwrap().len(), 2);
 }
 
 #[test]

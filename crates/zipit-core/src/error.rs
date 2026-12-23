@@ -19,6 +19,8 @@ pub enum Error {
     WouldOverwrite(Vec<PathBuf>),
     #[error("not enough free space: {needed} bytes needed, {free} available")]
     NotEnoughSpace { needed: u64, free: u64 },
+    #[error("its list of files needs more memory than this PC can spare")]
+    NotEnoughMemory,
     #[error("the archive has no file or folder named {0}")]
     NoSuchEntry(String),
     #[error("there is nothing to pack")]

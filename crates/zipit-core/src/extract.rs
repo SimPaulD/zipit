@@ -49,6 +49,9 @@ impl Archive {
     fn read_block(&self, block: u32) -> Result<Vec<u8>> {
         let missing = || Error::damaged("a block is missing");
         let block = self.index.blocks.get(block as usize).ok_or_else(missing)?;
+        if !block.filters.is_empty() {
+            return Err(Error::NewerVersion);
+        }
         let mut packed = vec![0; block.packed_len as usize];
         read_exact_at(&self.file, &mut packed, block.offset)
             .map_err(|source| Error::Io { path: self.path.clone(), source })?;
@@ -169,19 +172,22 @@ fn read_files(
 ) -> Result<()> {
     let index = &archive.index;
     // starts[n] is the total length of the first n chunks.
-    let mut starts = vec![0u64];
+    let mut starts = Vec::with_capacity(index.chunks.len() + 1);
+    starts.push(0u64);
     starts.extend(index.chunks.iter().scan(0, |sum, chunk| {
         *sum += u64::from(chunk.len);
         Some(*sum)
     }));
     let start_of = |chunk: usize| starts.get(chunk).copied().unwrap_or(0);
 
+    let files = files.filter_map(|entry| match &index.entries.get(entry)?.kind {
+        EntryKind::File { size, runs } => Some((entry, size, runs)),
+        _ => None,
+    });
     let mut parts = Vec::new();
     let mut total = 0u64;
-    for entry in files {
-        let Some(EntryKind::File { size, runs }) = index.entries.get(entry).map(|e| &e.kind) else {
-            continue;
-        };
+    for (entry, size, runs) in files {
+        parts.reserve(runs.len());
         total = total.saturating_add(*size);
         let mut offset = 0;
         for run in runs.iter().filter(|run| run.count > 0) {
@@ -260,6 +266,9 @@ struct Part {
     offset: u64,
 }
 
+/// Limits what a thread holds when a hostile archive has millions of parts in one block.
+const PARTS_PER_JOB: usize = 1 << 16;
+
 /// A block to decompress, and every part that overlaps its chunks.
 struct Job {
     block: u32,
@@ -270,17 +279,20 @@ struct Job {
 /// Goes through the chunks once, in order, and yields the blocks somebody needs.
 struct Jobs<'a> {
     index: &'a Index,
+    /// The chunks of the current block.
+    chunks: Range<usize>,
     /// Not reached yet; the next one is at the end.
     waiting: Vec<Part>,
-    /// Reached, and going on in the next block.
+    /// Those that need the current block.
     active: Vec<Part>,
-    chunk: usize,
+    /// How many of these are in a job already.
+    handed_out: usize,
 }
 
 impl<'a> Jobs<'a> {
     fn new(index: &'a Index, mut parts: Vec<Part>) -> Self {
-        parts.sort_by_key(|part| std::cmp::Reverse(part.chunks.start));
-        Self { index, waiting: parts, active: Vec::new(), chunk: 0 }
+        parts.sort_unstable_by_key(|part| std::cmp::Reverse(part.chunks.start));
+        Self { index, chunks: 0..0, waiting: parts, active: Vec::new(), handed_out: 0 }
     }
 }
 
@@ -288,22 +300,28 @@ impl Iterator for Jobs<'_> {
     type Item = Job;
 
     fn next(&mut self) -> Option<Job> {
-        while !(self.waiting.is_empty() && self.active.is_empty()) {
-            let rest = self.index.chunks.get(self.chunk..)?;
+        loop {
+            let left = self.active.get(self.handed_out..)?;
+            if !left.is_empty() {
+                let parts = left[..left.len().min(PARTS_PER_JOB)].to_vec();
+                self.handed_out += parts.len();
+                let block = self.index.chunks.get(self.chunks.start)?.block;
+                return Some(Job { block, chunks: self.chunks.clone(), parts });
+            }
+            let start = self.chunks.end;
+            self.active.retain(|part| part.chunks.end > start);
+            self.handed_out = 0;
+            if self.waiting.is_empty() && self.active.is_empty() {
+                return None;
+            }
+            let rest = self.index.chunks.get(start..)?;
             let block = rest.first()?.block;
-            let chunks =
-                self.chunk..self.chunk + rest.iter().take_while(|c| c.block == block).count();
-            self.chunk = chunks.end;
-            while let Some(part) = self.waiting.pop_if(|part| part.chunks.start < chunks.end) {
+            let end = start + rest.iter().take_while(|c| c.block == block).count();
+            self.chunks = start..end;
+            while let Some(part) = self.waiting.pop_if(|part| part.chunks.start < end) {
                 self.active.push(part);
             }
-            if !self.active.is_empty() {
-                let parts = self.active.clone();
-                self.active.retain(|part| part.chunks.end > chunks.end);
-                return Some(Job { block, chunks, parts });
-            }
         }
-        None
     }
 }
 
@@ -322,6 +340,7 @@ fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::ChunkRef;
     use crate::{Mode, PackOptions, pack};
     use std::collections::HashSet;
     use std::fs;
@@ -379,5 +398,23 @@ mod tests {
         });
         assert!(matches!(result, Err(Error::Cancelled)));
         assert!(handled.into_inner() < 20);
+    }
+
+    /// Otherwise every thread would hold a copy of all the parts of a hostile archive.
+    #[test]
+    fn a_job_never_has_more_than_a_fixed_number_of_parts() {
+        let chunk = |block, len| ChunkRef { block, offset: 0, len };
+        let index = Index { chunks: vec![chunk(0, 1), chunk(1, 1)], ..Default::default() };
+        let count = 2 * PARTS_PER_JOB + 5;
+        let parts = (0..count).map(|entry| Part { entry, chunks: 0..2, offset: 0 }).collect();
+        let mut seen = [vec![false; count], vec![false; count]];
+        for job in Jobs::new(&index, parts) {
+            assert!(job.parts.len() <= PARTS_PER_JOB);
+            assert_eq!(job.chunks, job.block as usize..job.block as usize + 1);
+            for part in job.parts {
+                assert!(!std::mem::replace(&mut seen[job.block as usize][part.entry], true));
+            }
+        }
+        assert!(seen.iter().flatten().all(|&seen| seen));
     }
 }

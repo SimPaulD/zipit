@@ -5,8 +5,20 @@ use std::path::{Path, PathBuf};
 
 use crate::winfs;
 
+/// Windows' own limits, in units of UTF-16.
+const LONGEST_PART: usize = 255;
+const LONGEST_PATH: usize = 32_767;
+/// Nobody nests folders this deep on purpose, and Windows takes minutes to make more.
+const MOST_LEVELS: usize = 1000;
+
 /// The destination for a stored name, or the reason it is refused.
 pub fn safe_join(dest: &Path, stored: &str) -> Result<PathBuf, &'static str> {
+    if is_longer(stored, LONGEST_PATH) {
+        return Err("the name with its folders is too long for Windows");
+    }
+    if stored.split('/').nth(MOST_LEVELS).is_some() {
+        return Err("it is inside too many folders");
+    }
     let mut path = dest.to_path_buf();
     for part in stored.split('/') {
         check_part(part)?;
@@ -19,6 +31,9 @@ fn check_part(part: &str) -> Result<(), &'static str> {
     if matches!(part, "" | "." | "..") {
         return Err("the name leads outside the folder");
     }
+    if is_longer(part, LONGEST_PART) {
+        return Err("the name is too long for Windows");
+    }
     if part.chars().any(|c| c < ' ' || r#"<>:"|?*\"#.contains(c)) {
         return Err("the name has characters Windows doesn't allow");
     }
@@ -29,6 +44,11 @@ fn check_part(part: &str) -> Result<(), &'static str> {
         return Err("the name is reserved by Windows");
     }
     Ok(())
+}
+
+fn is_longer(name: &str, limit: usize) -> bool {
+    // UTF-16 never needs more units than UTF-8 needs bytes.
+    name.len() > limit && name.encode_utf16().count() > limit
 }
 
 /// `CON`, `nul.txt` and the like open a device instead of a file.
@@ -155,6 +175,24 @@ mod tests {
         ] {
             assert!(safe_join(Path::new(r"D:\out"), bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn names_longer_than_windows_allows_are_refused() {
+        // Windows counts in units of UTF-16, where 😀 takes two.
+        for (part, fits) in [
+            ("a".repeat(255), true),
+            ("a".repeat(256), false),
+            ("日".repeat(255), true),
+            ("😀".repeat(127), true),
+            ("😀".repeat(128), false),
+        ] {
+            assert_eq!(safe_join(Path::new("out"), &part).is_ok(), fits, "{part}");
+        }
+        assert!(safe_join(Path::new("out"), &vec!["a"; 1000].join("/")).is_ok());
+        assert!(safe_join(Path::new("out"), &vec!["a"; 1001].join("/")).is_err());
+        assert!(safe_join(Path::new("out"), &vec!["a".repeat(250); 130].join("/")).is_ok());
+        assert!(safe_join(Path::new("out"), &vec!["a".repeat(250); 131].join("/")).is_err());
     }
 
     #[test]
