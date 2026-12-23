@@ -136,8 +136,9 @@ fn check(
     }
     let progress = &Checking(progress);
     let archive = Archive::open_with(path, opts.password.as_ref(), progress)?;
-    let sizes = archive.entries().iter().filter(|entry| entry.file_size().is_some());
-    if (sizes.count() as u64, archive.total_size()) != (written.files, written.raw_bytes) {
+    let files = archive.entries().iter().filter(|entry| entry.file_size().is_some()).count();
+    let found = (archive.entries().len() as u64, files as u64, archive.total_size());
+    if found != (written.entries, written.files, written.raw_bytes) {
         return Err(Error::damaged("the new archive doesn't hold everything"));
     }
     match test_archive(&archive, progress)?.first() {
@@ -215,13 +216,13 @@ mod tests {
         let good = fs::read(&sample).unwrap();
         let archive = Archive::open(&sample).unwrap();
         let files = archive.entries().iter().filter(|e| e.file_size().is_some()).count() as u64;
-        let raw_bytes = archive.total_size();
+        let (entries, raw_bytes) = (archive.entries().len() as u64, archive.total_size());
         let dir = tempfile::tempdir().unwrap();
         let (src, out) = (dir.path().join("src"), dir.path().join("a.zip"));
         fs::write(&src, "1").unwrap();
-        let pack_these = |bytes: &[u8], files| {
+        let pack_these = |bytes: &[u8], entries| {
             let opts = PackOptions { kind: PackKind::Zip, ..PackOptions::new(Mode::Fast) };
-            let written = Written { files, raw_bytes, ..Default::default() };
+            let written = Written { entries, files, raw_bytes, ..Default::default() };
             let written = std::cell::Cell::new(Some(written));
             pack_with(std::slice::from_ref(&src), &out, &opts, &(), &|_, file, _, _| {
                 file.write_all(bytes)?;
@@ -230,12 +231,12 @@ mod tests {
         };
         let mut wrong = good.clone();
         wrong[good.len() / 2] ^= 1;
-        for (bytes, files) in [(&wrong, files), (&good, files + 1)] {
-            let result = pack_these(bytes, files);
+        for (bytes, entries) in [(&wrong, entries), (&good, entries + 1)] {
+            let result = pack_these(bytes, entries);
             assert!(matches!(result, Err(Error::Damaged(_))), "{result:?}");
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
-        assert_eq!(pack_these(&good, files).unwrap().files, files);
+        assert_eq!(pack_these(&good, entries).unwrap().files, files);
         assert!(fs::read(&out).unwrap() == good);
     }
 }

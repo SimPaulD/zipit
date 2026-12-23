@@ -105,7 +105,7 @@ fn lzma_is_worth_it(zstd: usize, lzma: usize) -> bool {
 }
 
 /// Whether a quick pass saves at least 3%. Tries three samples before the whole block.
-fn shrinks(raw: &[u8]) -> Result<bool> {
+pub(crate) fn shrinks(raw: &[u8]) -> Result<bool> {
     let saves = |data: &[u8]| -> Result<bool> {
         let packed = zstd::bulk::compress(data, 1).map_err(failed)?;
         Ok(packed.len() * 100 < data.len() * 97)

@@ -41,6 +41,11 @@ pub trait Progress: Sync {
     }
 }
 
+/// Fills `bytes` with what nobody can guess.
+pub(crate) fn random(bytes: &mut [u8]) -> Result<()> {
+    getrandom::fill(bytes).map_err(|e| std::io::Error::other(e.to_string()).into())
+}
+
 /// Long loops ask this regularly.
 pub(crate) fn go_on(progress: &dyn Progress) -> Result<()> {
     if progress.cancelled() { Err(Error::Cancelled) } else { Ok(()) }

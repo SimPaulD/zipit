@@ -1,7 +1,10 @@
 //! Creating archives. Each type has a writer that turns the scanned files into bytes;
 //! [`pack`](crate::pack) does what is the same for all.
 
+mod aes;
+mod deflate;
 mod pipeline;
+mod zip;
 mod zipit;
 
 use std::io::{self, Seek, Write};
@@ -86,18 +89,31 @@ impl PackKind {
 /// The unfinished archive.
 pub(crate) trait Target: Write + Seek + Send {
     /// Takes away everything after `len`, and goes on there.
-    #[expect(dead_code, reason = "the types that need it come next")]
     fn cut(&mut self, len: u64) -> io::Result<()>;
 }
 
 /// What a writer has put into the archive.
 #[derive(Debug, Default)]
 pub(crate) struct Written {
+    /// Files, folders and links.
+    pub entries: u64,
     pub files: u64,
     pub raw_bytes: u64,
     pub skipped: Vec<Skipped>,
     /// Whether some of `skipped` could have been packed if Windows had let us read it.
     pub unreadable: bool,
+}
+
+impl Written {
+    fn new(scan: &mut Scan) -> Self {
+        let skipped = std::mem::take(&mut scan.skipped);
+        Self { skipped, unreadable: scan.unreadable, ..Default::default() }
+    }
+
+    fn unreadable(&mut self, skipped: Skipped) {
+        self.unreadable = true;
+        self.skipped.push(skipped);
+    }
 }
 
 pub(crate) fn write(
@@ -108,6 +124,7 @@ pub(crate) fn write(
 ) -> Result<Written> {
     match opts.kind {
         PackKind::Zipit => zipit::write(scan, out, opts, progress),
+        PackKind::Zip => zip::write(scan, out, opts, progress),
         kind => Err(Error::CantCreate(kind.ending().to_owned())),
     }
 }

@@ -26,9 +26,15 @@ use windows_sys::Win32::System::Power::{
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTimeEx};
+use windows_sys::Win32::System::Time::{
+    FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx,
+    TzSpecificLocalTimeToSystemTimeEx,
+};
 
 use crate::other::NO_DATE;
+
+/// In steps of 100 ns.
+const FROM_1601_TO_1970: i64 = 116_444_736_000_000_000;
 
 pub const READONLY: u32 = 0x1;
 pub const HIDDEN: u32 = 0x2;
@@ -81,9 +87,14 @@ pub fn to_old_encodings(text: &str) -> Vec<Vec<u8>> {
     [CP_OEMCP, CP_ACP].into_iter().filter_map(encoded).collect()
 }
 
+/// Year, month and day.
+pub type Day = (u16, u8, u8);
+/// Hour, minute and second.
+pub type Time = (u8, u8, u8);
+
 /// What a clock on this PC showed, as nanoseconds since 1970 in UTC. Knows when summer time
 /// began and ended in that year.
-pub fn local_to_utc_ns(date: (u16, u8, u8), time: (u8, u8, u8)) -> Option<i64> {
+pub fn local_to_utc_ns(date: Day, time: Time) -> Option<i64> {
     let local = SYSTEMTIME {
         wYear: date.0,
         wMonth: date.1.into(),
@@ -105,8 +116,29 @@ pub fn local_to_utc_ns(date: (u16, u8, u8), time: (u8, u8, u8)) -> Option<i64> {
 
 /// From Windows' own unit, 100 nanoseconds since 1601.
 pub fn file_time_to_ns(ticks: u64) -> Option<i64> {
-    const FROM_1601_TO_1970: i64 = 116_444_736_000_000_000;
     i64::try_from(ticks).ok()?.checked_sub(FROM_1601_TO_1970)?.checked_mul(100)
+}
+
+/// What a clock on this PC showed, from nanoseconds since 1970 in UTC.
+pub fn utc_ns_to_local(ns: i64) -> Option<(Day, Time)> {
+    let ticks = ns_to_file_time(ns)?;
+    let file_time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: valid structures; no time zone means the PC's own.
+    let converted = unsafe {
+        FileTimeToSystemTime(&file_time, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) != 0
+    };
+    let SYSTEMTIME { wYear, wMonth, wDay, wHour, wMinute, wSecond, .. } = local;
+    // Each of them is below 100.
+    let small = |number: u16| number as u8;
+    let date = (wYear, small(wMonth), small(wDay));
+    converted.then_some((date, (small(wHour), small(wMinute), small(wSecond))))
+}
+
+/// Into Windows' own unit, 100 nanoseconds since 1601.
+pub fn ns_to_file_time(ns: i64) -> Option<u64> {
+    ns.div_euclid(100).checked_add(FROM_1601_TO_1970)?.try_into().ok()
 }
 
 /// Reads a line from standard input. If a person types it, it isn't shown.
@@ -225,15 +257,13 @@ pub fn set_date_and_flags(
     readonly: bool,
     hidden: bool,
 ) -> io::Result<()> {
-    /// From 1601, where Windows starts counting, to 1970, in steps of 100 ns.
-    const TO_1970: i64 = 116_444_736_000_000_000;
     let flags = if readonly { READONLY } else { 0 } | if hidden { HIDDEN } else { 0 };
     let info = FILE_BASIC_INFO {
         // Windows leaves everything that is 0 as it was.
         LastWriteTime: if modified_ns == NO_DATE {
             0
         } else {
-            modified_ns.div_euclid(100) + TO_1970
+            modified_ns.div_euclid(100) + FROM_1601_TO_1970
         },
         FileAttributes: if flags == 0 { 0 } else { file.metadata()?.file_attributes() | flags },
         ..Default::default()
@@ -370,6 +400,17 @@ mod tests {
         let after = fs::metadata(&path).unwrap();
         assert_eq!(after.modified().unwrap(), before);
         assert_eq!(after.file_attributes() & HIDDEN, HIDDEN);
+    }
+
+    #[test]
+    fn local_dates_follow_summer_time() {
+        // Noon in UTC, once in winter and once in summer.
+        for ns in [1_611_144_000_000_000_000, 1_626_782_400_000_000_000] {
+            let (date, time) = utc_ns_to_local(ns).unwrap();
+            assert_eq!((date.0, date.2), (2021, 20));
+            assert_eq!(local_to_utc_ns(date, time), Some(ns));
+            assert_eq!(file_time_to_ns(ns_to_file_time(ns).unwrap()), Some(ns));
+        }
     }
 
     #[test]
