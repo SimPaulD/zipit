@@ -6,7 +6,9 @@
 #![allow(dead_code)] // until every reader is there
 
 pub(crate) mod parts;
+mod tar;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -17,8 +19,9 @@ use std::sync::{Mutex, PoisonError};
 
 use self::parts::Parts;
 use crate::extract::Piece;
-use crate::format::{self, Entry};
-use crate::{Error, Progress, Result, Skipped, go_on};
+use crate::format::{self, Entry, EntryKind};
+use crate::safe_path::fold_case;
+use crate::{Error, Progress, Result, Skipped, go_on, winfs};
 
 /// What an archive is, by its content. A `.tar.gz` is a [`Kind::Gz`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,18 +283,110 @@ pub(crate) fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// Opens an archive that isn't a `.zipit`.
 pub(crate) fn open(
-    _parts: Parts,
-    _kind: Kind,
+    parts: Parts,
+    kind: Kind,
     _password: Option<&Password>,
-    _progress: &dyn Progress,
+    progress: &dyn Progress,
 ) -> Result<Opened> {
-    Err(Error::NotSupported("this type of archive".into()))
+    match kind {
+        Kind::Tar | Kind::Gz | Kind::Bz2 | Kind::Xz | Kind::Zst => tar::open(parts, kind, progress),
+        _ => Err(Error::NotSupported("this type of archive".into())),
+    }
+}
+
+/// How much memory lists and decompressors may take.
+pub(crate) fn memory_limit() -> u64 {
+    winfs::total_ram() / 2
+}
+
+/// The entries of an archive, as far as there is memory for them.
+pub(crate) struct List {
+    pub entries: Vec<Entry>,
+    pub left_out: Vec<Skipped>,
+    room: u64,
+}
+
+impl List {
+    pub fn new() -> Self {
+        Self { entries: Vec::new(), left_out: Vec::new(), room: memory_limit() }
+    }
+
+    pub fn add(&mut self, entry: Entry) -> Result<usize> {
+        self.take_room(&entry.path)?;
+        self.entries.push(entry);
+        Ok(self.entries.len() - 1)
+    }
+
+    pub fn leave_out(&mut self, path: &str, reason: &str) -> Result<()> {
+        self.take_room(path)?;
+        self.left_out.push(Skipped { path: path.into(), reason: reason.to_owned() });
+        Ok(())
+    }
+
+    fn take_room(&mut self, path: &str) -> Result<()> {
+        // The name is needed about four times, here and while extracting.
+        let needed = format::ENTRY_MEMORY + 4 * path.len() as u64;
+        self.room = self.room.checked_sub(needed).ok_or(Error::NotEnoughMemory)?;
+        Ok(())
+    }
+
+    /// Windows has different links for files and for folders.
+    pub fn find_link_types(&mut self) {
+        if !self.entries.iter().any(|entry| matches!(entry.kind, EntryKind::Link { .. })) {
+            return;
+        }
+        let mut folders = HashSet::new();
+        for entry in &self.entries {
+            let mut path = Some(entry.path.as_str());
+            if !matches!(entry.kind, EntryKind::Dir) {
+                path = path.and_then(parent);
+            }
+            while let Some(folder) = path.filter(|folder| folders.insert(fold_case(folder))) {
+                path = parent(folder);
+            }
+        }
+        for entry in &mut self.entries {
+            let EntryKind::Link { target, is_dir } = &mut entry.kind else { continue };
+            let mut at: Vec<_> =
+                parent(&entry.path).map_or(vec![], |path| path.split('/').collect());
+            for part in target.split(['/', '\\']) {
+                match part {
+                    "" | "." => {}
+                    ".." => drop(at.pop()),
+                    name => at.push(name),
+                }
+            }
+            *is_dir = at.is_empty() || folders.contains(&fold_case(&at.join("/")));
+        }
+    }
+}
+
+fn parent(path: &str) -> Option<&str> {
+    path.rsplit_once('/').map(|(folder, _)| folder)
+}
+
+/// A name from another program in the form of [`Entry::path`]: `./a//b/` becomes `a/b`.
+/// What leads outside stays, so that it is refused later.
+pub(crate) fn tidy(name: &str) -> String {
+    let name = name.strip_prefix('/').filter(|rest| !rest.starts_with('/')).unwrap_or(name);
+    if name.starts_with('/') {
+        return name.to_owned();
+    }
+    let parts = name.split('/').filter(|part| !matches!(*part, "" | "."));
+    parts.collect::<Vec<_>>().join("/")
+}
+
+/// What went wrong while reading an archive's list.
+pub(crate) fn problem(e: io::Error) -> Error {
+    if e.kind() == io::ErrorKind::OutOfMemory {
+        return Error::NotEnoughMemory;
+    }
+    e.downcast::<Error>().unwrap_or_else(|e| Error::damaged(e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::EntryKind;
     use crate::testing::CancelAt;
     use crate::{Archive, Existing, ExtractOptions, extract, test_archive};
     use std::fs;

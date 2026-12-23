@@ -1,0 +1,450 @@
+//! `.tar`, also compressed, and files that are only compressed.
+//!
+//! None of them has a list of its content. They are read once from start to end to find
+//! out the names and sizes, and again for the data.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::rc::Rc;
+use std::time::SystemTime;
+
+use bzip2::read::MultiBzDecoder;
+use flate2::bufread::GzDecoder;
+use lzma_rust2::XzReader;
+
+use super::parts::Parts;
+use super::{
+    Kind, List, NO_DATE, Opened, Password, Reader, Run, TAR_HEADER, fill, is_tar, memory_limit,
+    problem, tidy,
+};
+use crate::format::{Entry, EntryKind};
+use crate::{Error, Progress, Result, winfs};
+
+pub(crate) fn open(parts: Parts, kind: Kind, progress: &dyn Progress) -> Result<Opened> {
+    if kind == Kind::Tar {
+        let budget = Rc::new(Cell::new(0));
+        let mut archive =
+            tar::Archive::new(Limited { inner: parts.clone(), budget: budget.clone() });
+        let entries = archive.entries_with_seek().map_err(problem)?;
+        let (list, files) = list(entries, Some(parts.len()), &budget, &parts, progress)?;
+        return Ok(opened(list, TarReader { parts, kind, files }));
+    }
+    let mut data = decompressed(&parts, kind, memory_limit(), progress, true)?;
+    let mut start = vec![0; TAR_HEADER];
+    let len = fill(&mut data, &mut start).map_err(problem)?;
+    start.truncate(len);
+    if !is_tar(&start) {
+        let size = len as u64 + io::copy(&mut data, &mut io::sink()).map_err(problem)?;
+        let mut list = List::new();
+        list.add(single_file(&parts, size))?;
+        return Ok(opened(list, Single { parts, kind }));
+    }
+    let budget = Rc::new(Cell::new(0));
+    let mut archive =
+        tar::Archive::new(Limited { inner: start.chain(&mut data), budget: budget.clone() });
+    let (mut list, files) =
+        list(archive.entries().map_err(problem)?, None, &budget, &parts, progress)?;
+    drop(archive);
+    // The checksum at the end is about everything.
+    if list.left_out.last().is_none_or(|last| last.reason != CUT)
+        && let Err(e) = io::copy(&mut data, &mut io::sink())
+    {
+        match problem(e) {
+            Error::Damaged(_) => list.leave_out(parts.name(), CUT)?,
+            e => return Err(e),
+        }
+    }
+    drop(data);
+    Ok(opened(list, TarReader { parts, kind, files }))
+}
+
+const CUT: &str = "the archive is cut short or damaged, so files may be missing";
+
+fn opened(list: List, reader: impl Reader + 'static) -> Opened {
+    let reader = Box::new(reader);
+    Opened { entries: list.entries, left_out: list.left_out, locked: false, reader }
+}
+
+/// `notes.txt` in `notes.txt.gz`.
+fn single_file(parts: &Parts, size: u64) -> Entry {
+    let name = Path::new(parts.name());
+    let name = if name.extension().is_some() { name.file_stem() } else { name.file_name() };
+    let modified = parts.modified().and_then(|date| {
+        let since = date.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        i64::try_from(since.as_nanos()).ok()
+    });
+    Entry {
+        path: name.unwrap_or_default().to_string_lossy().into_owned(),
+        kind: EntryKind::File { size, runs: Vec::new() },
+        modified_ns: modified.unwrap_or(NO_DATE),
+        readonly: false,
+        hidden: false,
+    }
+}
+
+/// The number of a file's header in the archive, and an entry that gets its data. Hard
+/// links make several entries for one header.
+type Files = Vec<(usize, usize)>;
+
+/// `len` is the size of the tar itself, if it is known.
+fn list<R: Read>(
+    entries: tar::Entries<R>,
+    len: Option<u64>,
+    budget: &Cell<u64>,
+    parts: &Parts,
+    progress: &dyn Progress,
+) -> Result<(List, Files)> {
+    /// Most bytes that may describe a single file.
+    const LONGEST_HEADER: u64 = 16 << 20;
+    let mut list = List::new();
+    // By name, the number of its header and its entry.
+    let mut by_name: HashMap<String, (Option<usize>, usize)> = HashMap::new();
+    // For each entry, the number of the header with its data.
+    let mut sources: Vec<Option<usize>> = Vec::new();
+    let (mut end, mut is_cut) = (0, false);
+    let mut entries = entries.enumerate();
+    budget.set(LONGEST_HEADER);
+    while let Some((number, item)) = entries.next() {
+        crate::go_on(progress)?;
+        let mut item = match item.map_err(problem) {
+            Ok(item) => item,
+            // What came before may be fine.
+            Err(Error::Damaged(_)) if number > 0 => {
+                is_cut = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        // The library reads past the data to find the next header.
+        let stored = item.header().entry_size().unwrap_or(0).max(item.size());
+        budget.set(stored.saturating_add(LONGEST_HEADER));
+        end = item.raw_file_position().saturating_add(stored);
+
+        let name = text(&item.path_bytes());
+        let (path, is_folder) = (tidy(&name), name.ends_with('/'));
+        let link = item.link_name_bytes().map(|name| text(&name)).unwrap_or_default();
+        let details = Details::of(&mut item);
+        let kind = item.header().entry_type();
+        if kind.is_pax_global_extensions() || path.is_empty() {
+            continue;
+        }
+        let mut number = Some(number);
+        let kind = if kind.is_dir() || (kind.is_file() && is_folder) {
+            EntryKind::Dir
+        } else if details.is_sparse {
+            list.leave_out(&path, "it is stored in a way zipit can't read yet")?;
+            continue;
+        } else if kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse() {
+            EntryKind::File { size: item.size(), runs: Vec::new() }
+        } else if kind.is_symlink() {
+            EntryKind::Link { target: link, is_dir: false }
+        } else if kind.is_hard_link() {
+            let original = by_name.get(&tidy(&link));
+            let size = original.and_then(|&(_, entry)| list.entries.get(entry)?.file_size());
+            let Some(size) = size else {
+                list.leave_out(&path, "the file it is linked to isn't in the archive")?;
+                continue;
+            };
+            number = original.and_then(|&(number, _)| number);
+            EntryKind::File { size, runs: Vec::new() }
+        } else {
+            list.leave_out(&path, "Windows doesn't have this type of file")?;
+            continue;
+        };
+        let is_file = matches!(kind, EntryKind::File { .. });
+        let modified_ns = details.modified_ns;
+        let entry = Entry { path, kind, modified_ns, readonly: false, hidden: false };
+        // Adding a file again is how `tar` replaces it.
+        let at = match by_name.get(&entry.path) {
+            Some(&(_, old)) => {
+                list.entries[old] = entry.clone();
+                old
+            }
+            None => {
+                sources.push(None);
+                list.add(entry.clone())?
+            }
+        };
+        sources[at] = number.filter(|_| is_file);
+        by_name.insert(entry.path, (number, at));
+    }
+    if is_cut || len.is_some_and(|len| end > len) {
+        list.leave_out(parts.name(), CUT)?;
+    }
+    list.find_link_types();
+    let sources = sources.into_iter().enumerate();
+    let mut files: Files = sources.filter_map(|(at, number)| Some((number?, at))).collect();
+    files.sort_unstable();
+    Ok((list, files))
+}
+
+struct Details {
+    modified_ns: i64,
+    /// Files with holes, in the way newer versions of `tar` store them.
+    is_sparse: bool,
+}
+
+impl Details {
+    fn of<R: Read>(item: &mut tar::Entry<R>) -> Self {
+        let mut details = Self {
+            modified_ns: item.header().mtime().map_or(NO_DATE, |seconds| {
+                i64::try_from(seconds).ok().and_then(|s| s.checked_mul(BILLION)).unwrap_or(NO_DATE)
+            }),
+            is_sparse: false,
+        };
+        for record in item.pax_extensions().ok().flatten().into_iter().flatten().flatten() {
+            match record.key() {
+                Ok("mtime") => {
+                    let date = record.value().ok().and_then(nanoseconds);
+                    details.modified_ns = date.unwrap_or(details.modified_ns);
+                }
+                Ok(key) if key.starts_with("GNU.sparse.") => details.is_sparse = true,
+                _ => {}
+            }
+        }
+        details
+    }
+}
+
+const BILLION: i64 = 1_000_000_000;
+
+/// Reads a number of seconds such as `-12.5`.
+fn nanoseconds(seconds: &str) -> Option<i64> {
+    let (whole, part) = seconds.split_once('.').unwrap_or((seconds, ""));
+    let digits: String = part.chars().chain(std::iter::repeat('0')).take(9).collect();
+    let part: i64 = digits.parse().ok()?;
+    let part = if whole.starts_with('-') { -part } else { part };
+    whole.parse::<i64>().ok()?.checked_mul(BILLION)?.checked_add(part)
+}
+
+fn text(bytes: &[u8]) -> String {
+    str::from_utf8(bytes).map_or_else(|_| winfs::from_oem(bytes), str::to_owned)
+}
+
+struct TarReader {
+    parts: Parts,
+    kind: Kind,
+    files: Files,
+}
+
+impl Reader for TarReader {
+    fn check(&self, _: &Password) -> Result<()> {
+        Ok(())
+    }
+
+    fn read(&self, wanted: &[usize], run: &Run) -> Result<()> {
+        let limit = run.memory_limit;
+        if self.kind == Kind::Tar {
+            let mut archive = tar::Archive::new(self.parts.clone());
+            return self.deliver(archive.entries_with_seek().map_err(problem)?, wanted, run);
+        }
+        let data = decompressed(&self.parts, self.kind, limit, run.progress, false)?;
+        self.deliver(tar::Archive::new(data).entries().map_err(problem)?, wanted, run)
+    }
+}
+
+impl TarReader {
+    fn deliver<R: Read>(
+        &self,
+        entries: tar::Entries<R>,
+        wanted: &[usize],
+        run: &Run,
+    ) -> Result<()> {
+        let mut wanted = wanted.to_vec();
+        wanted.sort_unstable();
+        let files = self.files.iter().filter(|(_, entry)| wanted.binary_search(entry).is_ok());
+        let mut files = files.copied().collect::<Vec<_>>().into_iter().peekable();
+        for (number, item) in entries.enumerate() {
+            let Some(&(next, _)) = files.peek() else { break };
+            let mut item = item.map_err(problem)?;
+            if number == next {
+                let group = std::iter::from_fn(|| files.next_if(|&(n, _)| n == number));
+                let entries: Vec<_> = group.map(|(_, entry)| entry).collect();
+                run.deliver(&entries, &mut item)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One file without a name or size.
+struct Single {
+    parts: Parts,
+    kind: Kind,
+}
+
+impl Reader for Single {
+    fn check(&self, _: &Password) -> Result<()> {
+        Ok(())
+    }
+
+    fn read(&self, wanted: &[usize], run: &Run) -> Result<()> {
+        let mut data = decompressed(&self.parts, self.kind, run.memory_limit, run.progress, false)?;
+        if wanted.is_empty() { Ok(()) } else { run.deliver(&[0], &mut data) }
+    }
+}
+
+/// The content of a compressed file from its start. Reading it stops when `progress` is
+/// cancelled, and reports how far it is if `counts` is set.
+fn decompressed<'a>(
+    parts: &Parts,
+    kind: Kind,
+    memory: u64,
+    progress: &'a dyn Progress,
+    counts: bool,
+) -> Result<Watched<'a>> {
+    let position = Rc::new(Cell::new(0));
+    let source = Counted { inner: parts.clone(), position: position.clone() };
+    let decoder: Box<dyn Read> = match kind {
+        Kind::Gz => Box::new(Gz(Some(GzDecoder::new(BufReader::new(source))))),
+        Kind::Bz2 => Box::new(MultiBzDecoder::new(source)),
+        Kind::Xz => {
+            let limit = u32::try_from(memory / 1024).unwrap_or(u32::MAX - 1);
+            Box::new(XzReader::new_mem_limit(source, true, limit))
+        }
+        Kind::Zst => {
+            let mut decoder = zstd::Decoder::new(source).map_err(problem)?;
+            decoder.window_log_max(memory.max(1).ilog2().clamp(10, 31)).map_err(problem)?;
+            Box::new(decoder)
+        }
+        _ => return Err(Error::NotAnArchive),
+    };
+    Ok(Watched { decoder, position, total: parts.len(), progress, counts })
+}
+
+struct Watched<'a> {
+    decoder: Box<dyn Read>,
+    position: Rc<Cell<u64>>,
+    total: u64,
+    progress: &'a dyn Progress,
+    counts: bool,
+}
+
+impl Read for Watched<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        crate::go_on(self.progress).map_err(io::Error::other)?;
+        let n = self.decoder.read(buffer).map_err(|e| {
+            // The library for `.zst` has no type for this.
+            if e.to_string().contains("too much memory") {
+                return io::ErrorKind::OutOfMemory.into();
+            }
+            e
+        })?;
+        if self.counts {
+            self.progress.update(self.position.get(), self.total, 0);
+        }
+        Ok(n)
+    }
+}
+
+struct Counted {
+    inner: Parts,
+    position: Rc<Cell<u64>>,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buffer)?;
+        self.position.set(self.position.get() + n as u64);
+        Ok(n)
+    }
+}
+
+/// Goes on with the next file if there are several in a row, and ignores anything else
+/// that follows, as `gzip` does.
+struct Gz(Option<GzDecoder<BufReader<Counted>>>);
+
+impl Read for Gz {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while let Some(decoder) = &mut self.0 {
+            let n = decoder.read(buffer)?;
+            if n > 0 || buffer.is_empty() {
+                return Ok(n);
+            }
+            let Some(decoder) = self.0.take() else { break };
+            let mut rest = decoder.into_inner();
+            let mut start = [0; 2];
+            if fill(&mut rest, &mut start)? == 2 && start == [0x1f, 0x8b] {
+                rest.seek_relative(-2)?;
+                self.0 = Some(GzDecoder::new(rest));
+            }
+        }
+        Ok(0)
+    }
+}
+
+impl Seek for Counted {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+/// Stops when more is read than expected. Otherwise a tiny file could unpack to a name
+/// that fills the memory.
+struct Limited<R> {
+    inner: R,
+    budget: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Limited<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buffer)?;
+        let left = self.budget.get().checked_sub(n as u64);
+        self.budget.set(left.ok_or_else(|| io::Error::other("a name in it is far too long"))?);
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Limited<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    fn read(content: &[u8], kind: Kind, memory: u64) -> Result<Vec<u8>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        std::fs::write(&path, content).unwrap();
+        let mut data = decompressed(&Parts::open(&path).unwrap(), kind, memory, &(), false)?;
+        let mut all = Vec::new();
+        data.read_to_end(&mut all).map_err(problem)?;
+        Ok(all)
+    }
+
+    #[test]
+    fn a_dictionary_must_fit_into_memory() {
+        let mut xz = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(6));
+        xz.as_mut().unwrap().write_all(b"data").unwrap();
+        let xz = xz.unwrap().finish().unwrap();
+        // Magic number, a dictionary of 2 GB, a last block of 1 byte.
+        let zst = [0x28, 0xb5, 0x2f, 0xfd, 0, 21 << 3, 9, 0, 0, b'x'];
+        for (content, kind, enough) in [(&xz[..], Kind::Xz, 64 << 20), (&zst, Kind::Zst, 2 << 30)] {
+            assert!(read(content, kind, enough).is_ok(), "{kind:?}");
+            let result = read(content, kind, 1 << 20);
+            assert!(matches!(result, Err(Error::NotEnoughMemory)), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn dates_with_parts_of_a_second() {
+        for (text, want) in [
+            ("12", Some(12_000_000_000)),
+            ("12.5", Some(12_500_000_000)),
+            ("-1.25", Some(-1_250_000_000)),
+            ("0.1234567891", Some(123_456_789)),
+            ("99999999999999", None),
+            ("1.x", None),
+            ("", None),
+        ] {
+            assert_eq!(nanoseconds(text), want, "{text}");
+        }
+    }
+}

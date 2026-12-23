@@ -106,6 +106,69 @@ pub fn sample_tree(root: &Path) {
     fs::set_permissions(&locked, permissions).unwrap();
 }
 
+/// About 60 KB for archives made by other programs. Names that end with `/` are empty
+/// folders.
+pub fn small_tree() -> BTreeMap<String, Vec<u8>> {
+    let text = |n: u32| format!("line {n} of a text that is easy to compress\r\n");
+    let text: String = (0..1200).map(text).collect();
+    let files = [
+        ("notes.txt", text.into_bytes()),
+        ("empty", Vec::new()),
+        ("empty folder/", Vec::new()),
+        ("folder/noise.bin", noise("small tree", 3000)),
+        ("folder/deeper/ünï.txt", "grüße".into()),
+        ("日本語.txt", "こんにちは".into()),
+    ];
+    files.into_iter().map(|(name, data)| (name.to_owned(), data)).collect()
+}
+
+/// The date of everything in [`small_tree`]: 2021-03-04 05:06:08 UTC.
+pub const SMALL_TREE_DATE: Duration = Duration::from_secs(1_614_834_368);
+
+/// Writes [`small_tree`] into `root`.
+pub fn write_small_tree(root: &Path) {
+    for (name, data) in small_tree() {
+        let path = root.join(&name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if name.ends_with('/') {
+            fs::create_dir(path).unwrap();
+        } else {
+            fs::write(path, data).unwrap();
+        }
+    }
+    for item in walkdir::WalkDir::new(root).contents_first(true) {
+        set_modified(item.unwrap().path(), SystemTime::UNIX_EPOCH + SMALL_TREE_DATE);
+    }
+}
+
+/// Checks that `root` holds exactly [`small_tree`], with its dates within `tolerance`.
+pub fn check_small_tree(root: &Path, tolerance: Duration) -> Result<(), String> {
+    let mut left = small_tree();
+    for item in walkdir::WalkDir::new(root).min_depth(1).sort_by_file_name() {
+        let item = item.map_err(|e| e.to_string())?;
+        let name = item.path().strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
+        let meta = item.metadata().map_err(|e| e.to_string())?;
+        let date = meta.modified().unwrap();
+        let wanted = SystemTime::UNIX_EPOCH + SMALL_TREE_DATE;
+        let off = date.duration_since(wanted).unwrap_or_else(|e| e.duration());
+        if off > tolerance {
+            return Err(format!("{name} is dated {off:?} off"));
+        }
+        if meta.is_dir() {
+            if !left.keys().any(|file| file.starts_with(&format!("{name}/"))) {
+                return Err(format!("extra folder: {name}"));
+            }
+            left.remove(&format!("{name}/"));
+        } else {
+            let data = left.remove(&name).ok_or(format!("extra file: {name}"))?;
+            if fs::read(item.path()).unwrap() != data {
+                return Err(format!("different content: {name}"));
+            }
+        }
+    }
+    if left.is_empty() { Ok(()) } else { Err(format!("missing: {:?}", left.keys())) }
+}
+
 /// Checks that two folders hold the same names, bytes, dates and flags.
 ///
 /// Dates may differ by 100 ns, the precision Windows keeps. The date of the

@@ -45,3 +45,44 @@ impl Progress for CancelSoon {
         self.0.load(Ordering::SeqCst) > 0
     }
 }
+
+/// Writes tar files byte by byte, also ones no program would make.
+#[derive(Default)]
+pub struct Tar(pub Vec<u8>);
+
+impl Tar {
+    /// `kind` is `0` for a file, `1` for a hard link, `2` for a symbolic link, `5` for a
+    /// folder.
+    pub fn add(&mut self, name: &str, kind: u8, link: &str, data: &[u8]) -> &mut Self {
+        let mut header = [0u8; 512];
+        let mut put = |at: usize, text: &[u8]| header[at..at + text.len()].copy_from_slice(text);
+        put(0, &name.as_bytes()[..name.len().min(100)]);
+        put(100, b"0000644\0");
+        put(124, format!("{:011o}\0", data.len()).as_bytes());
+        put(136, format!("{:011o}\0", zipit_testkit::SMALL_TREE_DATE.as_secs()).as_bytes());
+        put(148, b"        ");
+        put(156, &[kind]);
+        put(157, link.as_bytes());
+        put(257, b"ustar\x0000");
+        let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+        header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        self.0.extend(header);
+        self.0.extend(data);
+        self.0.resize(self.0.len().next_multiple_of(512), 0);
+        self
+    }
+
+    pub fn file(&mut self, name: &str, data: &[u8]) -> &mut Self {
+        self.add(name, b'0', "", data)
+    }
+
+    pub fn end(&self) -> Vec<u8> {
+        [&self.0[..], &[0; 1024]].concat()
+    }
+}
+
+pub fn gz(data: &[u8]) -> Vec<u8> {
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut packed, data).unwrap();
+    packed.finish().unwrap()
+}

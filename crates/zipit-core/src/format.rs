@@ -29,7 +29,7 @@ const FOOTER_LEN: u64 = 48;
 const BLOCK_MEMORY: u64 = 64;
 const CHUNK_MEMORY: u64 = 24;
 const RUN_MEMORY: u64 = 100;
-const ENTRY_MEMORY: u64 = 500;
+pub(crate) const ENTRY_MEMORY: u64 = 500;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BlockInfo {

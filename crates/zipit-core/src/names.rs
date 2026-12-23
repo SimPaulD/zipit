@@ -120,6 +120,8 @@ mod tests {
             (r"D:\My Game v1.2.zipit", r"D:\My Game v1.2"),
             (r"D:\a.tar.gz", r"D:\a"),
             (r"D:\a.TAR.zst", r"D:\a"),
+            (r"D:\a.tgz", r"D:\a"),
+            (r"D:\notes.txt.gz", r"D:\notes.txt"),
             (r"D:\noext", r"D:\noext (extracted)"),
             (r"D:\.zipit", r"D:\.zipit (extracted)"),
             // Windows would drop the space and the dots.

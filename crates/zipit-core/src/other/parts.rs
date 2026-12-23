@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::{Error, Result};
 
@@ -22,6 +23,9 @@ struct Files {
     /// Each part and where it starts.
     parts: Vec<(File, u64)>,
     len: u64,
+    /// The name of the first part.
+    name: String,
+    modified: Option<SystemTime>,
     /// What the part after the last one would be called, if this is a split archive.
     next: Option<PathBuf>,
 }
@@ -40,15 +44,18 @@ impl Parts {
             }
             next = Some(part(missing));
         }
-        let (mut parts, mut len) = (Vec::new(), 0);
+        let name = paths.first().and_then(|path| path.file_name());
+        let name = name.unwrap_or_default().to_string_lossy().into_owned();
+        let (mut parts, mut len, mut modified) = (Vec::new(), 0, None);
         for path in paths {
             let io_error = |source| Error::Io { path: path.clone(), source };
             let file = File::open(&path).map_err(io_error)?;
-            let size = file.metadata().map_err(io_error)?.len();
+            let meta = file.metadata().map_err(io_error)?;
+            modified = modified.or(meta.modified().ok());
             parts.push((file, len));
-            len += size;
+            len += meta.len();
         }
-        Ok(Self::new(Files { parts, len, next }.into()))
+        Ok(Self::new(Files { parts, len, name, modified, next }.into()))
     }
 
     fn new(files: Arc<Files>) -> Self {
@@ -57,6 +64,20 @@ impl Parts {
 
     pub fn len(&self) -> u64 {
         self.files.len
+    }
+
+    /// The archive's name, without the number of a part.
+    pub fn name(&self) -> &str {
+        let name = &self.files.name;
+        if self.files.next.is_some() {
+            name.rsplit_once('.').map_or(name, |(name, _)| name)
+        } else {
+            name
+        }
+    }
+
+    pub fn modified(&self) -> Option<SystemTime> {
+        self.files.modified
     }
 
     /// What to look for if the archive turns out to go on after the last part.
@@ -168,6 +189,7 @@ mod tests {
         for opened in ["a.7z.001", "a.7z.002", "A.7Z.003"] {
             let mut parts = Parts::open(&dir.path().join(opened)).unwrap();
             assert_eq!(parts.len(), data.len() as u64);
+            assert_eq!(parts.name(), &opened[..4]);
             assert_eq!(parts.next_part(), Some(dir.path().join(format!("{}.004", &opened[..4]))));
             let mut all = Vec::new();
             parts.read_to_end(&mut all).unwrap();
@@ -214,6 +236,7 @@ mod tests {
             fs::write(&path, "data").unwrap();
             let mut parts = Parts::open(&path).unwrap();
             assert_eq!((parts.len(), parts.next_part()), (4, None));
+            assert_eq!(parts.name(), name);
             assert_eq!(io::read_to_string(&mut parts).unwrap(), "data");
         }
         let missing = dir.path().join("missing");

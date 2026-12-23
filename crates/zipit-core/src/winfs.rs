@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
+use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
     GetDiskFreeSpaceExW, MoveFileExW, SetFileInformationByHandle,
@@ -32,6 +33,18 @@ pub const HIDDEN: u32 = 0x2;
 pub fn upcase(letter: u16) -> u16 {
     // SAFETY: a plain table lookup.
     unsafe { RtlUpcaseUnicodeChar(letter) }
+}
+
+/// Reads text in the encoding this PC used before Unicode, as Explorer does for the names
+/// in old archives.
+pub fn from_oem(text: &[u8]) -> String {
+    let Ok(len) = i32::try_from(text.len()) else { return String::new() };
+    // No encoding makes more units than it has bytes.
+    let mut wide = vec![0u16; text.len()];
+    // SAFETY: both buffers are valid for the lengths given, and don't overlap.
+    let written =
+        unsafe { MultiByteToWideChar(CP_OEMCP, 0, text.as_ptr(), len, wide.as_mut_ptr(), len) };
+    String::from_utf16_lossy(&wide[..usize::try_from(written).unwrap_or(0)])
 }
 
 /// Physical memory in bytes, or 4 GB if Windows won't say.
@@ -199,6 +212,7 @@ mod tests {
     use super::*;
     use std::fs::{self, File};
     use std::os::windows::fs::MetadataExt;
+    use std::os::windows::process::CommandExt;
     use std::time::SystemTime;
 
     #[test]
@@ -211,6 +225,20 @@ mod tests {
         drop(awake);
         drop(keep_awake());
         assert_eq!(state(), ES_CONTINUOUS);
+    }
+
+    #[test]
+    fn old_text_is_read_like_explorer_does() {
+        assert_eq!(from_oem(b"plain"), "plain");
+        assert_eq!(from_oem(b""), "");
+        // `cmd` writes text in the same encoding.
+        let bat = tempfile::tempdir().unwrap();
+        let file = bat.path().join("out.txt");
+        let command = format!("echo ä>\"{}\"", file.display());
+        let done = std::process::Command::new("cmd").arg("/c").raw_arg(command).status().unwrap();
+        assert!(done.success());
+        let written = fs::read(&file).unwrap();
+        assert_eq!(from_oem(written.trim_ascii()), "ä");
     }
 
     #[test]
