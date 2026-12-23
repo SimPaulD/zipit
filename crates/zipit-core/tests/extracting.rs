@@ -80,7 +80,9 @@ fn one_file_or_one_folder_can_be_extracted() {
     only("sub", "folder").unwrap();
     assert_eq!(listing(&dir.path().join("folder/sub")), ["b.bin", "c.txt", "empty"]);
     assert!(matches!(only("su", "none"), Err(Error::NoSuchEntry(n)) if n == "su"));
-    assert!(matches!(several(&["sub", "/", "x"], "none"), Err(Error::NoSuchEntry(n)) if n == "/"));
+    assert!(
+        matches!(several(&["sub", "/", "x", "y", "z"], "none"), Err(Error::NoSuchEntry(n)) if n == "/")
+    );
     assert!(!dir.path().join("none").exists());
     // A name inside another one is no contradiction.
     several(&["sub", "sub/empty", "sub/b.bin", "sub/c.txt"], "both").unwrap();

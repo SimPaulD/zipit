@@ -250,12 +250,12 @@ pub fn test_archive(archive: &Archive, progress: &dyn Progress) -> Result<Vec<Sk
 }
 
 /// The names that were asked for, each in a form that can be compared, and as it was given.
-struct Only<'a>(HashMap<String, &'a str>);
+struct Only<'a>(HashMap<String, &'a str>, &'a [String]);
 
 impl<'a> Only<'a> {
     fn new(names: &'a [String]) -> Self {
         let normal = |name: &str| fold_case(&name.replace('\\', "/")).trim_matches('/').to_owned();
-        Self(names.iter().map(|name| (normal(name), &**name)).collect())
+        Self(names.iter().map(|name| (normal(name), &**name)).collect(), names)
     }
 
     /// Whether this file or a folder it is in was asked for.
@@ -283,8 +283,8 @@ impl<'a> Only<'a> {
                 found.push(i);
             }
         }
-        match self.0.values().find(|name| missing.contains(*name)) {
-            Some(name) => Err(Error::NoSuchEntry((*name).to_owned())),
+        match self.1.iter().find(|name| missing.contains(&***name)) {
+            Some(name) => Err(Error::NoSuchEntry(name.clone())),
             None => Ok(found),
         }
     }
