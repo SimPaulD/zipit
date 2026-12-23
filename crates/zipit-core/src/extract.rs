@@ -1,6 +1,6 @@
 //! Reading archives: extracting files and checking for damage.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
@@ -173,8 +173,8 @@ impl Archive {
 
 #[derive(Clone, Debug)]
 pub struct ExtractOptions {
-    /// Extract only the file or folder with this name in the archive.
-    pub only: Option<String>,
+    /// Extract only the files and folders with these names in the archive, if there are any.
+    pub only: Vec<String>,
     pub existing: Existing,
     pub threads: usize,
     pub memory_limit: u64,
@@ -184,7 +184,7 @@ impl Default for ExtractOptions {
     /// Everything, on every core, with at most half of the memory, and no overwriting.
     fn default() -> Self {
         Self {
-            only: None,
+            only: Vec::new(),
             existing: Existing::Stop,
             threads: crate::all_cores(),
             memory_limit: winfs::total_ram() / 2,
@@ -205,10 +205,8 @@ pub fn extract(
         return Err(Error::PasswordNeeded);
     }
     let entries = archive.entries();
-    let wanted = match &opts.only {
-        None => (0..entries.len()).collect(),
-        Some(name) => find(entries, name)?,
-    };
+    let only = Only::new(&opts.only);
+    let wanted = only.find(entries)?;
     let mark = archive.web_mark.clone();
     let sink = Sink::prepare(dest, entries, &wanted, opts.existing, mark, progress)?;
     let files = wanted.into_iter().filter(|&i| sink.wants(i));
@@ -221,10 +219,7 @@ pub fn extract(
         }
     })?;
     let mut report = sink.finish()?;
-    let left_out = archive.left_out.iter().filter(|item| match &opts.only {
-        None => true,
-        Some(name) => is_inside(&item.path.to_string_lossy(), &normal_name(name)),
-    });
+    let left_out = archive.left_out.iter().filter(|item| only.covers(&item.path.to_string_lossy()));
     report.skipped.extend(left_out.cloned());
     Ok(report)
 }
@@ -254,24 +249,45 @@ pub fn test_archive(archive: &Archive, progress: &dyn Progress) -> Result<Vec<Sk
         .collect())
 }
 
-/// The entry with this name, and everything inside it if it is a folder.
-fn find(entries: &[Entry], name: &str) -> Result<Vec<usize>> {
-    let folder = normal_name(name);
-    let entries = entries.iter().enumerate();
-    let found: Vec<_> =
-        entries.filter(|(_, entry)| is_inside(&entry.path, &folder)).map(|(i, _)| i).collect();
-    if found.is_empty() { Err(Error::NoSuchEntry(name.to_owned())) } else { Ok(found) }
-}
+/// The names that were asked for, each in a form that can be compared, and as it was given.
+struct Only<'a>(HashMap<String, &'a str>);
 
-/// A name the user gave, in the form that [`is_inside`] compares.
-fn normal_name(name: &str) -> String {
-    fold_case(&name.replace('\\', "/")).trim_matches('/').to_owned()
-}
+impl<'a> Only<'a> {
+    fn new(names: &'a [String]) -> Self {
+        let normal = |name: &str| fold_case(&name.replace('\\', "/")).trim_matches('/').to_owned();
+        Self(names.iter().map(|name| (normal(name), &**name)).collect())
+    }
 
-/// Also true for the folder itself.
-fn is_inside(path: &str, folder: &str) -> bool {
-    let path = fold_case(path);
-    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    /// Whether this file or a folder it is in was asked for.
+    fn covers(&self, path: &str) -> bool {
+        self.0.is_empty() || self.names_of(&fold_case(path)).next().is_some()
+    }
+
+    fn names_of(&self, path: &str) -> impl Iterator<Item = &'a str> {
+        let folders = path.match_indices('/').map(|(end, _)| end);
+        let ends = folders.chain([path.len()]);
+        ends.filter_map(|end| self.0.get(path.get(..end)?).copied())
+    }
+
+    /// Fails if there is nothing with one of the names.
+    fn find(&self, entries: &[Entry]) -> Result<Vec<usize>> {
+        if self.0.is_empty() {
+            return Ok((0..entries.len()).collect());
+        }
+        let mut missing: HashSet<&str> = self.0.values().copied().collect();
+        let mut found = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            let path = fold_case(&entry.path);
+            let names = self.names_of(&path).map(|name| missing.remove(name));
+            if names.count() > 0 {
+                found.push(i);
+            }
+        }
+        match self.0.values().find(|name| missing.contains(*name)) {
+            Some(name) => Err(Error::NoSuchEntry((*name).to_owned())),
+            None => Ok(found),
+        }
+    }
 }
 
 /// Part of a file's data, or why it could not be read.
@@ -479,6 +495,26 @@ mod tests {
         let archive = Archive::open(&out).unwrap();
         assert_eq!(archive.index.blocks.len(), 1);
         archive
+    }
+
+    /// Many archives only list files, not the folders they are in.
+    #[test]
+    fn names_of_folders_that_are_not_in_the_list() {
+        let entries = ["data/x/1", "data/y", "z"].map(|path| Entry {
+            path: path.to_owned(),
+            kind: crate::format::EntryKind::Dir,
+            modified_ns: 0,
+            readonly: false,
+            hidden: false,
+        });
+        let find = |names: &[&str]| {
+            let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+            Only::new(&names).find(&entries).map_err(|e| e.to_string())
+        };
+        assert_eq!(find(&[]), Ok(vec![0, 1, 2]));
+        assert_eq!(find(&["DATA/x"]), Ok(vec![0]));
+        assert_eq!(find(&["data", "data/x", "data/x/1"]), Ok(vec![0, 1]));
+        assert!(find(&["data", "dat"]).unwrap_err().contains("dat"));
     }
 
     #[test]

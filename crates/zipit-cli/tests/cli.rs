@@ -169,6 +169,24 @@ fn only_accepts_both_kinds_of_slash() {
 }
 
 #[test]
+fn only_can_be_given_several_times() {
+    let dir = tempfile::tempdir().unwrap();
+    game(dir.path());
+    zipit(dir.path(), &["pack", "MyGame"]);
+    fs::write(dir.path().join("MyGame/third"), "").unwrap();
+    let only = ["extract", "MyGame.zipit", "-o", "x", "--only", "readme.txt", "--only", "data"];
+    let (code, out, err) = zipit(dir.path(), &only);
+    assert_eq!((code, &*err), (0, ""));
+    assert!(out.starts_with("Extracting readme.txt, data to "), "{out}");
+    assert!(
+        dir.path().join("x/data/level.bin").is_file() && dir.path().join("x/readme.txt").is_file()
+    );
+    let (code, _, err) = zipit(dir.path(), &[&only[..], &["--only", "fourth"]].concat());
+    assert_eq!(code, 1);
+    assert!(err.contains("fourth"), "{err}");
+}
+
+#[test]
 fn several_inputs_are_named_after_the_first() {
     let dir = tempfile::tempdir().unwrap();
     game(dir.path());

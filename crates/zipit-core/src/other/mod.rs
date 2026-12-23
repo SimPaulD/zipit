@@ -627,7 +627,7 @@ mod tests {
         assert_eq!(extract(&archive, &dest, &ExtractOptions::default(), &()).unwrap().files, 2);
         assert_eq!(files_in(&dest), [("a".into(), data.clone()), ("b".into(), data.clone())]);
         let dest = dir.path().join("one");
-        let opts = ExtractOptions { only: Some("b".into()), ..Default::default() };
+        let opts = ExtractOptions { only: vec!["b".into()], ..Default::default() };
         assert_eq!(extract(&archive, &dest, &opts, &()).unwrap().files, 1);
         assert_eq!(files_in(&dest), [("b".into(), data)]);
     }

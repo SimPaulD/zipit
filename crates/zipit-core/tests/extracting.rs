@@ -68,17 +68,49 @@ fn one_file_or_one_folder_can_be_extracted() {
     tiny_tree(&src);
     pack_to(&src, &out, Mode::Fast);
     let archive = Archive::open(&out).unwrap();
-    let only = |name: &str, dest: &str| {
-        let opts = ExtractOptions { only: Some(name.into()), ..options(Existing::Stop) };
+    let several = |names: &[&str], dest: &str| {
+        let only = names.iter().map(|name| name.to_string()).collect();
+        let opts = ExtractOptions { only, ..options(Existing::Stop) };
         extract(&archive, &dir.path().join(dest), &opts, &())
     };
+    let only = |name: &str, dest: &str| several(&[name], dest);
     only("sub/c.txt", "one").unwrap();
     assert_eq!(listing(&dir.path().join("one")), ["sub"]);
     assert_eq!(listing(&dir.path().join("one/sub")), ["c.txt"]);
     only("sub", "folder").unwrap();
     assert_eq!(listing(&dir.path().join("folder/sub")), ["b.bin", "c.txt", "empty"]);
     assert!(matches!(only("su", "none"), Err(Error::NoSuchEntry(n)) if n == "su"));
+    assert!(matches!(several(&["sub", "/", "x"], "none"), Err(Error::NoSuchEntry(n)) if n == "/"));
     assert!(!dir.path().join("none").exists());
+    // A name inside another one is no contradiction.
+    several(&["sub", "sub/empty", "sub/b.bin", "sub/c.txt"], "both").unwrap();
+    assert_eq!(listing(&dir.path().join("both/sub")), ["b.bin", "c.txt", "empty"]);
+    let report = several(&[r"SUB\c.txt", "a.txt", "sub/c.txt", "sub/empty/"], "some").unwrap();
+    assert_eq!(report.files, 2);
+    assert_eq!(listing(&dir.path().join("some")), ["a.txt", "sub"]);
+    assert_eq!(listing(&dir.path().join("some/sub")), ["c.txt", "empty"]);
+}
+
+/// Every name was once compared with every file.
+#[test]
+fn many_names_are_found_quickly() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for i in 0..5000 {
+        fs::write(src.join(format!("a file with a longer name {i}")), "").unwrap();
+    }
+    let out = dir.path().join("a.zipit");
+    pack_to(&src, &out, Mode::Fast);
+    let archive = Archive::open(&out).unwrap();
+    let only = archive.entries().iter().skip(1).map(|entry| entry.path.clone()).collect();
+    let opts = ExtractOptions { only, existing: Existing::Skip, ..Default::default() };
+    let dest = dir.path().join("dest");
+    let report = extract(&archive, &dest, &opts, &()).unwrap();
+    assert_eq!(report.files, 4999);
+    let start = std::time::Instant::now();
+    assert_eq!(extract(&archive, &dest, &opts, &()).unwrap().kept_existing, 4999);
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
 
 #[test]

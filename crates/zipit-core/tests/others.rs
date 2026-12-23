@@ -667,7 +667,7 @@ fn one_file_from_the_end_of_a_block() {
     let (path, dest) = (dir.path().join("a.7z"), dir.path().join("out"));
     fs::write(&path, archive.bytes()).unwrap();
     let archive = Archive::open(&path).unwrap();
-    let options = ExtractOptions { only: Some("last.txt".into()), ..Default::default() };
+    let options = ExtractOptions { only: vec!["last.txt".into()], ..Default::default() };
     check_cancelling(&archive, &dest, &options);
     assert_eq!(listing(&dest), ["last.txt"]);
     assert_eq!(fs::read(dest.join("last.txt")).unwrap(), b"last");
@@ -686,7 +686,7 @@ fn a_block_that_needs_too_much_memory_is_refused() {
     fs::write(&path, archive.bytes()).unwrap();
     let archive = Archive::open(&path).unwrap();
     let options =
-        ExtractOptions { memory_limit: 1 << 30, only: Some("huge".into()), ..Default::default() };
+        ExtractOptions { memory_limit: 1 << 30, only: vec!["huge".into()], ..Default::default() };
     // Free space is checked first, so this may stop there on a full drive.
     match extract(&archive, &dir.path().join("out"), &options, &()) {
         Ok(report) => {
@@ -887,7 +887,7 @@ fn many_files_of_a_rar_are_read_at_once() {
             assert!(fs::read(out.path().join(name)).unwrap() == *data, "{name}");
         }
         let out = tempfile::tempdir().unwrap();
-        let options = ExtractOptions { only: Some("folder 3".into()), ..Default::default() };
+        let options = ExtractOptions { only: vec!["folder 3".into()], ..Default::default() };
         let report = extract(&archive, out.path(), &options, &()).unwrap();
         assert_eq!(
             report.files,
@@ -906,7 +906,7 @@ fn one_file_from_the_end_of_a_solid_rar() {
     let (path, dest) = (dir.path().join("a.rar"), dir.path().join("out"));
     fs::write(&path, rar.to_bytes().unwrap()).unwrap();
     let archive = Archive::open(&path).unwrap();
-    let options = ExtractOptions { only: Some("last.txt".into()), ..Default::default() };
+    let options = ExtractOptions { only: vec!["last.txt".into()], ..Default::default() };
     check_cancelling(&archive, &dest, &options);
     assert_eq!(listing(&dest), ["last.txt"]);
     assert_eq!(fs::read(dest.join("last.txt")).unwrap(), b"last");
@@ -915,7 +915,7 @@ fn one_file_from_the_end_of_a_solid_rar() {
 #[test]
 fn a_copy_without_its_original() {
     let archive = Archive::open(&fixtures("rar").join("rar5_hardlink.rar")).unwrap();
-    let options = ExtractOptions { only: Some("hardlink.txt".into()), ..Default::default() };
+    let options = ExtractOptions { only: vec!["hardlink.txt".into()], ..Default::default() };
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(extract(&archive, dir.path(), &options, &()).unwrap().files, 1);
     assert_eq!(listing(dir.path()), ["hardlink.txt"]);

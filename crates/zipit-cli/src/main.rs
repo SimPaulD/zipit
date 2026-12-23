@@ -49,9 +49,9 @@ enum Command {
         /// The folder to extract into [default: named after the archive, and beside it]
         #[arg(short, long, value_name = "FOLDER")]
         output: Option<PathBuf>,
-        /// Extract only this file or folder
+        /// Extract only this file or folder. Can be given several times
         #[arg(long, value_name = "PATH")]
-        only: Option<String>,
+        only: Vec<String>,
         /// Replace files that exist
         #[arg(long)]
         overwrite: bool,
@@ -211,7 +211,7 @@ fn ask_password() -> zipit_core::Result<Password> {
 fn run_extract(
     path: &Path,
     output: Option<PathBuf>,
-    only: Option<String>,
+    only: Vec<String>,
     existing: Existing,
 ) -> Outcome {
     let archive = open(path, true)?;
@@ -226,14 +226,13 @@ fn run_extract(
             (folder.clone(), without_double_folder(archive.entries(), folder))
         }
     };
-    match &only {
-        None => println!("Extracting {} to {}", contents(&archive), shown(&full)),
-        Some(name) => println!("Extracting {name} to {}", shown(&full)),
-    }
-    let only = only.map(|name| {
+    let what = if only.is_empty() { contents(&archive) } else { only.join(", ") };
+    println!("Extracting {what} to {}", shown(&full));
+    let without_dot = |name: String| {
         let name = name.replace('\\', "/");
         name.strip_prefix("./").unwrap_or(&name).to_owned()
-    });
+    };
+    let only = only.into_iter().map(without_dot).collect();
     let bar = Bar::new();
     let report =
         extract(&archive, &dest, &ExtractOptions { only, existing, ..Default::default() }, &bar);
