@@ -3,6 +3,8 @@
 Date: 2026-12-23. Status: approved in conversation, on condition that zipit is a desktop app that can be the default app for archives. That is included below.
 Window mockup: [2026-12-23-zipit-mockup.html](2026-12-23-zipit-mockup.html)
 
+Added later the same day, on request: the section "Icon, installer, terms and signing". Status of that section: proposed, waiting for approval.
+
 Lines marked **(call)** are decisions made for you. Change any you disagree with.
 
 ## What it is and why
@@ -169,7 +171,44 @@ It returns a non-zero code if anything failed or was skipped.
 - **Double-click:** opens the archive on the Open archive screen with the destination already filled in, so pressing Enter extracts it. A second double-click opens a second window.
 - **Right-click menu:** "Pack with zipit", "Extract here" and "Extract to folder". On Windows 11 these appear under **Show more options**. The top-level menu requires a digitally signed package, which needs a signing certificate, so that comes later.
 - **Self-extracting `.exe`:** for people without zipit. Windows can't run an `.exe` over 4 GB, so larger archives become a small `.exe` next to the `.zipit` file.
-- **Installer:** for the current user, no administrator rights. Until the app is signed, Windows may show an "unknown publisher" warning.
+- **Installer:** for the current user, no administrator rights. See the next section.
+
+## Icon, installer, terms and signing
+
+**Icon.** Three ideas, shown at real sizes in [2026-12-23-zipit-icons.html](2026-12-23-zipit-icons.html). Idea 1, a bold white Z on blue **(call)**, because it stays readable at 16 pixels. Archive files get a page with the same Z. One drawing (SVG) is the source of every size. The icon doesn't change with the theme.
+
+**Installer.** One `zipit-setup.exe`, made with NSIS through Tauri. Its pages are Welcome, Terms, Folder, Installing and Done, where "Start zipit" and "Desktop shortcut" can be ticked.
+
+- It contains everything zipit needs, including Microsoft's C++ runtime, so it works on a PC that never had it. If Windows' browser component is missing, the installer downloads it from Microsoft. Windows 11 already has it.
+- A newer installer updates the installed version and keeps the settings.
+- Uninstalling removes the program, its shortcuts, menu entries and file registrations. It never touches archives.
+- **It must not take over other apps' file types.** Tauri's built-in registration makes the app the handler of every listed type without asking. It is used only for `.zipit`. All other types are registered as "zipit can open this", and you choose in Windows' settings.
+
+**Terms.** The Terms page has to be accepted to continue. Silent installs skip it. The text is short and in plain language **(call)**:
+
+> zipit is free to use, at home and at work.
+> It is provided as it is, without any guarantee. Keep a backup of files you can't afford to lose. As far as the law allows, its makers are not liable for damage or lost data.
+> zipit has no accounts, no ads and no tracking. It works on your PC and never sends your files, their names or anything about you anywhere.
+> zipit contains open-source software. Its licences are listed under Settings, About.
+
+- This is a plain draft, not legal advice. Have it checked before selling zipit or offering it widely.
+- To keep the third paragraph true, zipit makes no network connections at all in the first version, so it doesn't check for updates.
+- The licences of the libraries require their notices to be included. The list is generated at build time, and the build fails if a library has a licence that isn't on the allowed list.
+
+**Publisher name.** It appears in the installer, in Windows' app list and in a signature, where everyone can read it. It is "zipit" **(call)** until you choose one. Your own name is never used without your OK. A paid certificate shows the verified legal name.
+
+**Signing.** A signature proves who made the app and that nobody changed it. It has to come from an authority Windows trusts, which checks the publisher's identity, so nobody can make one for themselves. Checked with Microsoft's documentation on 2026-12-23:
+
+| Way | Cost | Windows warning | Notes |
+|---|---|---|---|
+| Not signed | Free | Yes, strong | Fine for your own PC |
+| **Microsoft Store** | Free | None | Microsoft signs it. Needs your own developer account and a Store package. The Store then replaces our installer and shows the terms on its page |
+| Certificate from an authority | $150 to $300 a year | At first, until enough people have used it | Works in every country. Shows the verified name |
+| Microsoft Artifact Signing | About $10 a month | At first, as above | Private persons only from the USA and Canada |
+| SignPath Foundation | Free | At first, as above **(assumed)** | Only for open-source projects that are already released. Shows "SignPath Foundation" as publisher |
+
+- The build signs the app, the command line, the installer and the uninstaller as soon as a certificate is set up, and says clearly when it made an unsigned version. Keys and passwords never go into the project.
+- **Recommended:** unsigned while only you use it, then the Microsoft Store when you share it.
 
 ## Building blocks
 
@@ -203,7 +242,7 @@ All permissively licensed and checked on 2026-12-23.
 This is several projects in a row. Each stage ends with something that works and gets its own plan.
 
 1. **Engine and command line:** put the project under git **(call)**, then format, duplicate finding, zstd, LZMA2, all three modes, safety, and the first benchmark against NanaZip.
-2. **Desktop app:** the five screens, themes, every archive type above, installer, default app, double-click and right-click menu. After this stage zipit can replace your current extractor.
+2. **Desktop app:** the five screens, themes, icon, every archive type above, installer with terms, signing step, default app, double-click and right-click menu. After this stage zipit can replace your current extractor.
 3. **Special methods:** filters for EXE, audio and textures, then JPEG and zip-style recompression.
 4. **Extras:** self-extracting archives, and the top-level Windows 11 menu if you decide to get a signing certificate.
 

@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>zipit icon ideas</title>
+<style>
+* { box-sizing: border-box; margin: 0; }
+body { width: 1200px; padding: 40px; background: #fafafa; color: #18181b; font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+h1 { font-size: 26px; font-weight: 600; margin-bottom: 24px; }
+.ideas { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+.idea { background: #fff; border: 1px solid #e2e2e6; border-radius: 10px; padding: 24px; }
+.idea h2 { font-size: 18px; font-weight: 600; margin-top: 18px; }
+.idea p { color: #65656e; min-height: 68px; }
+.large { display: flex; align-items: center; justify-content: space-between; }
+.strip { display: flex; align-items: center; gap: 18px; padding: 12px 16px; border-radius: 8px; margin-top: 10px; }
+.light { background: #eef0f4; }
+.dark { background: #1b1c1f; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <!-- 1: the letter -->
+    <g id="z"><path d="M66 62H190V96L118 160H190V194H66V160L138 96H66Z" fill="currentColor"/></g>
+    <!-- 2: the squeeze bar from the window -->
+    <g id="bar"><rect x="40" y="94" width="176" height="68" rx="18" fill="currentColor" opacity=".38"/><rect x="40" y="94" width="86" height="68" rx="18" fill="currentColor"/></g>
+    <!-- 3: pressed from above and below -->
+    <g id="press"><path d="M80 42L128 82L176 42M80 214L128 174L176 214" fill="none" stroke="currentColor" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/><rect x="56" y="116" width="144" height="24" rx="12" fill="currentColor"/></g>
+    <symbol id="app1" viewBox="0 0 256 256"><rect width="256" height="256" rx="58" fill="#2f5bea"/><use href="#z" color="#fff"/></symbol>
+    <symbol id="app2" viewBox="0 0 256 256"><rect width="256" height="256" rx="58" fill="#2f5bea"/><use href="#bar" color="#fff"/></symbol>
+    <symbol id="app3" viewBox="0 0 256 256"><rect width="256" height="256" rx="58" fill="#2f5bea"/><use href="#press" color="#fff"/></symbol>
+    <g id="page"><path d="M60 12H156L212 68V228A16 16 0 0 1 196 244H60A16 16 0 0 1 44 228V28A16 16 0 0 1 60 12Z" fill="#fff" stroke="#b9bec9" stroke-width="7"/><path d="M156 12V52A16 16 0 0 0 172 68H212" fill="none" stroke="#b9bec9" stroke-width="7"/></g>
+    <symbol id="file1" viewBox="0 0 256 256"><use href="#page"/><g transform="translate(38 58) scale(.7)" color="#2f5bea"><use href="#z"/></g></symbol>
+    <symbol id="file2" viewBox="0 0 256 256"><use href="#page"/><g transform="translate(38 58) scale(.7)" color="#2f5bea"><use href="#bar"/></g></symbol>
+    <symbol id="file3" viewBox="0 0 256 256"><use href="#page"/><g transform="translate(38 58) scale(.7)" color="#2f5bea"><use href="#press"/></g></symbol>
+  </defs>
+</svg>
+<h1>zipit icon ideas: the app, and a .zipit file</h1>
+<div class="ideas" id="ideas"></div>
+<script>
+const ideas = [
+  ["1. Letter", "A bold Z. Easy to recognise by name, even when tiny."],
+  ["2. Squeeze bar", "The bar from the app window: full size, and how small it became."],
+  ["3. Press", "Squeezed from above and below. Says what the app does."],
+];
+const pic = (id, n) => `<svg width="${n}" height="${n}" role="img" aria-label="${id} at ${n} pixels"><use href="#${id}"/></svg>`;
+document.getElementById("ideas").innerHTML = ideas.map(([name, text], i) => {
+  const n = i + 1, small = [48, 32, 24, 16];
+  const strip = c => `<div class="strip ${c}">${small.map(s => pic("app" + n, s)).join("")}${pic("file" + n, 48)}${pic("file" + n, 16)}</div>`;
+  return `<section class="idea"><div class="large">${pic("app" + n, 128)}${pic("file" + n, 128)}</div><h2>${name}</h2><p>${text}</p>${strip("light")}${strip("dark")}</section>`;
+}).join("");
+</script>
+</body>
+</html>
