@@ -24,17 +24,22 @@
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 !macroend
 
+; The app that opened .zipit files before zipit was installed for the first time.
+Var ZipitOlderApp
+
+; Only reads, because the installation can still be cancelled after this.
 !macro NSIS_HOOK_PREINSTALL
-  ; Tauri remembers which app opened .zipit files before. When zipit is installed over
-  ; itself, that would be zipit, so put the older one back first.
-  ReadRegStr $R0 HKCU "${ZIPIT_CLASSES}\.zipit" ""
-  ${If} $R0 == "${ZIPIT_TYPE}"
-    ReadRegStr $R0 HKCU "${ZIPIT_CLASSES}\.zipit" "${ZIPIT_TYPE}_backup"
-    WriteRegStr HKCU "${ZIPIT_CLASSES}\.zipit" "" "$R0"
-  ${EndIf}
+  ReadRegStr $ZipitOlderApp HKCU "${ZIPIT_CLASSES}\.zipit" "${ZIPIT_TYPE}_backup"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; Tauri has just noted which app opened .zipit files until now. When zipit is installed
+  ; over itself, that is zipit.
+  ReadRegStr $R0 HKCU "${ZIPIT_CLASSES}\.zipit" "${ZIPIT_TYPE}_backup"
+  ${If} $R0 == "${ZIPIT_TYPE}"
+    WriteRegStr HKCU "${ZIPIT_CLASSES}\.zipit" "${ZIPIT_TYPE}_backup" "$ZipitOlderApp"
+  ${EndIf}
+
   !insertmacro ZIPIT_ADD_MENU "${ZIPIT_CLASSES}\*" "zipit.pack" "Pack with zipit" "--pack"
   !insertmacro ZIPIT_ADD_MENU "${ZIPIT_CLASSES}\Directory" "zipit.pack" "Pack with zipit" "--pack"
   ; Here they stay even if another app opens .zipit files.

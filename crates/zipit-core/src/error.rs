@@ -36,23 +36,6 @@ pub enum Error {
     Cancelled,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_problem_in_a_folder_that_is_gone_is_that() {
-        let dir = tempfile::tempdir().unwrap();
-        let problem = || Error::Io { path: "x".into(), source: io::Error::other("odd") };
-        let there = dir.path().join("a.zipit");
-        assert!(matches!(problem().or_gone(dir.path(), &there), Error::Io { .. }));
-        let gone = dir.path().join("usb");
-        let file = gone.join("a.zipit");
-        assert!(matches!(problem().or_gone(&gone, &file), Error::Gone(path) if path == file));
-        assert!(matches!(Error::Cancelled.or_gone(&gone, &file), Error::Cancelled));
-    }
-}
-
 impl Error {
     pub(crate) fn damaged(what: impl Into<String>) -> Self {
         Error::Damaged(what.into())
@@ -81,5 +64,22 @@ impl Error {
 impl From<io::Error> for Error {
     fn from(source: io::Error) -> Self {
         Error::Io { path: PathBuf::new(), source }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_problem_in_a_folder_that_is_gone_is_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let problem = || Error::Io { path: "x".into(), source: io::Error::other("odd") };
+        let there = dir.path().join("a.zipit");
+        assert!(matches!(problem().or_gone(dir.path(), &there), Error::Io { .. }));
+        let gone = dir.path().join("usb");
+        let file = gone.join("a.zipit");
+        assert!(matches!(problem().or_gone(&gone, &file), Error::Gone(path) if path == file));
+        assert!(matches!(Error::Cancelled.or_gone(&gone, &file), Error::Cancelled));
     }
 }

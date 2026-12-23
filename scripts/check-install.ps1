@@ -109,6 +109,8 @@ function Get-Menu($path) {
     $folder = (New-Object -ComObject Shell.Application).Namespace((Split-Path $path))
     @($folder.ParseName((Split-Path $path -Leaf)).Verbs() | ForEach-Object { $_.Name -replace '&' })
 }
+# Which app opens .zipit files by default.
+function Get-Handler { (Get-Item 'HKCU:\Software\Classes\.zipit' -ErrorAction SilentlyContinue).GetValue('') }
 function Uninstall-App($options) {
     Start-Process "$app\uninstall.exe" $options -Wait
     # The uninstaller goes on in a copy of itself.
@@ -170,6 +172,15 @@ try {
     Test-That 'Extract here works' (Wait-For 'the file' { Get-ChildItem $work -Recurse -Filter a.txt })
     Close-Windows
 
+    New-Item -ItemType Directory "$work\archives" | Out-Null
+    1..5 | ForEach-Object { Copy-Item "$work\My Game.zipit" "$work\archives\$_.zipit" }
+    Invoke-Menu "$work\archives" '*.zipit' 'zipit.folder'
+    Test-That '5 selected archives are extracted' (Wait-Window '*from 5 archives')
+    $windows = @(Get-Windows).Count
+    $files = @(Get-ChildItem "$work\archives\*\a.txt").Count
+    Test-That 'in one window' ($windows -eq 1 -and $files -eq 5) "$windows windows, $files files"
+    Close-Windows
+
     New-Item -ItemType Directory "$work\many" | Out-Null
     1..20 | ForEach-Object { Set-Content "$work\many\$_.txt" $_ }
     Invoke-Menu "$work\many" '*.txt' 'zipit.pack'
@@ -177,6 +188,30 @@ try {
     Start-Sleep 2
     $windows = @(Get-Windows).Count
     Test-That 'in one window' ($windows -eq 1) "$windows windows"
+    Close-Windows
+
+    # An update that is cancelled, because zipit is still open, must change nothing.
+    Start-Process $link
+    [void](Wait-Window 'Drop files or a folder*')
+    $installed = @(Get-State)
+    $wizard = Start-Process $Setup -PassThru
+    $question = Wait-For 'the question about the open window' {
+        $wizard.Refresh()
+        if ($wizard.MainWindowHandle -ne 0) {
+            $found = Find-Part $wizard '*is running*'
+            if ($found) { $found } else { Step-Wizard $wizard; Start-Sleep -Milliseconds 400 }
+        }
+    }
+    Test-That 'an update asks before it closes zipit' $question
+    if ($question) {
+        $box = [Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($question)
+        [void][Zipit.Native]::PostMessage([IntPtr]$box.Current.NativeWindowHandle, 0x111, 2, 0)
+        [void](Wait-For 'the end of it' { -not (Find-Part $wizard '*OK to kill*') })
+        Start-Sleep 1
+    }
+    $changes = @(Compare-Object $installed @(Get-State) | ForEach-Object InputObject)
+    Test-That 'and changes nothing if it is cancelled' ($changes.Count -eq 0) ($changes -join "`n        ")
+    if (-not $wizard.HasExited) { Stop-Process $wizard }
     Close-Windows
 
     New-Item -ItemType Directory $settings -Force | Out-Null
@@ -193,6 +228,16 @@ try {
     $left = @(Compare-Object $before @(Get-State))
     Test-That 'or nothing, if the box is ticked' ($left.Count -eq 0)
     $left | ForEach-Object { Write-Line "        $($_.SideIndicator) $($_.InputObject)" }
+
+    # Another app that opened .zipit files before gets them back, also after an update.
+    if (-not (Test-Path 'HKCU:\Software\Classes\.zipit')) {
+        New-Item 'HKCU:\Software\Classes\.zipit' -Value 'zipit.check' | Out-Null
+        1..2 | ForEach-Object { Start-Process $Setup '/S' -Wait }
+        Test-That 'zipit opens .zipit files' ((Get-Handler) -eq 'zipit.archive') (Get-Handler)
+        Uninstall-App '/S /DELETEAPPDATA'
+        Test-That 'and gives them back' ((Get-Handler) -eq 'zipit.check') (Get-Handler)
+        Remove-Item 'HKCU:\Software\Classes\.zipit'
+    }
     }
 
     # The same with the mouse.

@@ -419,7 +419,9 @@ fn a_theme_that_cant_be_saved_does_not_disturb_the_work() {
     app.screen("working");
     app.click("#settings");
     app.click("[data-pick=pine]");
-    app.wait("document.querySelector('#themes').innerText.includes(\"The theme couldn't be saved\")");
+    app.wait(
+        "document.querySelector('#themes').innerText.includes(\"The theme couldn't be saved\")",
+    );
     assert_eq!(app.string("document.documentElement.dataset.theme"), "pine");
     app.wait("document.querySelector('#working').hidden");
     app.screen("done");

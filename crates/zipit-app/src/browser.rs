@@ -29,11 +29,12 @@ const OFFLINE: &str = "\
 pub fn offline(folder: &Path) -> Result<ICoreWebView2Environment, Error> {
     let (ready, wait) = mpsc::channel();
     let options = CoreWebView2EnvironmentOptions::default();
-    let done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |code, found| {
-        // Nobody waits any more if starting it has failed.
-        let _ = ready.send(code.map(|()| found));
-        Ok(())
-    }));
+    let done =
+        CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |code, found| {
+            // Nobody waits any more if starting it has failed.
+            let _ = ready.send(code.map(|()| found));
+            Ok(())
+        }));
     // SAFETY: The window needs this on its thread anyway. If it fails, so does the next call.
     unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
     // SAFETY: Nothing else uses `options` yet, and all arguments outlive the call.

@@ -49,7 +49,11 @@ try {
         cargo tauri bundle --config tauri.release.conf.json --config $extra
     }
 }
-finally { Pop-Location }
+finally {
+    Pop-Location
+    # The command may contain a password.
+    Remove-Item $extra
+}
 
 New-Item -ItemType Directory dist -Force | Out-Null
 Copy-Item "$release\bundle\nsis\*-setup.exe" dist\zipit-setup.exe
