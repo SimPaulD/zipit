@@ -16,8 +16,8 @@ use zipit_core::names::{default_archive, default_folder, from_shell, has_double_
 use zipit_core::winfs::read_hidden_line;
 use zipit_core::words::{count, saving, size};
 use zipit_core::{
-    Archive, Error, Existing, ExtractOptions, Mode, PackOptions, Password, Progress, Skipped,
-    extract, pack, test_archive,
+    Archive, Error, Existing, ExtractOptions, Mode, PackKind, PackOptions, Password, Progress,
+    Skipped, extract, pack, test_archive,
 };
 
 /// Packs files and folders into small archives, and extracts archives of many types.
@@ -145,13 +145,22 @@ fn run_pack(
             )
         })?,
     };
+    let ending = out.extension().map(|ending| ending.to_string_lossy().into_owned());
+    let kind = match (PackKind::from_name(&out), ending) {
+        (Some(kind), _) => kind,
+        (None, None) => PackKind::Zipit,
+        (None, Some(ending)) => {
+            return Err(Failure::WrongUsage(Error::CantCreate(ending).to_string()));
+        }
+    };
     let mode = match mode {
         ModeArg::Fast => Mode::Fast,
         ModeArg::Balanced => Mode::Balanced,
         ModeArg::Max => Mode::Max,
     };
     let bar = Bar::new();
-    let report = pack(&paths, &out, &PackOptions { overwrite, ..PackOptions::new(mode) }, &bar);
+    let report =
+        pack(&paths, &out, &PackOptions { overwrite, kind, ..PackOptions::new(mode) }, &bar);
     bar.0.finish_and_clear();
     let report = report.map_err(|e| match e {
         Error::OutputExists(path) if path.is_dir() => {

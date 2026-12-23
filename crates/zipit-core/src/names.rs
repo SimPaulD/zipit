@@ -1,5 +1,6 @@
 //! The names zipit suggests for new archives and folders.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::format::{Entry, EntryKind};
@@ -88,14 +89,20 @@ pub fn default_folder(archive: &Path) -> PathBuf {
 
 /// `name (2).zipit`, or the next number that is free.
 pub fn another_name(path: &Path) -> PathBuf {
-    let stem = path.file_stem().unwrap_or_default();
-    let numbered = |n: u32| {
-        let mut name = stem.to_owned();
-        name.push(format!(" ({n})"));
-        if let Some(extension) = path.extension() {
-            name.push(".");
-            name.push(extension);
+    let mut ending = OsString::new();
+    let mut stem = Path::new(path.file_name().unwrap_or_default());
+    // `a.tar.gz` has two.
+    for only_tar in [false, true] {
+        let Some(extension) = stem.extension() else { break };
+        if !only_tar || extension.eq_ignore_ascii_case("tar") {
+            ending = [OsStr::new("."), extension, &ending].into_iter().collect();
+            stem = Path::new(stem.file_stem().unwrap_or_default());
         }
+    }
+    let numbered = |n: u32| {
+        let mut name = stem.as_os_str().to_owned();
+        name.push(format!(" ({n})"));
+        name.push(&ending);
         path.with_file_name(name)
     };
     let mut n = 2;
@@ -163,6 +170,9 @@ mod tests {
         fs::create_dir(&v1_2).unwrap();
         assert_eq!(another_name(&v1), dir.path().join("My v1.2 (3).zipit"));
         assert_eq!(another_name(&dir.path().join("plain")), dir.path().join("plain (2)"));
+        for (name, other) in [("v1.2.tar.gz", "v1.2 (2).tar.gz"), ("a.txt.gz", "a.txt (2).gz")] {
+            assert_eq!(another_name(&dir.path().join(name)), dir.path().join(other));
+        }
     }
 
     #[test]

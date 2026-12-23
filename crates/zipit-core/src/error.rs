@@ -38,6 +38,14 @@ pub enum Error {
     NotEnoughMemory,
     #[error("the archive has no file or folder named {0}")]
     NoSuchEntry(String),
+    /// The ending of its name.
+    #[error("zipit can't create .{0} files. Choose .zipit, .zip, .7z or .tar")]
+    CantCreate(String),
+    #[error("only .zipit, .7z and .zip files can have a password")]
+    NoPasswordPossible,
+    /// The ending of its name.
+    #[error("a .{0} file holds a single file. Choose .tar.{0}")]
+    SingleFile(&'static str),
     #[error("there is nothing to pack")]
     NothingToPack,
     #[error("compression failed: {0}")]

@@ -61,6 +61,21 @@ fn pack_drive_root_asks_for_a_name() {
 }
 
 #[test]
+fn a_type_zipit_cannot_create_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    game(dir.path());
+    for ending in ["rar", "iso"] {
+        let (code, _, err) = zipit(dir.path(), &["pack", "MyGame", "-o", &format!("a.{ending}")]);
+        let want = format!("zipit can't create .{ending} files. Choose .zipit, .zip, .7z or .tar");
+        assert_eq!((code, err.trim_end()), (2, &*want));
+    }
+    // Without an ending, it is a .zipit.
+    assert_eq!(zipit(dir.path(), &["pack", "MyGame", "-o", "backup"]).0, 0);
+    assert!(fs::read(dir.path().join("backup")).unwrap().starts_with(b"ZIPIT"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
 fn packing_an_archive_asks_for_a_name() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["backup.zipit", "photo.jpg", "photo.ZIPIT"] {

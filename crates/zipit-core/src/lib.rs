@@ -13,6 +13,7 @@ pub mod scan;
 pub mod sink;
 pub mod winfs;
 pub mod words;
+mod write;
 
 use std::path::PathBuf;
 
@@ -21,6 +22,7 @@ pub use extract::{Archive, ExtractOptions, extract, test_archive};
 pub use other::{Kind, NO_DATE, Password};
 pub use pack::{PackOptions, PackReport, pack};
 pub use sink::{Existing, ExtractReport};
+pub use write::PackKind;
 
 /// Lets a window or terminal follow long work and cancel it.
 pub trait Progress: Sync {
@@ -30,6 +32,9 @@ pub trait Progress: Sync {
     /// Like `update`, but counts what is done of blocks that aren't finished yet, so it
     /// moves several times a second. Only called while packing, and from many threads.
     fn working(&self, _done: u64, _total: u64) {}
+
+    /// The new archive is complete, and `done` of its `total` original bytes were read back.
+    fn checking(&self, _done: u64, _total: u64) {}
 
     fn cancelled(&self) -> bool {
         false

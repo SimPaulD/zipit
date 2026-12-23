@@ -87,6 +87,11 @@ pub fn explain(error: &Error) -> Message {
             "It needs more memory than this PC can spare.".to_owned(),
         ),
         Error::NoSuchEntry(name) => ("This isn't in the archive", name.clone()),
+        Error::CantCreate(_) => ("Choose another type", format!("{error}.")),
+        Error::NoPasswordPossible => {
+            ("This type can't have a password", sentence(&error.to_string()))
+        }
+        Error::SingleFile(_) => ("Choose another type", sentence(&error.to_string())),
         Error::NothingToPack => ("There is nothing to pack", String::new()),
         Error::Compression(why) => ("This couldn't be packed", why.clone()),
         Error::Cancelled => ("Cancelled", String::new()),
@@ -167,6 +172,21 @@ mod tests {
             ),
             (Error::NotEnoughMemory, "This archive is too large for this PC", ""),
             (Error::NoSuchEntry("a.txt".into()), "This isn't in the archive", "a.txt"),
+            (
+                Error::CantCreate("rar".into()),
+                "Choose another type",
+                "zipit can't create .rar files. Choose .zipit, .zip, .7z or .tar.",
+            ),
+            (
+                Error::NoPasswordPossible,
+                "This type can't have a password",
+                "Only .zipit, .7z and .zip files can have a password.",
+            ),
+            (
+                Error::SingleFile("gz"),
+                "Choose another type",
+                "A .gz file holds a single file. Choose .tar.gz.",
+            ),
             (Error::NothingToPack, "There is nothing to pack", ""),
             (Error::Compression("zstd: 12".into()), "This couldn't be packed", "zstd: 12"),
             (Error::Cancelled, "Cancelled", ""),

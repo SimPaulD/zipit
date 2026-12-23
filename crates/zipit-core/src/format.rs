@@ -22,7 +22,7 @@ pub const MAGIC: [u8; 8] = *b"ZIPIT\x1a\r\n";
 pub const VERSION: u16 = 1;
 pub const MAX_BLOCK_RAW: u32 = 64 << 20;
 
-const HEADER_LEN: u64 = 16;
+pub(crate) const HEADER_LEN: u64 = 16;
 const FOOTER_LEN: u64 = 48;
 /// About how many bytes each item takes in memory, here and later while extracting.
 /// A tiny hostile archive could otherwise fill the memory with its lists.
@@ -98,14 +98,18 @@ pub fn looks_like_archive(path: &Path) -> bool {
     File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start == MAGIC
 }
 
-pub fn write_header(w: &mut impl Write) -> io::Result<()> {
+pub fn write_header(w: &mut (impl Write + ?Sized)) -> io::Result<()> {
     w.write_all(&MAGIC)?;
     w.write_all(&VERSION.to_le_bytes())?;
     w.write_all(&[0; 6])
 }
 
 /// Writes the index and footer. `index_offset` is the current position in the archive.
-pub fn write_index(w: &mut impl Write, index: &Index, index_offset: u64) -> io::Result<()> {
+pub fn write_index(
+    w: &mut (impl Write + ?Sized),
+    index: &Index,
+    index_offset: u64,
+) -> io::Result<()> {
     let count = u32::try_from(index.entries.len())
         .map_err(|_| io::Error::other("too many files for one archive"))?;
     let mut raw =
@@ -116,7 +120,7 @@ pub fn write_index(w: &mut impl Write, index: &Index, index_offset: u64) -> io::
     write_raw_index(w, &raw, index_offset)
 }
 
-fn write_raw_index(w: &mut impl Write, raw: &[u8], index_offset: u64) -> io::Result<()> {
+fn write_raw_index(w: &mut (impl Write + ?Sized), raw: &[u8], index_offset: u64) -> io::Result<()> {
     let packed = zstd::bulk::compress(raw, 9)?;
     w.write_all(&packed)?;
     for number in [index_offset, packed.len() as u64, raw.len() as u64] {
