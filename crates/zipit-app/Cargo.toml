@@ -1,0 +1,23 @@
+[package]
+name = "zipit-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+default-run = "zipit-app"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tauri-plugin-dialog.workspace = true
+tauri-plugin-opener.workspace = true
+zipit-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zipit-testkit.workspace = true

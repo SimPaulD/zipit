@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "zipit",
+  "mainBinaryName": "zipit-app",
+  "identifier": "app.zipit.desktop",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:"
+    },
+    "windows": [
+      {
+        "title": "zipit",
+        "width": 720,
+        "height": 500,
+        "minWidth": 560,
+        "minHeight": 420,
+        "center": true,
+        "decorations": false,
+        "shadow": true,
+        "maximizable": false,
+        "browserAcceleratorKeys": false
+      }
+    ]
+  },
+  "bundle": { "active": true, "icon": ["icons/icon.ico"] }
+}
