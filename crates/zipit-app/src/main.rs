@@ -126,6 +126,27 @@ fn show_result(app: State<App>) -> Result<(), String> {
     tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string())
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Installed {
+    Licence,
+    Notices,
+}
+
+/// Opens one of the texts installed beside the program. The page can't name any other file.
+#[tauri::command(async)]
+fn show_file(app: tauri::AppHandle, file: Installed) -> Result<(), String> {
+    let name = match file {
+        Installed::Licence => "LICENSE.txt",
+        Installed::Notices => "THIRD-PARTY-NOTICES.html",
+    };
+    let path = app.path().resource_dir().map_err(|e| e.to_string())?.join(name);
+    if !path.exists() {
+        return Err(format!("{name} is missing"));
+    }
+    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn set_theme(app: State<App>, window: WebviewWindow, theme: Theme) -> Result<(), String> {
     use_background(&window, theme);
@@ -205,7 +226,11 @@ fn set_up(
 
     let config = app.config().app.windows.first().ok_or("no window is configured")?.clone();
     let mut window = WebviewWindowBuilder::from_config(app.handle(), &config)?
-        .initialization_script(format!("window.zipitTheme = {}", serde_json::to_string(&theme)?))
+        .initialization_script(format!(
+            "window.zipitTheme = {}; window.zipitVersion = {:?};",
+            serde_json::to_string(&theme)?,
+            env!("CARGO_PKG_VERSION")
+        ))
         .visible(false);
     if test_settings().is_some() {
         window = window.focused(false).position(-4000.0, 0.0);
@@ -250,6 +275,7 @@ fn main() {
             home,
             show_result,
             set_theme,
+            show_file,
             minimize,
             close,
             stop_and_close

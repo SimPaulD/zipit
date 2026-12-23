@@ -1,3 +1,4 @@
 * text=auto eol=lf
 *.zipit binary
 crates/zipit-core/tests/fixtures/** -text
+*.bmp binary

@@ -13,13 +13,14 @@
 <header class="bar" data-tauri-drag-region>
   <span class="name">zipit</span>
   <button id="settings" aria-label="Settings" aria-expanded="false" aria-controls="themes"><svg viewBox="0 0 14 14" aria-hidden="true"><path d="M1 4h6M11 4h2M1 10h2M7 10h6"/><circle cx="9" cy="4" r="1.8"/><circle cx="5" cy="10" r="1.8"/></svg></button>
-  <div class="themes" id="themes" role="group" aria-label="Theme" hidden>
+  <div class="themes" id="themes" role="group" aria-label="Theme and about" hidden>
     <button data-pick="system"><i></i>Match Windows</button>
     <button data-pick="light"><i></i>Light</button>
     <button data-pick="dark"><i></i>Dark</button>
     <button data-pick="midnight"><i></i>Midnight</button>
     <button data-pick="sand"><i></i>Sand</button>
     <button data-pick="pine"><i></i>Pine</button>
+    <button class="about" id="about-zipit">About zipit</button>
   </div>
   <button data-call="minimize" aria-label="Minimize"><svg viewBox="0 0 14 14" aria-hidden="true"><path d="M2 7h10"/></svg></button>
   <button data-call="close" aria-label="Close"><svg viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 2.5l9 9M11.5 2.5l-9 9"/></svg></button>
@@ -96,6 +97,14 @@
   <h2 id="stop-title"></h2>
   <p class="muted">What is unfinished will be deleted.</p>
   <div class="foot"><button class="quiet" data-call="stop_and_close">Stop</button><button class="primary" id="go-on" autofocus>Keep going</button></div>
+</dialog>
+
+<dialog id="about" aria-labelledby="about-title">
+  <h2 id="about-title">zipit <span class="num" id="version"></span></h2>
+  <p class="muted">Free and open source. It never sends anything anywhere.</p>
+  <p class="links"><button class="link" data-show="licence">Licence</button><button class="link" data-show="notices">Software inside zipit</button></p>
+  <p class="muted" id="about-problem" role="status"></p>
+  <div class="foot"><button class="primary" id="about-close" autofocus>Close</button></div>
 </dialog>
 
 <p class="said" id="said" role="status"></p>

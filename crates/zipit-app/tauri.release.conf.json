@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["nsis"],
+    "licenseFile": "installer/terms.txt",
+    "resources": {
+      "../../target/release/zipit.exe": "zipit.exe",
+      "icons/file.ico": "file.ico",
+      "../../LICENSE": "LICENSE.txt",
+      "../../target/release/THIRD-PARTY-NOTICES.html": "THIRD-PARTY-NOTICES.html"
+    },
+    "fileAssociations": [
+      { "ext": ["zipit"], "name": "zipit.archive", "description": "zipit archive", "role": "Editor" }
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "sidebarImage": "installer/side.bmp",
+        "installerHooks": "installer/hooks.nsh"
+      }
+    }
+  }
+}

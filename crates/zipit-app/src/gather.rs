@@ -107,8 +107,7 @@ fn leave_note(folder: &Path, paths: &[PathBuf]) -> io::Result<()> {
 
 fn read_note(note: &Path) -> io::Result<Vec<PathBuf>> {
     let text = fs::read(note)?;
-    let text: Vec<_> =
-        text.chunks_exact(2).map(|two| u16::from_le_bytes([two[0], two[1]])).collect();
+    let text: Vec<_> = text.as_chunks().0.iter().map(|two| u16::from_le_bytes(*two)).collect();
     let paths = text.split(|letter| *letter == 0).filter(|path| !path.is_empty());
     Ok(paths.map(|path| OsString::from_wide(path).into()).collect())
 }

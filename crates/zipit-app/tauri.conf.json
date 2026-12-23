@@ -25,5 +25,11 @@
       }
     ]
   },
-  "bundle": { "active": true, "icon": ["icons/icon.ico"] }
+  "bundle": {
+    "active": true,
+    "icon": ["icons/icon.ico"],
+    "publisher": "zipit",
+    "copyright": "Copyright (c) 2026 the zipit authors",
+    "shortDescription": "Packs files into small archives and opens them again"
+  }
 }

@@ -150,3 +150,29 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod terms {
+    /// The words alone, so that line breaks don't matter.
+    fn words(text: &str) -> Vec<&str> {
+        text.split_whitespace().collect()
+    }
+
+    #[test]
+    fn the_terms_are_the_approved_text_and_the_licence() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let read = |path: &str| std::fs::read_to_string(format!("{root}/{path}")).unwrap();
+        let design = read("docs/superpowers/specs/2026-12-23-zipit-design.md");
+        let approved: Vec<_> = design
+            .lines()
+            .skip_while(|line| !line.starts_with("**Terms.**"))
+            .filter_map(|line| line.strip_prefix("> "))
+            .take(4)
+            .collect();
+        assert_eq!(approved.len(), 4);
+        let terms = read("crates/zipit-app/installer/terms.txt");
+        // The installer reads other letters wrong without a mark at the start.
+        assert!(terms.is_ascii());
+        assert_eq!(words(&terms), words(&(approved.join("\n") + "\n" + &read("LICENSE"))));
+    }
+}

@@ -189,17 +189,36 @@ function menu(open) {
   }
 }
 
+// About
+$("version").textContent = window.zipitVersion;
+
+function about() {
+  menu(false);
+  // The focus returns here when it closes.
+  $("settings").focus();
+  $("about-problem").textContent = "";
+  $("about").showModal();
+}
+
+/** Problems are shown here, because behind this a job may be running. */
+function showFile(file) {
+  invoke("show_file", { file }).catch((problem) => ($("about-problem").textContent = String(problem)));
+}
+
 systemDark.addEventListener("change", () => useTheme(theme));
 
 document.addEventListener("click", ({ target }) => {
   const button = target.closest("button");
-  const { call: command, answer, mode: picked, pick, go } = button?.dataset ?? {};
+  const { call: command, answer, mode: picked, pick, go, show: file } = button?.dataset ?? {};
   if (button === $("settings")) return menu($("themes").hidden);
   if (!target.closest("#themes")) menu(false);
   if (command) call(command);
   else if (go !== undefined) call("go", { packing: mode });
   else if (answer) call("answer", { choice: answer });
   else if (button === $("go-on")) $("stop").close();
+  else if (button === $("about-zipit")) about();
+  else if (button === $("about-close")) $("about").close();
+  else if (file) showFile(file);
   else if (pick) {
     useTheme(pick);
     call("set_theme", { theme: pick });
@@ -212,7 +231,7 @@ document.addEventListener("click", ({ target }) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if ($("stop").open) return;
+  if (document.querySelector("dialog[open]")) return;
   if (event.key === "Escape") {
     if (!$("themes").hidden) {
       menu(false);

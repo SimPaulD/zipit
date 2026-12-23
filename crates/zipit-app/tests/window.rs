@@ -581,6 +581,26 @@ fn themes_are_chosen_and_remembered() {
 }
 
 #[test]
+fn about_shows_the_version_and_the_licences() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[]);
+    app.screen("start");
+    app.click("#settings");
+    app.click("#about-zipit");
+    app.wait("document.querySelector('#about').open");
+    assert!(app.text("#about").contains(env!("CARGO_PKG_VERSION")));
+    // This build isn't installed, so the files beside it are missing.
+    for link in ["licence", "notices"] {
+        app.click(&format!("[data-show={link}]"));
+        app.wait("document.querySelector('#about-problem').textContent.includes('is missing')");
+        app.eval("document.querySelector('#about-problem').textContent = ''");
+    }
+    app.press("Escape");
+    app.wait("!document.querySelector('#about').open");
+    app.screen("start");
+}
+
+#[test]
 fn everything_fits_with_very_large_text() {
     let dir = Folder::new();
     let archive = dir.archive();
@@ -654,7 +674,8 @@ fn pictures() {
                         examples: ['data\\levels\\1.dat', 'data\\sound.ogg', 'readme.txt'] })"),
         ("failed", r"hear({ is: 'failed', title: 'There isn\'t enough space', detail: '48.2 GB needed, 12.0 GB free.' })"),
         ("settings", "hear({ is: 'start' }); menu(true)"),
-        ("stop", "hear({ is: 'working', title: 'Packing MyGame', packing: true }); hear({ is: 'askToStop', title: 'Stop packing?' })"),
+        ("about", "hear({ is: 'start' }); about()"),
+        ("stop", "$('about').close(); hear({ is: 'working', title: 'Packing MyGame', packing: true }); hear({ is: 'askToStop', title: 'Stop packing?' })"),
     ];
     for (name, script) in screens {
         app.eval(script);

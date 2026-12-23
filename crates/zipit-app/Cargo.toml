@@ -7,6 +7,10 @@ license.workspace = true
 publish.workspace = true
 default-run = "zipit-app"
 
+[features]
+# For the installed app; `cargo tauri build` would turn it on by itself.
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build.workspace = true
 
