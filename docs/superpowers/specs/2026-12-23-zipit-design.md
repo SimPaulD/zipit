@@ -3,7 +3,7 @@
 Date: 2026-12-23. Status: approved in conversation, on condition that zipit is a desktop app that can be the default app for archives. That is included below.
 Window mockup: [2026-12-23-zipit-mockup.html](2026-12-23-zipit-mockup.html)
 
-Added later the same day, on request: the section "Icon, installer, terms and signing". Status of that section: proposed, waiting for approval.
+Added later the same day, on request: the section "Icon, installer, terms and signing". Later still: zipit will be free on GitHub, which settled the signing route and added "Publishing on GitHub".
 
 Lines marked **(call)** are decisions made for you. Change any you disagree with.
 
@@ -149,7 +149,7 @@ Rules:
 
 All of them use the same screens. If a password is needed, the Open archive screen asks for it in place and says so if it's wrong. Passwords are never saved. Archives split into several parts open from the first part where the library supports it; otherwise zipit says plainly that it can't.
 
-**RAR library:** first choice is `rars`, which is pure Rust and memory-safe. It is young, so stage 2 tests it on real archives first. The fallback is the official UnRAR code, version 7.13 or later. The popular `unrar` library is ruled out as it stands: it bundles version 7.1, from before the fix for CVE-2025-8088, a flaw attackers have used.
+**RAR library:** first choice is `rars`, which is pure Rust and memory-safe. It is young, so stage 2 tests it on real archives first. The fallback is `libarchive` (BSD licence), which opens old and new `.rar` files but not password-protected ones **(call)**. The official UnRAR code, and the `unrar` library that contains it, are ruled out: the licence isn't open source, which free signing requires.
 
 ## The command line
 
@@ -186,29 +186,48 @@ It returns a non-zero code if anything failed or was skipped.
 
 **Terms.** The Terms page has to be accepted to continue. Silent installs skip it. The text is short and in plain language **(call)**:
 
-> zipit is free to use, at home and at work.
+> zipit is free and open source. You can use it at home and at work, under the MIT licence shown below.
 > It is provided as it is, without any guarantee. Keep a backup of files you can't afford to lose. As far as the law allows, its makers are not liable for damage or lost data.
 > zipit has no accounts, no ads and no tracking. It works on your PC and never sends your files, their names or anything about you anywhere.
 > zipit contains open-source software. Its licences are listed under Settings, About.
 
-- This is a plain draft, not legal advice. Have it checked before selling zipit or offering it widely.
-- To keep the third paragraph true, zipit makes no network connections at all in the first version, so it doesn't check for updates.
+The full licence text follows on the same page.
+
+- This is a plain draft, not legal advice.
+- To keep the promise about your files true, zipit makes no network connections at all in the first version, so it doesn't check for updates.
 - The licences of the libraries require their notices to be included. The list is generated at build time, and the build fails if a library has a licence that isn't on the allowed list.
 
-**Publisher name.** It appears in the installer, in Windows' app list and in a signature, where everyone can read it. It is "zipit" **(call)** until you choose one. Your own name is never used without your OK. A paid certificate shows the verified legal name.
+**Publisher name.** It appears in the installer, in Windows' app list and in a signature, where everyone can read it. It is "zipit" **(call)** until you choose one. Your own name is never used without your OK. In a signature from SignPath Foundation, the publisher is "SignPath Foundation".
 
 **Signing.** A signature proves who made the app and that nobody changed it. It has to come from an authority Windows trusts, which checks the publisher's identity, so nobody can make one for themselves. Checked with Microsoft's documentation on 2026-12-23:
 
 | Way | Cost | Windows warning | Notes |
 |---|---|---|---|
 | Not signed | Free | Yes, strong | Fine for your own PC |
-| **Microsoft Store** | Free | None | Microsoft signs it. Needs your own developer account and a Store package. The Store then replaces our installer and shows the terms on its page |
+| Microsoft Store | Free | None | Microsoft signs it. Needs your own developer account and a Store package. The Store then replaces our installer and shows the terms on its page |
 | Certificate from an authority | $150 to $300 a year | At first, until enough people have used it | Works in every country. Shows the verified name |
 | Microsoft Artifact Signing | About $10 a month | At first, as above | Private persons only from the USA and Canada |
-| SignPath Foundation | Free | At first, as above **(assumed)** | Only for open-source projects that are already released. Shows "SignPath Foundation" as publisher |
+| **SignPath Foundation** | Free | At first, as above **(assumed)** | Only for open-source projects that are already released. Shows "SignPath Foundation" as publisher |
 
 - The build signs the app, the command line, the installer and the uninstaller as soon as a certificate is set up, and says clearly when it made an unsigned version. Keys and passwords never go into the project.
-- **Recommended:** unsigned while only you use it, then the Microsoft Store when you share it.
+- **Chosen route:** the first GitHub release is unsigned, because SignPath Foundation only accepts projects that have already been released. Then you apply there, and later releases are signed. They decide whether to accept zipit. The Microsoft Store stays possible as an addition.
+- SignPath Foundation allows open-source parts only. That rules out the official UnRAR code, see "Archives it opens".
+
+## Publishing on GitHub
+
+zipit is free, and its source code is public under the **MIT licence (call)**: anyone may use, change and share it, also in paid products, as long as the licence text stays with it. GPL-3.0 is the alternative if changed versions must stay open source too.
+
+- **Releases are built by GitHub, not on this PC.** Pushing a version tag runs all tests on a clean Windows machine, builds the installer and the command line, adds SHA-256 checksums and prepares a draft release. You read it and press Publish. Building there is also what SignPath Foundation requires.
+- **The project page** has a README with a screenshot, download link, benchmark results, how to build, the privacy promise and, once accepted, the code signing policy. The first releases explain the Windows warning honestly.
+- **Third-party notices** ship with every download.
+- **Your account:** you create the repository or approve it being created. Two-step sign-in has to be on, which SignPath Foundation requires. Nothing is uploaded before you say so.
+
+**Nothing private goes public.** Before the first upload:
+
+- The commits made so far carry your email address. They are rewritten to GitHub's private no-reply address and the name you want to show.
+- Programs built on this PC contain your Windows user name in file paths, so they are never handed out. Only GitHub's builds are.
+- Benchmarks describe the folders in general words, not by their names.
+- A search for names, email addresses and local paths over all files and the whole history must find nothing.
 
 ## Building blocks
 
@@ -242,9 +261,9 @@ All permissively licensed and checked on 2026-12-23.
 This is several projects in a row. Each stage ends with something that works and gets its own plan.
 
 1. **Engine and command line:** put the project under git **(call)**, then format, duplicate finding, zstd, LZMA2, all three modes, safety, and the first benchmark against NanaZip.
-2. **Desktop app:** the five screens, themes, icon, every archive type above, installer with terms, signing step, default app, double-click and right-click menu. After this stage zipit can replace your current extractor.
+2. **Desktop app:** the five screens, themes, icon, every archive type above, installer with terms, signing step, default app, double-click and right-click menu, and the GitHub release. After this stage zipit can replace your current extractor.
 3. **Special methods:** filters for EXE, audio and textures, then JPEG and zip-style recompression.
-4. **Extras:** self-extracting archives, and the top-level Windows 11 menu if you decide to get a signing certificate.
+4. **Extras:** self-extracting archives, and the top-level Windows 11 menu once releases are signed.
 
 The desktop app comes before the special methods **(call)** so there is a usable app sooner. The format supports adding methods later.
 
