@@ -13,7 +13,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use zipit_core::format::EntryKind;
-use zipit_core::names::{default_archive, default_folder};
+use zipit_core::names::{default_archive, default_folder, from_shell};
 use zipit_core::words::{count, saving, size};
 use zipit_core::{
     Archive, Error, Existing, ExtractOptions, Mode, PackOptions, Progress, Skipped, extract, pack,
@@ -105,10 +105,10 @@ fn main() -> ExitCode {
                 (_, true) => Existing::Skip,
                 _ => Existing::Stop,
             };
-            run_extract(&without_quote(archive), output, only, existing)
+            run_extract(&from_shell(archive), output, only, existing)
         }
-        Command::List { archive } => run_list(&without_quote(archive)),
-        Command::Test { archive } => run_test(&without_quote(archive)),
+        Command::List { archive } => run_list(&from_shell(archive)),
+        Command::Test { archive } => run_test(&from_shell(archive)),
     };
     match outcome {
         Ok(skipped) if skipped.is_empty() => ExitCode::SUCCESS,
@@ -136,9 +136,9 @@ fn run_pack(
     mode: ModeArg,
     overwrite: bool,
 ) -> Outcome {
-    let paths: Vec<_> = paths.into_iter().map(without_quote).collect();
+    let paths: Vec<_> = paths.into_iter().map(from_shell).collect();
     let out = match output {
-        Some(out) => without_quote(out),
+        Some(out) => from_shell(out),
         None => default_archive(&paths).ok_or_else(|| {
             Failure::WrongUsage(
                 "choose a name for the archive with -o, like -o backup.zipit".into(),
@@ -181,7 +181,7 @@ fn run_extract(
 ) -> Outcome {
     let archive = Archive::open(path).map_err(|e| explain(e, path))?;
     let dest = match output {
-        Some(folder) => without_quote(folder),
+        Some(folder) => from_shell(folder),
         None => default_folder(path),
     };
     let full = std::path::absolute(&dest).unwrap_or_else(|_| dest.clone());
@@ -275,14 +275,6 @@ fn explain(e: Error, path: &Path) -> Failure {
         Error::Cancelled => "Cancelled.".to_owned(),
         other => other.to_string(),
     })
-}
-
-/// The shell turns `"C:\My Games\"` into a path that ends with a quote.
-fn without_quote(path: PathBuf) -> PathBuf {
-    match path.to_str().and_then(|text| text.strip_suffix('"')) {
-        Some(text) => OsString::from(text).into(),
-        None => path,
-    }
 }
 
 /// Names from an archive could contain codes that control the terminal.

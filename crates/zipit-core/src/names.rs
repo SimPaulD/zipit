@@ -53,6 +53,14 @@ pub fn another_name(path: &Path) -> PathBuf {
     numbered(n)
 }
 
+/// Windows reads the last two characters of `"D:\\"` as a quote that belongs to the name.
+pub fn from_shell(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_suffix('"')) {
+        Some(text) => format!("{text}\\").into(),
+        None => path,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +92,15 @@ mod tests {
         assert_eq!(archive(&[Path::new(r"C:\")]), None);
         assert_eq!(archive(&[&dir.path().join("a.zipit")]), None);
         assert_eq!(archive(&[&dir.path().join("b.txt"), &dir.path().join("B.ZIPIT")]), None);
+    }
+
+    #[test]
+    fn a_quote_at_the_end_was_a_backslash() {
+        for (given, meant) in
+            [("D:\"", r"D:\"), ("C:\\My Games\"", r"C:\My Games\"), ("a b", "a b")]
+        {
+            assert_eq!(from_shell(given.into()).as_os_str(), meant);
+        }
     }
 
     #[test]

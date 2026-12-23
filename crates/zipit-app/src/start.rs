@@ -1,0 +1,95 @@
+//! What the app was started for: by double click, from the right-click menu or by itself.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use zipit_core::names::from_shell;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Start {
+    Empty,
+    /// Show these, like files dropped on the window.
+    Open(Vec<PathBuf>),
+    Pack(Vec<PathBuf>),
+    /// Extract this archive into the folder it is in.
+    ExtractHere(PathBuf),
+    /// Extract this archive into a folder of its own beside it.
+    ExtractToFolder(PathBuf),
+}
+
+/// `args` are the arguments after the program's name. Only the first can be an option.
+pub fn parse(args: impl Iterator<Item = OsString>) -> Start {
+    let mut args = args.peekable();
+    let is_option = |arg: &OsString| arg.as_encoded_bytes().starts_with(b"--");
+    let option = args.next_if(is_option);
+    // Another window may have to find these, so they can't depend on the current folder.
+    let full = |path: OsString| {
+        let path = from_shell(path.into());
+        std::path::absolute(&path).unwrap_or(path)
+    };
+    let mut paths = args.map(full);
+    match option.as_ref().map(|option| option.to_str()) {
+        None => some(paths.collect(), Start::Open),
+        Some(Some("--pack")) => some(paths.collect(), Start::Pack),
+        Some(Some("--extract-here")) => paths.next().map_or(Start::Empty, Start::ExtractHere),
+        Some(Some("--extract-to-folder")) => {
+            paths.next().map_or(Start::Empty, Start::ExtractToFolder)
+        }
+        Some(_) => Start::Empty,
+    }
+}
+
+fn some(paths: Vec<PathBuf>, start: fn(Vec<PathBuf>) -> Start) -> Start {
+    if paths.is_empty() { Start::Empty } else { start(paths) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::ffi::OsStringExt;
+
+    fn start(args: &[&str]) -> Start {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn options_choose_what_happens() {
+        let (a, b) = (PathBuf::from(r"C:\a b\ü.zipit"), PathBuf::from(r"D:\-x"));
+        assert_eq!(start(&[]), Start::Empty);
+        assert_eq!(start(&[r"C:\a b\ü.zipit"]), Start::Open(vec![a.clone()]));
+        assert_eq!(start(&[r"C:\a b\ü.zipit", r"D:\-x"]), Start::Open(vec![a.clone(), b.clone()]));
+        assert_eq!(
+            start(&["--pack", r"C:\a b\ü.zipit", r"D:\-x"]),
+            Start::Pack(vec![a.clone(), b])
+        );
+        assert_eq!(start(&["--extract-here", r"C:\a b\ü.zipit"]), Start::ExtractHere(a.clone()));
+        assert_eq!(start(&["--extract-to-folder", r"C:\a b\ü.zipit"]), Start::ExtractToFolder(a));
+    }
+
+    #[test]
+    fn incomplete_or_unknown_options_do_nothing() {
+        for args in [&["--pack"][..], &["--extract-here"], &["--unknown", r"C:\a"], &["--"]] {
+            assert_eq!(start(args), Start::Empty, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn names_are_completed_with_the_current_folder() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(start(&["-odd name"]), Start::Open(vec![here.join("-odd name")]));
+    }
+
+    #[test]
+    fn names_that_are_not_valid_unicode_arrive_unchanged() {
+        let mut name: Vec<u16> = r"C:\".encode_utf16().collect();
+        name.push(0xD800);
+        let name = OsString::from_wide(&name);
+        assert_eq!(parse([name.clone()].into_iter()), Start::Open(vec![name.into()]));
+    }
+
+    #[test]
+    fn a_quote_left_by_explorer_is_removed() {
+        // "%1" for a drive becomes "C:\", where \" stands for a quote.
+        assert_eq!(start(&["--pack", "D:\""]), Start::Pack(vec![r"D:\".into()]));
+    }
+}

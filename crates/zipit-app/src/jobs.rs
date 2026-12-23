@@ -141,7 +141,10 @@ impl Runner {
             let last = catch_unwind(AssertUnwindSafe(|| work(&report)));
             let last = last.unwrap_or_else(|_| {
                 let title = "Something went wrong in zipit".to_owned();
-                Event::Failed(Message { title, detail: "The original files are unchanged.".to_owned() })
+                Event::Failed(Message {
+                    title,
+                    detail: "The original files are unchanged.".to_owned(),
+                })
             });
             let mut shown = report.shown();
             if matches!(last, Event::Finished(_)) {
