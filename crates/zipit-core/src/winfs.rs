@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -15,6 +16,9 @@ use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
     GetDiskFreeSpaceExW, MoveFileExW, SetFileInformationByHandle,
+};
+use windows_sys::Win32::System::Power::{
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -35,6 +39,23 @@ pub fn total_ram() -> u64 {
     // SAFETY: `status` is a valid, writable MEMORYSTATUSEX with its length set.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
     if ok != 0 { status.ullTotalPhys } else { 4 << 30 }
+}
+
+/// The PC doesn't fall asleep until this is dropped. The screen may still turn off.
+pub fn keep_awake() -> KeepAwake {
+    // SAFETY: only changes a setting of this thread.
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+    KeepAwake(PhantomData)
+}
+
+/// Belongs to one thread, so it can't be sent to another.
+pub struct KeepAwake(PhantomData<*const ()>);
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
 }
 
 /// Bytes this user may still write to the drive that holds `folder`.
@@ -172,6 +193,18 @@ mod tests {
     use std::fs::{self, File};
     use std::os::windows::fs::MetadataExt;
     use std::time::SystemTime;
+
+    #[test]
+    fn the_pc_stays_awake_only_during_work() {
+        // Setting a state returns the one before.
+        // SAFETY: only changes a setting of this thread.
+        let state = || unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        let awake = keep_awake();
+        assert_eq!(state(), ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        drop(awake);
+        drop(keep_awake());
+        assert_eq!(state(), ES_CONTINUOUS);
+    }
 
     #[test]
     fn free_space_is_known_even_for_long_folder_names() {

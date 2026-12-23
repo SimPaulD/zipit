@@ -1,6 +1,6 @@
 //! What the window says about time and problems, without technical words.
 
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::Serialize;
@@ -36,13 +36,14 @@ pub fn explain(error: &Error) -> Message {
     let at = |path: &Path| path.display().to_string();
     let (title, detail) = match error {
         Error::Io { path, source } => {
+            let reason = plain(&source.to_string());
             let title = match source.kind() {
                 ErrorKind::StorageFull => "There isn't enough space",
                 ErrorKind::PermissionDenied => "Windows doesn't allow this",
                 ErrorKind::NotFound => "Something wasn't found",
                 _ => "Windows reported a problem",
             };
-            (title, format!("{}\n{}", at(path), plain(source)))
+            (title, format!("{}\n{reason}", at(path)))
         }
         Error::NotAnArchive => {
             ("This isn't a zipit archive", "It may be damaged, or be another type.".to_owned())
@@ -78,9 +79,8 @@ pub fn explain(error: &Error) -> Message {
 }
 
 /// Without the number that Rust adds.
-pub fn plain(error: &io::Error) -> String {
-    let text = error.to_string();
-    text.split(" (os error").next().unwrap_or(&text).to_owned()
+pub fn plain(error: &str) -> String {
+    error.split(" (os error").next().unwrap_or(error).to_owned()
 }
 
 fn sentence(text: &str) -> String {
@@ -94,6 +94,7 @@ fn sentence(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use std::path::PathBuf;
 
     #[test]

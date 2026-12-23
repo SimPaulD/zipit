@@ -1,0 +1,493 @@
+//! Runs one job at a time beside the window, and reports about it.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use zipit_core::{
+    Archive, Error, Existing, ExtractOptions, Mode, PackOptions, Progress, Skipped, extract, pack,
+    winfs,
+};
+
+use crate::words::{Message, explain, plain};
+
+pub enum Job {
+    Pack { paths: Vec<PathBuf>, mode: Mode, dest: PathBuf, overwrite: bool },
+    Extract { archive: Arc<Archive>, dest: PathBuf, existing: Existing },
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Progress(Position),
+    /// Files with these names exist. Nothing was changed.
+    Conflict {
+        count: u64,
+        examples: Vec<String>,
+    },
+    Finished(Summary),
+    Failed(Message),
+    Cancelled,
+}
+
+/// How far a job is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Position {
+    pub done: u64,
+    pub total: u64,
+    /// The archive's size so far, and how much of the original data it holds.
+    pub packed: u64,
+    pub packed_from: u64,
+    pub seconds_left: Option<u64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Summary {
+    /// The new archive, or the folder with the extracted files.
+    pub path: PathBuf,
+    pub files: u64,
+    pub bytes: u64,
+    /// The size of the new archive.
+    pub packed: Option<u64>,
+    /// Files that stayed as they were, because the user chose that.
+    pub kept: u64,
+    /// What was left out, and why.
+    pub skipped: Vec<(String, String)>,
+}
+
+impl Job {
+    fn run(self, progress: &dyn Progress) -> Event {
+        match self {
+            Job::Pack { paths, mode, dest, overwrite } => {
+                let options = PackOptions { overwrite, ..PackOptions::new(mode) };
+                match pack(&paths, &dest, &options, progress) {
+                    Ok(report) => Event::Finished(Summary {
+                        path: dest,
+                        files: report.files,
+                        bytes: report.raw_bytes,
+                        packed: Some(report.packed_bytes),
+                        kept: 0,
+                        skipped: in_words(report.skipped),
+                    }),
+                    Err(Error::OutputExists(path)) if !overwrite && path.is_file() => {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        Event::Conflict { count: 1, examples: vec![name.into_owned()] }
+                    }
+                    Err(error) => error.into(),
+                }
+            }
+            Job::Extract { archive, dest, existing } => {
+                let options = ExtractOptions { existing, ..ExtractOptions::default() };
+                match extract(&archive, &dest, &options, progress) {
+                    Ok(report) => Event::Finished(Summary {
+                        path: dest,
+                        files: report.files,
+                        bytes: report.bytes,
+                        packed: None,
+                        kept: report.kept_existing,
+                        skipped: in_words(report.skipped),
+                    }),
+                    Err(Error::WouldOverwrite(files)) => {
+                        let inside = |file: &PathBuf| {
+                            file.strip_prefix(&dest).unwrap_or(file).display().to_string()
+                        };
+                        Event::Conflict {
+                            count: files.len() as u64,
+                            examples: files.iter().take(5).map(inside).collect(),
+                        }
+                    }
+                    Err(error) => error.into(),
+                }
+            }
+        }
+    }
+}
+
+fn in_words(skipped: Vec<Skipped>) -> Vec<(String, String)> {
+    let words = |item: Skipped| (item.path.display().to_string(), plain(&item.reason));
+    skipped.into_iter().map(words).collect()
+}
+
+/// Runs one job at a time.
+#[derive(Clone, Default)]
+pub struct Runner {
+    /// Tells the running job to stop. Empty when there is none.
+    stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+}
+
+impl Runner {
+    /// Starts `job` on its own thread, unless another one is running. `send` gets progress
+    /// at most 10 times a second and then exactly one other event.
+    pub fn start(&self, job: Job, send: impl Fn(Event) + Send + 'static) -> bool {
+        self.launch(send, |progress| job.run(progress))
+    }
+
+    fn launch(
+        &self,
+        send: impl Fn(Event) + Send + 'static,
+        work: impl FnOnce(&dyn Progress) -> Event + Send + 'static,
+    ) -> bool {
+        let mut current = self.current();
+        if current.is_some() {
+            return false;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (runner, asked_to_stop) = (self.clone(), stop.clone());
+        let thread = move || {
+            let _awake = winfs::keep_awake();
+            let report = Report { stop: asked_to_stop, shown: Mutex::new(Shown::new(send)) };
+            let last = catch_unwind(AssertUnwindSafe(|| work(&report)));
+            let last = last.unwrap_or_else(|_| {
+                let title = "Something went wrong in zipit".to_owned();
+                Event::Failed(Message { title, detail: "The original files are unchanged.".to_owned() })
+            });
+            let mut shown = report.shown();
+            if matches!(last, Event::Finished(_)) {
+                shown.finish();
+            }
+            // First, so that the next job can start as soon as the window hears of it.
+            *runner.current() = None;
+            (shown.send)(last);
+        };
+        let started = thread::Builder::new().name("zipit job".to_owned()).spawn(thread).is_ok();
+        *current = started.then_some(stop);
+        started
+    }
+
+    pub fn cancel(&self) {
+        if let Some(stop) = &*self.current() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.current().is_some()
+    }
+
+    fn current(&self) -> MutexGuard<'_, Option<Arc<AtomicBool>>> {
+        self.stop.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+const PAUSE: Duration = Duration::from_millis(100);
+
+/// Passes on what the engine reports, but not more often than anyone can read.
+struct Report<S> {
+    stop: Arc<AtomicBool>,
+    shown: Mutex<Shown<S>>,
+}
+
+struct Shown<S> {
+    send: S,
+    started: Option<Instant>,
+    last: Option<Instant>,
+    at: Position,
+}
+
+impl<S: Fn(Event)> Report<S> {
+    fn shown(&self) -> MutexGuard<'_, Shown<S>> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<S: Fn(Event) + Send> Progress for Report<S> {
+    fn update(&self, done: u64, total: u64, packed: u64) {
+        let mut shown = self.shown();
+        // Threads don't always report in the order in which they counted.
+        if done >= shown.at.packed_from {
+            (shown.at.packed_from, shown.at.packed) = (done, packed);
+        }
+        shown.moved(done, total);
+    }
+
+    fn working(&self, done: u64, total: u64) {
+        self.shown().moved(done, total);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+impl<S: Fn(Event)> Shown<S> {
+    fn new(send: S) -> Self {
+        Self { send, started: None, last: None, at: Position::default() }
+    }
+
+    fn moved(&mut self, done: u64, total: u64) {
+        let now = Instant::now();
+        let started = *self.started.get_or_insert(now);
+        (self.at.done, self.at.total) = (done.max(self.at.done), total);
+        if self.last.is_none_or(|last| now - last >= PAUSE) {
+            self.last = Some(now);
+            let seconds = (now - started).as_secs_f64();
+            self.at.seconds_left = seconds_left(self.at.done, total, seconds);
+            (self.send)(Event::Progress(self.at));
+        }
+    }
+
+    fn finish(&mut self) {
+        (self.at.done, self.at.seconds_left) = (self.at.total, None);
+        (self.send)(Event::Progress(self.at));
+    }
+}
+
+impl From<Error> for Event {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Cancelled => Event::Cancelled,
+            error => Event::Failed(explain(&error)),
+        }
+    }
+}
+
+/// Assumes that the rest is as fast as what is done. That says nothing at the start.
+fn seconds_left(done: u64, total: u64, seconds: f64) -> Option<u64> {
+    let known = seconds >= 3.0 && done > 0 && done as f64 >= total as f64 * 0.02;
+    known.then(|| (seconds * (total.saturating_sub(done)) as f64 / done as f64).round() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::sync::mpsc;
+
+    use zipit_testkit::{compare_trees, noise, sample_tree};
+
+    fn pack_job(path: PathBuf, dest: &Path) -> Job {
+        Job::Pack { paths: vec![path], mode: Mode::Fast, dest: dest.into(), overwrite: false }
+    }
+
+    fn extract_job(archive: &Path, dest: &Path, existing: Existing) -> Job {
+        let archive = Arc::new(Archive::open(archive).unwrap());
+        Job::Extract { archive, dest: dest.into(), existing }
+    }
+
+    /// Runs a job and returns its progress and its last event.
+    fn run(runner: &Runner, job: Job) -> (Vec<Position>, Event) {
+        let (tx, rx) = mpsc::channel();
+        assert!(runner.start(job, move |event| tx.send(event).unwrap()));
+        let mut positions = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)).expect("the job never ended") {
+                Event::Progress(position) => positions.push(position),
+                last => {
+                    assert!(!runner.busy());
+                    assert!(rx.recv().is_err(), "more events after the last one");
+                    return (positions, last);
+                }
+            }
+        }
+    }
+
+    fn finished(job: Job) -> Summary {
+        match run(&Runner::default(), job).1 {
+            Event::Finished(summary) => summary,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn failed(job: Job) -> Message {
+        match run(&Runner::default(), job).1 {
+            Event::Failed(message) => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Text without much repetition; 40 MB take several seconds in Max.
+    fn slow_data(path: &Path) {
+        let text: String = noise("slow", 20_000_000).iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn packing_and_extracting_restores_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let [src, archive, back] = ["src", "a.zipit", "back"].map(|name| dir.path().join(name));
+        sample_tree(&src);
+        let packed = finished(pack_job(src.clone(), &archive));
+        assert_eq!((&packed.path, packed.kept, &*packed.skipped), (&archive, 0, &[][..]));
+        assert_eq!(packed.packed, Some(fs::metadata(&archive).unwrap().len()));
+        let extracted = finished(extract_job(&archive, &back, Existing::Stop));
+        assert_eq!((&extracted.path, extracted.packed), (&back, None));
+        assert_eq!((extracted.files, extracted.bytes), (packed.files, packed.bytes));
+        compare_trees(&src, &back).unwrap();
+        zipit_testkit::clear_readonly(dir.path());
+    }
+
+    #[test]
+    fn progress_is_calm_and_never_goes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, archive) = (dir.path().join("data"), dir.path().join("a.zipit"));
+        fs::write(&src, noise("progress", 300_000_000)).unwrap();
+        let back = dir.path().join("back");
+        for extract in [false, true] {
+            let start = Instant::now();
+            let job = match extract {
+                false => pack_job(src.clone(), &archive),
+                true => extract_job(&archive, &back, Existing::Stop),
+            };
+            let (positions, last) = run(&Runner::default(), job);
+            assert!(matches!(last, Event::Finished(_)), "{last:?}");
+            // One more at the start and one at the end.
+            let most = start.elapsed().as_millis() as usize / 100 + 2;
+            assert!((2..=most).contains(&positions.len()), "{} of {most}", positions.len());
+            assert!(positions.is_sorted_by_key(|p| p.done));
+            assert!(positions.iter().all(|p| p.total == 300_000_000 && p.packed_from <= p.done));
+            assert_eq!(positions.last().unwrap().done, 300_000_000);
+        }
+    }
+
+    #[test]
+    fn the_time_left_is_shown_once_it_can_be_known() {
+        assert_eq!(seconds_left(50, 100, 2.9), None);
+        assert_eq!(seconds_left(1, 100, 60.0), None);
+        assert_eq!(seconds_left(2, 100, 3.0), Some(147));
+        assert_eq!(seconds_left(75, 100, 30.0), Some(10));
+        assert_eq!(seconds_left(0, 0, 30.0), None);
+    }
+
+    #[test]
+    fn existing_files_are_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let [src, archive, dest] = ["src", "a.zipit", "dest"].map(|name| dir.path().join(name));
+        fs::create_dir_all(src.join("sub")).unwrap();
+        for i in 0..7 {
+            fs::write(src.join(format!("sub/{i}")), "new").unwrap();
+        }
+        finished(pack_job(src, &archive));
+        fs::create_dir_all(dest.join("sub")).unwrap();
+        for i in 1..7 {
+            fs::write(dest.join(format!("sub/{i}")), "old").unwrap();
+        }
+        let old = || (1..7).filter(|i| fs::read(dest.join(format!("sub/{i}"))).unwrap() == b"old");
+        let runner = Runner::default();
+        let (_, last) = run(&runner, extract_job(&archive, &dest, Existing::Stop));
+        let Event::Conflict { count, examples } = last else { panic!("{last:?}") };
+        assert_eq!((count, examples.len(), &*examples[0]), (6, 5, r"sub\1"));
+        assert_eq!((old().count(), dest.join("sub/0").exists()), (6, false));
+
+        let (_, last) = run(&runner, extract_job(&archive, &dest, Existing::Skip));
+        let Event::Finished(summary) = last else { panic!("{last:?}") };
+        assert_eq!((summary.kept, summary.files), (6, 1));
+        assert_eq!((old().count(), dest.join("sub/0").exists()), (6, true));
+
+        finished(extract_job(&archive, &dest, Existing::Overwrite));
+        assert_eq!(old().count(), 0);
+    }
+
+    #[test]
+    fn an_existing_archive_is_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, archive) = (dir.path().join("a.txt"), dir.path().join("a.zipit"));
+        fs::write(&src, "new").unwrap();
+        fs::write(&archive, "old").unwrap();
+        let (_, last) = run(&Runner::default(), pack_job(src.clone(), &archive));
+        let Event::Conflict { count, examples } = last else { panic!("{last:?}") };
+        assert_eq!((count, examples), (1, vec!["a.zipit".to_owned()]));
+        assert_eq!(fs::read(&archive).unwrap(), b"old");
+        let overwrite =
+            |paths| Job::Pack { paths, mode: Mode::Fast, dest: archive.clone(), overwrite: true };
+        finished(overwrite(vec![src.clone()]));
+        assert!(Archive::open(&archive).is_ok());
+        // Replacing it would lose one of the files to pack.
+        let message = failed(overwrite(vec![src, archive.clone()]));
+        assert_eq!(message.title, "Choose another name");
+    }
+
+    #[test]
+    fn a_folder_with_the_archives_name_cant_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, archive) = (dir.path().join("a.txt"), dir.path().join("a.zipit"));
+        fs::write(&src, "new").unwrap();
+        fs::create_dir(&archive).unwrap();
+        assert_eq!(failed(pack_job(src, &archive)).title, "This name is already taken");
+    }
+
+    #[test]
+    fn a_file_in_use_is_left_out_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("ok"), "1").unwrap();
+        let locked = src.join("locked");
+        let _open = File::options().write(true).create_new(true).share_mode(0).open(&locked);
+        let summary = finished(pack_job(src, &dir.path().join("a.zipit")));
+        assert_eq!(summary.files, 1);
+        let [(name, reason)] = &*summary.skipped else { panic!("{:?}", summary.skipped) };
+        assert_eq!(Path::new(name), locked);
+        assert!(reason.contains("used by another process"), "{reason}");
+        assert!(!reason.contains("os error"), "{reason}");
+    }
+
+    #[test]
+    fn cancelling_is_quick_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, archive) = (dir.path().join("data"), dir.path().join("a.zipit"));
+        slow_data(&src);
+        let (tx, rx) = mpsc::channel();
+        let runner = Runner::default();
+        let mut job = pack_job(src.clone(), &archive);
+        if let Job::Pack { mode, .. } = &mut job {
+            *mode = Mode::Max;
+        }
+        assert!(runner.start(job, move |event| tx.send(event).unwrap()));
+        assert!(matches!(rx.recv(), Ok(Event::Progress(_))));
+        assert!(runner.busy());
+        assert!(!runner.start(pack_job(src, &archive), |_| panic!("a second job was started")));
+        let start = Instant::now();
+        runner.cancel();
+        let last = rx.iter().find(|event| !matches!(event, Event::Progress(_)));
+        assert!(matches!(last, Some(Event::Cancelled)), "{last:?}");
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        // The next job isn't cancelled too.
+        fs::write(dir.path().join("small"), "x").unwrap();
+        let (_, last) = run(&runner, pack_job(dir.path().join("small"), &archive));
+        assert!(matches!(last, Event::Finished(_)), "{last:?}");
+    }
+
+    #[test]
+    fn a_crash_or_a_full_drive_leaves_the_window_usable() {
+        let runner = Runner::default();
+        let ends_with = |work: fn(&dyn Progress) -> Event| {
+            let (tx, rx) = mpsc::channel();
+            assert!(runner.launch(move |event| tx.send(event).unwrap(), work));
+            let last = rx.recv().unwrap();
+            assert!(!runner.busy());
+            match last {
+                Event::Failed(message) => message.title,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(ends_with(|_| panic!("a bug")), "Something went wrong in zipit");
+        let full = |_: &dyn Progress| {
+            let source = std::io::Error::from_raw_os_error(112);
+            Event::from(Error::Io { path: r"E:\a.zipit".into(), source })
+        };
+        assert_eq!(ends_with(full), "There isn't enough space");
+    }
+
+    #[test]
+    fn a_missing_drive_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, archive) = (dir.path().join("a.txt"), dir.path().join("a.zipit"));
+        fs::write(&src, "x").unwrap();
+        finished(pack_job(src.clone(), &archive));
+        let missing = ('D'..='Z').map(|c| PathBuf::from(format!(r"{c}:\"))).find(|d| !d.exists());
+        let missing = missing.unwrap();
+        for job in [
+            pack_job(src, &missing.join("a.zipit")),
+            extract_job(&archive, &missing.join("a"), Existing::Stop),
+        ] {
+            let message = failed(job);
+            assert_eq!(message.title, "Something wasn't found");
+            assert!(message.detail.starts_with(missing.to_str().unwrap()), "{}", message.detail);
+        }
+    }
+}
