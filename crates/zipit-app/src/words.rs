@@ -32,6 +32,11 @@ pub fn left(seconds: u64) -> String {
     }
 }
 
+/// A file from an archive that should be shown.
+pub fn cant_be_opened(detail: String) -> Message {
+    Message { title: "This file can't be opened".to_owned(), detail }
+}
+
 pub fn explain(error: &Error) -> Message {
     let at = |path: &Path| path.display().to_string();
     let (title, detail) = match error {

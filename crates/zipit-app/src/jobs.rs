@@ -16,7 +16,7 @@ use zipit_core::{
 };
 
 use crate::picks::Picks;
-use crate::words::{Message, explain, plain};
+use crate::words::{Message, cant_be_opened, explain, plain};
 
 pub enum Job {
     Pack {
@@ -163,32 +163,32 @@ impl Job {
                 }
                 Err(error) => error.into(),
             },
-            Job::View { archive, name, folder } => {
-                view(&archive, name, &folder, progress).map_or_else(|event| event, Event::View)
-            }
+            Job::View { archive, name, folder } => match view(&archive, name, &folder, progress) {
+                Ok(Ok(path)) => Event::View(path),
+                Ok(Err(why)) => Event::Failed(cant_be_opened(why)),
+                Err(error) => error.into(),
+            },
         }
     }
 }
 
-/// Its folders in the archive are left out, because many apps can't open long paths.
+/// Returns where the file is, or why it can't be had. Its folders in the archive are left
+/// out, because many apps can't open long paths.
 fn view(
     archive: &Archive,
     name: String,
     folder: &Path,
     progress: &dyn Progress,
-) -> Result<PathBuf, Event> {
-    let cant =
-        |detail| Event::Failed(Message { title: "This file can't be opened".to_owned(), detail });
+) -> zipit_core::Result<Result<PathBuf, String>> {
     let path = folder.join(name.replace('/', r"\"));
     let options = ExtractOptions { only: vec![name], ..ExtractOptions::default() };
     let report = extract(archive, folder, &options, progress)?;
     if let Some(item) = report.skipped.first() {
-        return Err(cant(plain(&item.reason)));
+        return Ok(Err(plain(&item.reason)));
     }
     let short = folder.join(path.file_name().unwrap_or_default());
     let path = if fs::rename(&path, &short).is_ok() { short } else { path };
-    protect(&path).map_err(|e| cant(plain(&e.to_string())))?;
-    Ok(path)
+    Ok(protect(&path).map(|()| path).map_err(|e| plain(&e.to_string())))
 }
 
 /// What is changed there would be lost, so other apps should say that it can't be.

@@ -17,7 +17,7 @@ use crate::looks::{Looks, is_program};
 use crate::several::Several;
 use crate::start::Start;
 use crate::view::{self, ArchiveView, Row, Screen, describe, rows, title, to_pack};
-use crate::words::{Message, explain, left, plain};
+use crate::words::{Message, cant_be_opened, explain, left, plain};
 
 /// Everything the page can be told. All but the last three are screens.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -151,10 +151,12 @@ enum Task {
     View(String),
 }
 
+type ShowFile = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
+
 struct Shared {
     send: Box<dyn Fn(ToPage) + Send + Sync>,
     /// Opens a file in the app it belongs to.
-    show_file: Box<dyn Fn(&Path) -> Result<(), String> + Send + Sync>,
+    show_file: Box<ShowFile>,
     runner: Runner,
     state: Mutex<State>,
 }
@@ -717,8 +719,7 @@ impl Session {
             // Windows may ask with which app, and the window has to work meanwhile.
             (None, Some(path)) => {
                 if let Err(problem) = (self.0.show_file)(&path) {
-                    let title = "This file can't be opened".to_owned();
-                    self.failed(Message { title, detail: plain(&problem) });
+                    self.failed(cant_be_opened(plain(&problem)));
                 }
             }
             (None, None) => {}
