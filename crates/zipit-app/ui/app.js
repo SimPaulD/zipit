@@ -9,6 +9,7 @@ const screens = all(".screen");
 
 let mode = "balanced";
 let waiting; // shows "Reading…" only if it takes a moment
+let fresh = true; // whether something was read since an archive was shown
 let announced = 0;
 
 function call(command, args) {
@@ -29,8 +30,12 @@ function hear(message) {
     case "askToStop": return askToStop(message);
   }
   clearTimeout(waiting);
-  if (message.is === "reading") waiting = setTimeout(() => show(message), 200);
-  else show(message);
+  if (message.is === "reading") {
+    fresh = true;
+    waiting = setTimeout(() => show(message), 200);
+  } else {
+    show(message);
+  }
 }
 
 function show(message) {
@@ -41,17 +46,30 @@ function show(message) {
     element.title = text;
     element.hidden = text === "";
   }
+  // It is only kept to be corrected, or if just the destination was changed.
+  if (message.is === "open" ? fresh && !message.wrong : message.is !== "reading") forget();
+  if (message.is === "open") fresh = false;
   fill[message.is]?.(message);
   for (const other of screens) other.hidden = other !== screen;
   if ($("stop").open) $("stop").close();
   menu(false);
   screen.scrollTop = 0;
-  all("[data-first]", screen).find((element) => !element.hidden)?.focus({ preventScroll: true });
+  const first = all("[data-first]", screen).find((element) => !element.hidden);
+  first?.focus({ preventScroll: true });
+  if (first === password) password.select();
   say([message.title ?? message.big, message.about, message.detail, ...(message.lines ?? [])].filter(Boolean).join(". "));
 }
 
 const fill = {
-  open: () => openFolder(""),
+  open({ lock, wrong }) {
+    const secret = lock === "names";
+    $("secret").hidden = lock === "none";
+    password.toggleAttribute("data-first", lock !== "none");
+    $("wrong").textContent = wrong ? "That password is wrong" : "";
+    files.hidden = $("extract-to").hidden = secret;
+    $("open").querySelector("[data-go]").textContent = secret ? "Open" : "Extract all";
+    openFolder("");
+  },
   working() {
     announced = 0;
     $("bar").setAttribute("aria-label", $("working").querySelector("h1").textContent);
@@ -178,6 +196,33 @@ $("up").addEventListener("click", () => {
   files.focus();
 });
 
+// The password of an archive
+const password = $("password");
+
+function forget() {
+  password.value = "";
+  reveal(false);
+}
+
+function reveal(shown) {
+  password.type = shown ? "text" : "password";
+  $("reveal").textContent = shown ? "Hide" : "Show";
+  $("reveal").setAttribute("aria-label", `${$("reveal").textContent} the password`);
+}
+
+function go() {
+  const secret = !$("open").hidden && !$("secret").hidden;
+  if (secret && password.value === "") {
+    $("wrong").textContent = "Enter the password first";
+    return password.focus();
+  }
+  call("go", { packing: mode, password: secret ? password.value : null });
+}
+
+password.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") go();
+});
+
 // Themes
 function menu(open) {
   $("themes").hidden = !open;
@@ -230,12 +275,13 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("click", ({ target }) => {
   const button = target.closest("button");
-  const { call: command, answer, mode: picked, pick, go, show: file } = button?.dataset ?? {};
+  const { call: command, answer, mode: picked, pick, go: start, show: file } = button?.dataset ?? {};
   if (button === $("settings")) return menu($("themes").hidden);
   if (!target.closest("#themes")) menu(false);
   if (command) call(command);
-  else if (go !== undefined) call("go", { packing: mode });
+  else if (start !== undefined) go();
   else if (answer) call("answer", { choice: answer });
+  else if (button === $("reveal")) reveal(password.type === "password");
   else if (button === $("go-on")) $("stop").close();
   else if (button === $("about-zipit")) about();
   else if (button === $("about-close")) $("about").close();
@@ -256,7 +302,7 @@ document.addEventListener("keydown", (event) => {
     } else {
       all("[data-escape]").find((button) => button.offsetParent)?.click();
     }
-  } else if (event.key === "Backspace" && !$("open").hidden) {
+  } else if (event.key === "Backspace" && !$("open").hidden && event.target !== password) {
     up();
   }
 });

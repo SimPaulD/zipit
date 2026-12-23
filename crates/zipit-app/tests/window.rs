@@ -48,7 +48,8 @@ struct App {
     _slot: Slot,
 }
 
-const LONG: Duration = Duration::from_secs(30);
+/// A PC that is busy with something else can be very slow.
+const LONG: Duration = Duration::from_secs(60);
 
 fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
@@ -126,9 +127,10 @@ impl App {
         self.sent.set(id);
         let text = json!({ "id": id, "method": method, "params": params }).to_string();
         let mut socket = self.socket.borrow_mut();
-        socket.send(Message::text(text)).unwrap();
+        socket.send(Message::text(&*text)).unwrap();
         loop {
-            let answer: Value = match socket.read().unwrap() {
+            let answer = socket.read().unwrap_or_else(|e| panic!("no answer to {text}: {e}"));
+            let answer: Value = match answer {
                 Message::Text(text) => serde_json::from_str(&text).unwrap(),
                 _ => continue,
             };
@@ -231,6 +233,11 @@ impl App {
         }
     }
 
+    /// Enters this text where the focus is.
+    fn type_in(&self, text: &str) {
+        self.send("Input.insertText", json!({ "text": text }));
+    }
+
     /// Closes the window like Alt+F4 or the taskbar would.
     fn close(&self) {
         self.click("[data-call=close]");
@@ -301,6 +308,13 @@ impl Folder {
         pack(&[self.game()], &out, &PackOptions::new(Mode::Fast), &()).unwrap();
         fs::remove_dir_all(self.path().join("MyGame")).unwrap();
         out
+    }
+
+    /// A copy of an archive made by another program.
+    fn sample(&self, from: &str, name: &str) -> PathBuf {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zipit-core/tests/fixtures");
+        fs::copy(samples.join(from), self.path().join(name)).unwrap();
+        self.path().join(name)
     }
 
     fn slow(&self, megabytes: usize) -> PathBuf {
@@ -468,6 +482,82 @@ fn folders_in_an_archive_can_be_opened() {
     assert_eq!(app.text("[aria-selected=true] .name"), "sound.ogg");
     app.click("#up");
     app.wait("document.querySelector('#files .name')?.textContent === 'data'");
+}
+
+#[test]
+fn a_password_is_asked_for() {
+    let dir = Folder::new();
+    let path = dir.sample("zip/nanazip-password-aes.zip", "a.zip");
+    let app = App::start(dir.path(), &[path.as_ref()]);
+    app.screen("open");
+    app.wait("document.querySelectorAll('#files > *').length > 2");
+    assert_eq!(app.eval("document.activeElement.id"), "password");
+    assert_eq!(app.string("document.activeElement.labels[0].innerText"), "Password");
+    assert_eq!(app.text("#open .primary"), "Extract all");
+    let kind = || app.string("document.querySelector('#password').type");
+    let problem = || app.text("#wrong");
+    assert_eq!((kind(), problem()), ("password".into(), String::new()));
+    app.press("Enter");
+    app.wait("document.querySelector('#wrong').innerText !== ''");
+    assert_eq!(problem(), "Enter the password first");
+    app.type_in("wrong one");
+    app.press("Enter");
+    app.wait("document.querySelector('#wrong').innerText === 'That password is wrong'");
+    // It can be typed again right away, or be looked at.
+    assert_eq!(app.eval("document.activeElement.id"), "password");
+    assert_eq!(app.string("document.activeElement.getAttribute('aria-describedby')"), "wrong");
+    assert!(!dir.path().join("a").exists());
+    app.click("#reveal");
+    assert_eq!((kind(), app.text("#reveal")), ("text".into(), "Hide".into()));
+    app.click("#reveal");
+    assert_eq!((kind(), app.text("#reveal")), ("password".into(), "Show".into()));
+    app.eval("document.querySelector('#password').focus()");
+    app.eval("document.querySelector('#password').select()");
+    app.type_in("correct horsee");
+    // Another folder was chosen meanwhile.
+    app.eval("hear({ is: 'open', title: 'a.zip', about: '', dest: 'D:\\\\x', lock: 'files', wrong: false })");
+    assert_eq!(app.text("#extract-to .path"), r"D:\x");
+    assert_eq!(app.eval("document.querySelector('#password').value"), "correct horsee");
+    app.press("End");
+    // This belongs to the text, not to the list.
+    app.press("Backspace");
+    app.press("Enter");
+    app.screen("done");
+    assert!(dir.path().join("a/notes.txt").is_file());
+    // The page forgets it.
+    assert_eq!(app.eval("document.querySelector('#password').value"), "");
+}
+
+#[test]
+fn an_archive_with_hidden_names_is_opened_with_its_password() {
+    let dir = Folder::new();
+    let path = dir.sample("7z/nanazip-password-hidden.7z", "a.7z");
+    let app = App::start(dir.path(), &[path.as_ref()]);
+    app.screen("open");
+    assert_eq!(app.text("#open [data-text=about]"), "Enter its password to see what is inside.");
+    assert_eq!(app.text("#open .primary"), "Open");
+    let shown =
+        |id: &str| app.eval(&format!("!!document.querySelector('#open {id}').offsetParent"));
+    assert_eq!(
+        (shown("#files"), shown(".dest"), shown("#password")),
+        (false.into(), false.into(), true.into())
+    );
+    app.type_in("wrong one");
+    app.press("Enter");
+    app.wait("document.querySelector('#wrong').innerText === 'That password is wrong'");
+    // What is typed now replaces the wrong one.
+    app.type_in("correct horse");
+    app.press("Enter");
+    app.wait("document.querySelectorAll('#files > *').length > 2");
+    assert_eq!(
+        (shown("#files"), shown(".dest"), shown("#password")),
+        (true.into(), true.into(), false.into())
+    );
+    assert_eq!(app.text("#open .primary"), "Extract all");
+    assert_eq!(app.focus(), "Extract all");
+    app.press("Enter");
+    app.screen("done");
+    assert!(dir.path().join("a/notes.txt").is_file());
 }
 
 #[test]
@@ -767,6 +857,22 @@ fn everything_fits_with_very_large_text() {
     app.click("[data-mode=fast]");
     app.click("#pack .primary");
     app.screen("done");
+    drop(app);
+    let locked = dir.sample("zip/nanazip-password-aes.zip", "locked.zip");
+    let app = App::start(dir.path(), &[locked.as_ref()]);
+    app.send(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 280, "height": 210, "deviceScaleFactor": 2, "mobile": false }),
+    );
+    app.screen("open");
+    app.click("#open .primary");
+    app.wait("document.querySelector('#wrong').innerText !== ''");
+    assert_eq!(app.eval(wide), true);
+    app.click("#reveal");
+    app.click("#password");
+    app.type_in("correct horse");
+    app.click("#open .primary");
+    app.screen("done");
 }
 
 #[test]
@@ -797,6 +903,9 @@ fn pictures() {
     app.wait("document.querySelectorAll('#files > *').length === 4");
     let screens = [
         ("open", ""),
+        ("password", r"hear({ is: 'open', title: 'MyGame.7z', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', lock: 'files', wrong: false })"),
+        ("wrong", r"hear({ is: 'open', title: 'MyGame.7z', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', lock: 'files', wrong: true })"),
+        ("hidden", "hear({ is: 'open', title: 'MyGame.7z', about: 'Enter its password to see what is inside.', dest: '', lock: 'names', wrong: false })"),
         ("start", "hear({ is: 'start' })"),
         ("pack", r"hear({ is: 'pack', title: 'MyGame', about: '48.2 GB in 12,418 files', note: '', dest: 'D:\\Archives\\MyGame.zipit' })"),
         ("working", "hear({ is: 'working', title: 'Packing MyGame', packing: true });

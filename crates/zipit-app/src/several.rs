@@ -44,6 +44,7 @@ impl Several {
         sum.files += one.files;
         sum.bytes += one.bytes;
         sum.kept += one.kept;
+        sum.unchecked |= one.unchecked;
         let skipped = one.skipped.into_iter();
         sum.skipped.extend(skipped.map(|(file, reason)| (format!("{name}: {file}"), reason)));
     }

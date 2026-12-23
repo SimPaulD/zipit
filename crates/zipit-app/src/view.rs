@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use serde::{Serialize, Serializer};
 use zipit_core::format::{Entry, EntryKind, looks_like_archive};
-use zipit_core::names::{another_name, default_archive, default_folder};
+use zipit_core::names::{another_name, default_archive, default_folder, has_archive_name};
 use zipit_core::safe_path::fold_case;
 use zipit_core::scan::{self, ItemKind, ScanItem};
 use zipit_core::words::{count, size};
-use zipit_core::{Archive, Progress};
+use zipit_core::{Archive, Error, Password, Progress};
 
 use crate::words::{Message, explain};
 
@@ -18,6 +18,8 @@ pub enum Screen {
     Start,
     Pack(PackView),
     Open(ArchiveView),
+    /// Even the names in it are secret.
+    Locked(LockedView),
 }
 
 pub struct PackView {
@@ -36,6 +38,17 @@ pub struct ArchiveView {
     pub files: u64,
     pub bytes: u64,
     pub dest: PathBuf,
+    /// Extract into the folder the archive is in, not into one of its own.
+    pub here: bool,
+}
+
+#[derive(Clone)]
+pub struct LockedView {
+    pub title: String,
+    pub path: PathBuf,
+    pub here: bool,
+    /// Whether to extract as soon as the password is known.
+    pub extract: bool,
 }
 
 /// One line in the list of an archive's contents.
@@ -61,8 +74,18 @@ pub const ROWS: usize = 500;
 pub fn describe(paths: Vec<PathBuf>, progress: &dyn Progress) -> Result<Screen, Message> {
     match &*paths {
         [] => Ok(Screen::Start),
-        [path] if is_archive(path) => open(path).map(Screen::Open).map_err(|error| explain(&error)),
+        [path] if is_archive(path) => open(path, false, progress),
         _ => to_pack(paths, progress),
+    }
+}
+
+/// Opens an archive, whatever its name is. `here` is where to extract it to.
+pub fn open(path: &Path, here: bool, progress: &dyn Progress) -> Result<Screen, Message> {
+    let locked = LockedView { title: name(path), path: path.to_path_buf(), here, extract: false };
+    match locked.open(None, progress) {
+        Ok(view) => Ok(Screen::Open(view)),
+        Err(Error::PasswordNeeded) => Ok(Screen::Locked(locked)),
+        Err(error) => Err(explain(&error)),
     }
 }
 
@@ -81,20 +104,29 @@ pub fn title(paths: &[PathBuf]) -> String {
 
 /// Something that is only named like one is opened too, to say what is wrong with it.
 fn is_archive(path: &Path) -> bool {
-    let is_named_so = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zipit"));
-    looks_like_archive(path) || (is_named_so && path.is_file())
+    looks_like_archive(path) || (has_archive_name(path) && path.is_file())
 }
 
-fn open(path: &Path) -> zipit_core::Result<ArchiveView> {
-    let archive = Archive::open(path)?;
-    let is_file = |entry: &&Entry| matches!(entry.kind, EntryKind::File { .. });
-    Ok(ArchiveView {
-        title: name(path),
-        files: archive.entries().iter().filter(is_file).count() as u64,
-        bytes: archive.total_size(),
-        dest: default_folder(path),
-        archive: Arc::new(archive),
-    })
+impl LockedView {
+    pub fn open(
+        &self,
+        password: Option<&Password>,
+        progress: &dyn Progress,
+    ) -> zipit_core::Result<ArchiveView> {
+        let archive = Archive::open_with(&self.path, password, progress)?;
+        let is_file = |entry: &&Entry| matches!(entry.kind, EntryKind::File { .. });
+        Ok(ArchiveView {
+            title: self.title.clone(),
+            files: archive.entries().iter().filter(is_file).count() as u64,
+            bytes: archive.total_size(),
+            dest: match self.path.parent() {
+                Some(folder) if self.here => folder.to_path_buf(),
+                _ => default_folder(&self.path),
+            },
+            here: self.here,
+            archive: Arc::new(archive),
+        })
+    }
 }
 
 fn describe_pack(paths: Vec<PathBuf>, progress: &dyn Progress) -> zipit_core::Result<PackView> {
@@ -178,6 +210,7 @@ mod tests {
         match describe(paths.iter().map(|path| path.to_path_buf()).collect(), &()) {
             Ok(Screen::Pack(view)) => view,
             Ok(Screen::Open(view)) => panic!("opened {}", view.title),
+            Ok(Screen::Locked(view)) => panic!("{} is locked", view.title),
             Ok(Screen::Start) => panic!("start screen"),
             Err(message) => panic!("{message:?}"),
         }
@@ -248,6 +281,56 @@ mod tests {
         assert_eq!(problem(&path).title, "This archive is damaged");
         fs::write(&path, "").unwrap();
         assert_eq!(problem(&path).title, "This isn't an archive zipit can open");
+    }
+
+    fn sample(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../zipit-core/tests/fixtures").join(name)
+    }
+
+    #[test]
+    fn archives_of_other_programs_are_opened_if_they_are_called_that() {
+        let dir = tempfile::tempdir().unwrap();
+        for (from, name) in [
+            ("zip/nanazip-deflate.zip", "a.zip"),
+            // The content counts.
+            ("rar/rar5_win32.rar", "b.zip"),
+            ("tar/windows.tar.gz", "c.tgz"),
+            ("7z/nanazip-lzma2.7z", "d.7z"),
+        ] {
+            let path = dir.path().join(name);
+            fs::copy(sample(from), &path).unwrap();
+            let Ok(Screen::Open(view)) = describe(vec![path], &()) else { panic!("{name}") };
+            assert!(view.files >= 5, "{name}");
+        }
+        for name in ["report.docx", "game.jar", "photo.jpg"] {
+            let path = dir.path().join(name);
+            fs::copy(sample("zip/nanazip-deflate.zip"), &path).unwrap();
+            assert_eq!(pack_view(&[&path]).title, name);
+        }
+        let path = dir.path().join("broken.zip");
+        fs::write(&path, &fs::read(sample("zip/nanazip-deflate.zip")).unwrap()[..3000]).unwrap();
+        assert_eq!(problem(&path).title, "This archive is damaged");
+        fs::write(&path, "no archive at all").unwrap();
+        assert_eq!(problem(&path).title, "This isn't an archive zipit can open");
+    }
+
+    /// The names are only known after reading all of it.
+    #[test]
+    fn reading_a_large_compressed_archive_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("large"), vec![0; 300 << 20]).unwrap();
+        let tar = std::process::Command::new(r"C:\Windows\System32\tar.exe")
+            .args(["-czf", "a.tgz", "large"])
+            .current_dir(dir.path())
+            .status();
+        assert!(tar.unwrap().success());
+        let path = vec![dir.path().join("a.tgz")];
+        let start = Instant::now();
+        assert!(describe(path.clone(), &()).is_ok());
+        let needed = start.elapsed();
+        let start = Instant::now();
+        assert_eq!(describe(path, &Cancelled).err().unwrap().title, "Cancelled");
+        assert!(start.elapsed() < needed / 5, "{:?} of {needed:?}", start.elapsed());
     }
 
     #[test]

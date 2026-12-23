@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use zipit_core::names::without_double_folder;
 use zipit_core::{
     Archive, Error, Existing, ExtractOptions, Mode, PackOptions, Progress, Skipped, extract, pack,
     winfs,
@@ -15,8 +16,19 @@ use zipit_core::{
 use crate::words::{Message, explain, plain};
 
 pub enum Job {
-    Pack { paths: Vec<PathBuf>, mode: Mode, dest: PathBuf, overwrite: bool },
-    Extract { archive: Arc<Archive>, dest: PathBuf, existing: Existing },
+    Pack {
+        paths: Vec<PathBuf>,
+        mode: Mode,
+        dest: PathBuf,
+        overwrite: bool,
+    },
+    /// With `own_folder`, `dest` is a folder just for this archive.
+    Extract {
+        archive: Arc<Archive>,
+        dest: PathBuf,
+        own_folder: bool,
+        existing: Existing,
+    },
 }
 
 #[derive(Debug)]
@@ -55,6 +67,8 @@ pub struct Summary {
     pub packed: Option<u64>,
     /// Files that stayed as they were, because the user chose that.
     pub kept: u64,
+    /// The type of the archive has no checksums that would show damage.
+    pub unchecked: bool,
     /// What was left out, and why.
     pub skipped: Vec<(String, String)>,
     /// Archives that could not be extracted at all, and why.
@@ -85,15 +99,20 @@ impl Job {
                     Err(error) => error.into(),
                 }
             }
-            Job::Extract { archive, dest, existing } => {
+            Job::Extract { archive, dest, own_folder, existing } => {
                 let options = ExtractOptions { existing, ..ExtractOptions::default() };
-                match extract(&archive, &dest, &options, progress) {
+                let into = match own_folder {
+                    true => without_double_folder(archive.entries(), dest.clone()),
+                    false => dest.clone(),
+                };
+                match extract(&archive, &into, &options, progress) {
                     Ok(report) => Event::Finished(Summary {
                         path: dest,
                         archives: 1,
                         files: report.files,
                         bytes: report.bytes,
                         kept: report.kept_existing,
+                        unchecked: !archive.kind().has_checksums(),
                         skipped: in_words(report.skipped),
                         ..Summary::default()
                     }),
@@ -276,7 +295,7 @@ mod tests {
 
     fn extract_job(archive: &Path, dest: &Path, existing: Existing) -> Job {
         let archive = Arc::new(Archive::open(archive).unwrap());
-        Job::Extract { archive, dest: dest.into(), existing }
+        Job::Extract { archive, dest: dest.into(), own_folder: true, existing }
     }
 
     /// Runs a job and returns its progress and its last event.

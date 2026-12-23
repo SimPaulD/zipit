@@ -101,8 +101,8 @@ fn rows(app: State<App>, folder: &str, from: usize) -> Vec<Row> {
 }
 
 #[tauri::command]
-fn go(app: State<App>, packing: Packing) {
-    app.session.go(packing);
+fn go(app: State<App>, packing: Packing, password: Option<String>) {
+    app.session.go(packing, password);
 }
 
 #[tauri::command]

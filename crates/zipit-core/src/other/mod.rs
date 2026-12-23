@@ -41,6 +41,11 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Whether damage is always noticed. In a `.zst` a checksum is optional.
+    pub fn has_checksums(self) -> bool {
+        !matches!(self, Kind::Tar | Kind::Zst)
+    }
+
     /// Looks at how the file starts; its name doesn't matter.
     pub fn of(path: &Path) -> io::Result<Option<Kind>> {
         let mut start = Vec::new();

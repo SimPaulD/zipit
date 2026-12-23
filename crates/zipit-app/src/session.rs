@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 use zipit_core::names::{another_name, default_folder};
 use zipit_core::safe_path::fold_case;
 use zipit_core::words::{count, saving, size};
-use zipit_core::{Error, Existing, Mode, Progress};
+use zipit_core::{Error, Existing, Mode, Password, Progress};
 
 use crate::jobs::{Event, Job, Position, Runner, Summary};
 use crate::several::Several;
 use crate::start::Start;
-use crate::view::{Row, Screen, describe, rows, title, to_pack};
+use crate::view::{self, ArchiveView, Row, Screen, describe, rows, title, to_pack};
 use crate::words::{Message, explain, left};
 
 /// Everything the page can be told. All but the last three are screens.
@@ -36,6 +36,9 @@ pub enum ToPage {
         title: String,
         about: String,
         dest: String,
+        lock: Lock,
+        /// The password that was entered.
+        wrong: bool,
     },
     Working {
         title: String,
@@ -72,6 +75,17 @@ pub enum ToPage {
     AskToStop {
         title: String,
     },
+}
+
+/// What a password is needed for.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Lock {
+    None,
+    /// To extract. The names are known.
+    Files,
+    /// To see what is inside.
+    Names,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,6 +157,14 @@ impl Progress for Reading {
 }
 
 impl State {
+    fn lock(&self) -> Lock {
+        match &self.view {
+            Screen::Locked(_) => Lock::Names,
+            Screen::Open(ArchiveView { archive, .. }) if archive.locked() => Lock::Files,
+            _ => Lock::None,
+        }
+    }
+
     fn stop_reading(&mut self) {
         if let Some(stop) = self.reading.take() {
             stop.store(true, Ordering::Relaxed);
@@ -278,28 +300,82 @@ impl Session {
         extract: bool,
         look: impl FnOnce(&dyn Progress) -> Result<Screen, Message> + Send + 'static,
     ) {
+        self.beside(state, title, look, move |session, state, found| match found {
+            Ok(screen) => {
+                state.view = screen;
+                if !extract {
+                    session.show(state);
+                } else if state.lock() == Lock::None {
+                    session.work(state, None);
+                } else if state.several.is_some() {
+                    let title = "It needs a password. Open it on its own.".to_owned();
+                    session.failed_one(state, Message { title, detail: String::new() });
+                } else {
+                    session.show(state);
+                }
+            }
+            Err(message) => session.failed_one(state, message),
+        });
+    }
+
+    /// Runs `look` beside the window, and `then` unless it was cancelled meanwhile.
+    fn beside<T>(
+        &self,
+        state: &mut State,
+        title: String,
+        look: impl FnOnce(&dyn Progress) -> T + Send + 'static,
+        then: impl FnOnce(&Self, &mut State, T) + Send + 'static,
+    ) {
         let stop = self.start_reading(state, title);
         let session = self.clone();
         thread::spawn(move || {
             let found = look(&Reading(stop.clone()));
             let mut state = session.state();
             // The window may show something else by now.
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            state.reading = None;
-            match found {
-                Ok(screen) => {
-                    state.view = screen;
-                    if extract {
-                        session.work(&mut state, None);
-                    } else {
-                        session.show(&state);
-                    }
-                }
-                Err(message) => session.failed_one(&mut state, message),
+            if !stop.load(Ordering::Relaxed) {
+                state.reading = None;
+                then(&session, &mut state, found);
             }
         });
+    }
+
+    /// Tries the password, and goes on if it is right.
+    fn unlock(&self, state: &mut State, password: String) {
+        let password = Password::new(password);
+        match &state.view {
+            Screen::Locked(view) => {
+                let (view, extract) = (view.clone(), view.extract);
+                let title = view.title.clone();
+                let look = move |stop: &dyn Progress| view.open(Some(&password), stop);
+                self.beside(state, title, look, move |session, state, found| {
+                    session.unlocked(state, found, |session, state, view| {
+                        state.view = Screen::Open(view);
+                        if extract { session.work(state, None) } else { session.show(state) }
+                    });
+                });
+            }
+            Screen::Open(view) => {
+                let archive = view.archive.clone();
+                let look = move |_: &dyn Progress| archive.unlock(&password);
+                self.beside(state, view.title.clone(), look, |session, state, found| {
+                    session.unlocked(state, found, |session, state, ()| session.work(state, None));
+                });
+            }
+            Screen::Start | Screen::Pack(_) => {}
+        }
+    }
+
+    fn unlocked<T>(
+        &self,
+        state: &mut State,
+        found: zipit_core::Result<T>,
+        then: impl FnOnce(&Self, &mut State, T),
+    ) {
+        match found {
+            Ok(found) => then(self, state, found),
+            Err(Error::WrongPassword) => self.show_with(state, true),
+            Err(error) => self.failed(explain(&error)),
+        }
     }
 
     /// Only one of several archives, or all there was to do.
@@ -322,6 +398,10 @@ impl Session {
     }
 
     fn show(&self, state: &State) {
+        self.show_with(state, false);
+    }
+
+    fn show_with(&self, state: &State, wrong: bool) {
         self.send(match &state.view {
             Screen::Start => ToPage::Start,
             Screen::Pack(view) => ToPage::Pack {
@@ -341,6 +421,15 @@ impl Session {
                     size(view.bytes)
                 ),
                 dest: view.dest.display().to_string(),
+                lock: state.lock(),
+                wrong,
+            },
+            Screen::Locked(view) => ToPage::Open {
+                title: view.title.clone(),
+                about: "Enter its password to see what is inside.".to_owned(),
+                dest: String::new(),
+                lock: Lock::Names,
+                wrong,
             },
         });
     }
@@ -363,7 +452,7 @@ impl Session {
     /// Where the result goes now, for the dialog that changes it.
     pub fn dest(&self) -> Option<Dest> {
         match &self.state().view {
-            Screen::Start => None,
+            Screen::Start | Screen::Locked(_) => None,
             Screen::Pack(view) => Some(Dest::Archive(view.dest.clone())),
             Screen::Open(view) => Some(Dest::Folder(view.dest.clone())),
         }
@@ -373,20 +462,29 @@ impl Session {
     pub fn set_dest(&self, path: PathBuf) {
         let mut state = self.state();
         match &mut state.view {
-            Screen::Start => return,
+            Screen::Start | Screen::Locked(_) => return,
             Screen::Pack(view) => view.dest = with_extension(path),
-            Screen::Open(view) => view.dest = own_folder(path, &view.title),
+            Screen::Open(view) => {
+                (view.dest, view.here) = (own_folder(path, &view.title), false);
+            }
         }
         if !self.0.runner.busy() {
             self.show(&state);
         }
     }
 
-    /// Packs or extracts what is shown.
-    pub fn go(&self, packing: Packing) {
+    /// Packs or extracts what is shown. If it is locked, the password is tried first.
+    pub fn go(&self, packing: Packing, password: Option<String>) {
         let mut state = self.state();
+        if self.0.runner.busy() || state.reading.is_some() {
+            return;
+        }
         state.packing = packing;
-        self.work(&mut state, None);
+        match password.filter(|password| !password.is_empty()) {
+            _ if state.lock() == Lock::None => self.work(&mut state, None),
+            Some(password) => self.unlock(&mut state, password),
+            None => self.show(&state),
+        }
     }
 
     pub fn answer(&self, choice: Choice) {
@@ -402,7 +500,7 @@ impl Session {
             return;
         }
         let (job, title, packing) = match &mut state.view {
-            Screen::Start => return,
+            Screen::Start | Screen::Locked(_) => return,
             Screen::Pack(view) => {
                 if choice == Some(Choice::KeepBoth) {
                     view.dest = another_name(&view.dest);
@@ -419,6 +517,7 @@ impl Session {
                 let job = Job::Extract {
                     archive: view.archive.clone(),
                     dest: view.dest.clone(),
+                    own_folder: !view.here,
                     existing: match choice {
                         Some(Choice::KeepMine) => Existing::Skip,
                         Some(Choice::Replace) => Existing::Overwrite,
@@ -540,16 +639,11 @@ impl Session {
 
 /// An archive from the right-click menu.
 fn describe_archive(path: PathBuf, here: bool, stop: &dyn Progress) -> Result<Screen, Message> {
-    let folder = path.parent().map(Path::to_path_buf);
-    match (describe(vec![path], stop)?, folder) {
-        (Screen::Open(mut view), Some(folder)) => {
-            if here {
-                view.dest = folder;
-            }
-            Ok(Screen::Open(view))
-        }
-        _ => Err(explain(&Error::NotAnArchive)),
+    let mut screen = view::open(&path, here, stop)?;
+    if let Screen::Locked(view) = &mut screen {
+        view.extract = true;
     }
+    Ok(screen)
 }
 
 /// Without it, a double click wouldn't open the archive.
@@ -601,8 +695,8 @@ fn progress(at: &Position, packing: bool) -> ToPage {
 const MOST_LEFT_OUT: usize = 500;
 
 fn done(summary: Summary) -> ToPage {
-    let Summary { path, archives, files, bytes, packed, kept, mut skipped, mut failed, .. } =
-        summary;
+    let Summary { path, archives, files, bytes, packed, kept, unchecked, .. } = summary;
+    let (mut skipped, mut failed) = (summary.skipped, summary.failed);
     let was = |n| if n == 1 { "was" } else { "were" };
     let numbers = [(failed.len() as u64, "archive"), (skipped.len() as u64, "file")];
     let numbers: Vec<_> =
@@ -613,6 +707,8 @@ fn done(summary: Summary) -> ToPage {
         lines.push(format!("Finished, but {} {} left out", numbers.join(" and "), was(left_out)));
     } else if packed.is_some() {
         lines.push("Checked: every file can be restored exactly.".to_owned());
+    } else if unchecked {
+        // Nobody could tell.
     } else if kept == 0 {
         lines.push("Checked: every file is exactly as it was packed.".to_owned());
     } else if files > 0 {
@@ -660,6 +756,9 @@ mod tests {
     use zipit_core::{PackOptions, pack};
     use zipit_testkit::{hex_noise, noise};
 
+    /// The page must never hear them.
+    const PASSWORDS: [&str; 2] = ["correct horse", "another one"];
+
     /// A session, and what its page is told.
     struct Page {
         session: Session,
@@ -693,7 +792,14 @@ mod tests {
             loop {
                 match self.told.recv_timeout(Duration::from_secs(30)).expect("nothing was shown") {
                     ToPage::Progress { .. } => {}
-                    message => return message,
+                    message => {
+                        let text = format!("{message:?}");
+                        assert!(
+                            !PASSWORDS.iter().any(|password| text.contains(password)),
+                            "{text}"
+                        );
+                        return message;
+                    }
                 }
             }
         }
@@ -704,9 +810,24 @@ mod tests {
             self.next()
         }
 
+        /// A copy of an archive made by another program.
+        fn sample(&self, from: &str, name: &str) -> PathBuf {
+            let samples =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../zipit-core/tests/fixtures");
+            fs::copy(samples.join(from), self.path(name)).unwrap();
+            self.path(name)
+        }
+
+        /// What is shown after a password was entered.
+        fn unlock(&self, password: &str) -> ToPage {
+            self.session.go(Packing::Balanced, Some(password.to_owned()));
+            assert!(matches!(self.next(), ToPage::Reading { .. }));
+            self.next()
+        }
+
         /// Starts, and returns what is shown after the working screen.
         fn go(&self, packing: Packing) -> ToPage {
-            self.session.go(packing);
+            self.session.go(packing, None);
             self.after_working()
         }
 
@@ -725,7 +846,7 @@ mod tests {
         fn slow(&self) {
             self.write("slow", &hex_noise("slow", 40 << 20));
             assert!(matches!(self.open(&["slow"]), ToPage::Pack { .. }));
-            self.session.go(Packing::Max);
+            self.session.go(Packing::Max, None);
             assert!(matches!(self.next(), ToPage::Working { .. }));
         }
 
@@ -743,7 +864,7 @@ mod tests {
         let ToPage::Pack { title, about, note, dest } = page.open(&["My Game"]) else { panic!() };
         assert_eq!((&*title, &*about, &*note), ("My Game", "3.9 KB in 2 files", ""));
         assert_eq!(Path::new(&dest), page.path("My Game.zipit"));
-        page.session.go(Packing::Balanced);
+        page.session.go(Packing::Balanced, None);
         let working = ToPage::Working { title: "Packing My Game".into(), packing: true };
         assert_eq!(page.next(), working);
         let ToPage::Done { big, about, percent, lines, left_out } = page.next() else { panic!() };
@@ -764,13 +885,16 @@ mod tests {
         page.write("src/a.txt", &[b'a'; 3000]);
         page.write("src/sub/b.txt", b"b");
         page.archive("src", "x.zipit");
-        let ToPage::Open { title, about, dest } = page.open(&["x.zipit"]) else { panic!() };
+        let ToPage::Open { title, about, dest, lock, wrong } = page.open(&["x.zipit"]) else {
+            panic!()
+        };
+        assert_eq!((lock, wrong), (Lock::None, false));
         assert_eq!((&*title, &*about), ("x.zipit", "2 files, 2.9 KB when extracted"));
         assert_eq!(Path::new(&dest), page.path("x"));
         let names = |rows: Vec<Row>| rows.into_iter().map(|row| row.name).collect::<Vec<_>>();
         assert_eq!(names(page.session.rows("", 0)), ["sub", "a.txt"]);
         assert_eq!(names(page.session.rows("sub", 0)), ["b.txt"]);
-        page.session.go(Packing::Balanced);
+        page.session.go(Packing::Balanced, None);
         let working = ToPage::Working { title: "Extracting x.zipit".into(), packing: false };
         assert_eq!(page.next(), working);
         let ToPage::Done { big, about, percent, lines, .. } = page.next() else { panic!() };
@@ -1112,7 +1236,7 @@ mod tests {
         // Nothing else can be opened meanwhile.
         page.session.open(vec![page.path("slow")]);
         page.session.home();
-        page.session.go(Packing::Fast);
+        page.session.go(Packing::Fast, None);
         page.session.back();
         assert!(matches!(page.next(), ToPage::Pack { .. }));
         assert_eq!(page.names(), ["slow"]);
@@ -1173,5 +1297,138 @@ mod tests {
         let finishing = Position { done: 5, total: 5, seconds_left: None, ..at };
         let ToPage::Progress { left, .. } = progress(&finishing, false) else { panic!() };
         assert_eq!(left, "Finishing");
+    }
+
+    #[test]
+    fn a_locked_archive_shows_its_files_and_asks_for_the_password() {
+        let page = Page::new();
+        page.sample("zip/nanazip-password-aes.zip", "a.zip");
+        let locked = page.open(&["a.zip"]);
+        let ToPage::Open { about, lock, wrong, .. } = &locked else { panic!("{locked:?}") };
+        assert_eq!(
+            (&**about, *lock, *wrong),
+            ("5 files, 55.8 KB when extracted", Lock::Files, false)
+        );
+        assert!(!page.session.rows("", 0).is_empty());
+        // Without a password nothing happens.
+        for nothing in [None, Some(String::new())] {
+            page.session.go(Packing::Balanced, nothing);
+            assert_eq!(page.next(), locked);
+        }
+        let ToPage::Open { lock, wrong, .. } = page.unlock("another one") else { panic!() };
+        assert_eq!((lock, wrong), (Lock::Files, true));
+        assert_eq!(page.names(), ["a.zip"]);
+        assert!(matches!(page.unlock("correct horse"), ToPage::Working { .. }));
+        assert!(matches!(page.next(), ToPage::Done { .. }));
+        zipit_testkit::check_small_tree(&page.path("a"), Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn hidden_names_appear_after_the_password() {
+        let page = Page::new();
+        page.sample("7z/nanazip-password-hidden.7z", "a.7z");
+        let hidden = page.open(&["a.7z"]);
+        let ToPage::Open { title, about, lock, wrong, .. } = hidden else { panic!("{hidden:?}") };
+        assert_eq!((&*title, &*about), ("a.7z", "Enter its password to see what is inside."));
+        assert_eq!((lock, wrong), (Lock::Names, false));
+        assert_eq!((page.session.rows("", 0), page.session.dest()), (vec![], None));
+        let ToPage::Open { lock, wrong, .. } = page.unlock("another one") else { panic!() };
+        assert_eq!((lock, wrong), (Lock::Names, true));
+        let ToPage::Open { about, dest, lock, wrong, .. } = page.unlock("correct horse") else {
+            panic!()
+        };
+        assert_eq!((&*about, lock, wrong), ("5 files, 55.8 KB when extracted", Lock::None, false));
+        assert_eq!(Path::new(&dest), page.path("a"));
+        assert!(matches!(page.go(Packing::Balanced), ToPage::Done { .. }));
+    }
+
+    #[test]
+    fn from_the_menu_a_locked_archive_asks_and_then_goes_on() {
+        for (from, name, wanted) in [
+            ("zip/nanazip-password-aes.zip", "a.zip", Lock::Files),
+            ("7z/nanazip-password-hidden.7z", "a.7z", Lock::Names),
+        ] {
+            for here in [false, true] {
+                let page = Page::new();
+                let path = vec![page.sample(from, name)];
+                page.session.begin(match here {
+                    true => Start::ExtractHere(path),
+                    false => Start::ExtractToFolder(path),
+                });
+                page.next();
+                let ToPage::Open { lock, .. } = page.next() else { panic!() };
+                assert_eq!(lock, wanted);
+                assert!(matches!(page.unlock("another one"), ToPage::Open { wrong: true, .. }));
+                let working = page.unlock("correct horse");
+                assert!(matches!(working, ToPage::Working { .. }), "{working:?}");
+                assert!(matches!(page.next(), ToPage::Done { .. }));
+                assert!(page.path(if here { "notes.txt" } else { "a/notes.txt" }).is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_archive_among_several_is_left_out() {
+        let page = Page::new();
+        let all = [
+            page.sample("zip/nanazip-password-aes.zip", "1.zip"),
+            page.sample("7z/nanazip-password-hidden.7z", "2.7z"),
+            page.sample("zip/nanazip-deflate.zip", "3.zip"),
+        ];
+        page.session.begin(Start::ExtractToFolder(all.to_vec()));
+        for _ in 0..3 {
+            assert!(matches!(page.next(), ToPage::Reading { .. }));
+        }
+        let ToPage::Done { lines, left_out, .. } = page.after_working() else { panic!() };
+        assert_eq!(lines, ["Finished, but 2 archives were left out"]);
+        let reason = "It needs a password. Open it on its own.".to_owned();
+        assert_eq!(left_out, [("1.zip".into(), reason.clone()), ("2.7z".into(), reason)]);
+        assert!(page.path("3/notes.txt").is_file());
+    }
+
+    #[test]
+    fn entering_the_password_can_be_cancelled() {
+        let page = Page::new();
+        page.sample("7z/nanazip-password-hidden.7z", "a.7z");
+        let locked = page.open(&["a.7z"]);
+        page.session.go(Packing::Balanced, Some("correct horse".into()));
+        page.session.back();
+        assert!(matches!(page.next(), ToPage::Reading { .. }));
+        assert_eq!(page.next(), locked);
+        assert!(page.told.recv_timeout(Duration::from_millis(1500)).is_err());
+    }
+
+    #[test]
+    fn a_folder_with_the_archives_name_is_not_doubled() {
+        let page = Page::new();
+        page.write("MyGame/data/a", b"1");
+        page.write("MyGame/b", b"1");
+        let tar = std::process::Command::new(r"C:\Windows\System32\tar.exe")
+            .args(["-cf", "MyGame.tar", "MyGame"])
+            .current_dir(page.dir.path())
+            .status();
+        assert!(tar.unwrap().success());
+        fs::remove_dir_all(page.path("MyGame")).unwrap();
+        page.open(&["MyGame.tar"]);
+        let ToPage::Done { lines, .. } = page.go(Packing::Balanced) else { panic!() };
+        // Such a file has no checksums.
+        assert_eq!(lines, Vec::<String>::new());
+        assert_eq!(fs::read(page.path("MyGame/data/a")).unwrap(), b"1");
+        assert!(!page.path("MyGame/MyGame").exists());
+        assert_eq!(page.session.result(), Some(page.path("MyGame")));
+        // What exists is still noticed, and named as before.
+        page.open(&["MyGame.tar"]);
+        let ToPage::Asking { examples, .. } = page.go(Packing::Balanced) else { panic!() };
+        assert_eq!(examples, [r"b", r"data\a"]);
+        page.session.back();
+        page.next();
+        // In a folder that only happens to have this name, it is one of many.
+        fs::create_dir(page.path("other")).unwrap();
+        fs::create_dir(page.path("other/MyGame")).unwrap();
+        fs::copy(page.path("MyGame.tar"), page.path("other/MyGame/x.tar")).unwrap();
+        page.session.begin(Start::ExtractHere(vec![page.path("other/MyGame/x.tar")]));
+        page.next();
+        assert!(matches!(page.after_working(), ToPage::Done { .. }));
+        assert!(page.path("other/MyGame/MyGame/b").is_file());
     }
 }

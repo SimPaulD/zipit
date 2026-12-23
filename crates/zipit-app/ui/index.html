@@ -54,9 +54,15 @@
 <section class="screen" id="open" hidden>
   <h1 data-text="title"></h1>
   <p class="muted num" data-text="about"></p>
+  <div class="secret" id="secret" hidden>
+    <label class="muted" for="password">Password</label>
+    <input id="password" type="password" autocomplete="off" spellcheck="false" aria-describedby="wrong">
+    <button class="link" id="reveal" aria-label="Show the password">Show</button>
+    <p id="wrong" role="alert"></p>
+  </div>
   <div class="where" id="where" hidden><button class="link" id="up">Back</button><span id="folder" class="muted"></span></div>
   <div class="list num" id="files" role="listbox" tabindex="0" aria-label="Contents"></div>
-  <div class="dest"><span class="muted">Extract to</span><span class="path"><bdi data-text="dest"></bdi></span><button class="link" data-call="change_dest" aria-label="Change where to extract">Change</button></div>
+  <div class="dest" id="extract-to"><span class="muted">Extract to</span><span class="path"><bdi data-text="dest"></bdi></span><button class="link" data-call="change_dest" aria-label="Change where to extract">Change</button></div>
   <div class="foot"><button class="quiet" data-call="home" data-escape>Cancel</button><button class="primary" data-go data-first>Extract all</button></div>
 </section>
 
