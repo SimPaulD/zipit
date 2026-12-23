@@ -47,7 +47,8 @@ fn every_mode_restores_the_whole_tree() {
         for mode in MODES {
             let (src, dir) = (&src, dir.path());
             s.spawn(move || {
-                let (out, dest) = (dir.join(format!("{mode:?}.zipit")), dir.join(format!("{mode:?}")));
+                let (out, dest) =
+                    (dir.join(format!("{mode:?}.zipit")), dir.join(format!("{mode:?}")));
                 pack_to(src, &out, mode);
                 let archive = Archive::open(&out).unwrap();
                 let report = extract(&archive, &dest, &options(Existing::Stop), &()).unwrap();

@@ -85,7 +85,8 @@ pub fn write_header(w: &mut impl Write) -> io::Result<()> {
 /// Writes the index and footer. `index_offset` is the current position in the archive.
 pub fn write_index(w: &mut impl Write, index: &Index, index_offset: u64) -> io::Result<()> {
     let count = u32::try_from(index.entries.len()).unwrap_or(u32::MAX);
-    let mut raw = postcard::to_stdvec(&(&index.blocks, &index.chunks, count)).map_err(io::Error::other)?;
+    let mut raw =
+        postcard::to_stdvec(&(&index.blocks, &index.chunks, count)).map_err(io::Error::other)?;
     for entry in &index.entries {
         raw = postcard::to_extend(entry, raw).map_err(io::Error::other)?;
     }
@@ -352,7 +353,8 @@ mod tests {
 
     #[test]
     fn impossible_indexes_are_damaged() {
-        let bad: [(&str, fn(&mut Index)); 9] = [
+        type Change = fn(&mut Index);
+        let bad: [(&str, Change); 9] = [
             ("block offset overflows", |i| i.blocks[0].offset = u64::MAX),
             ("block inside the header", |i| i.blocks[0].offset = 0),
             ("block runs into the index", |i| i.blocks[1].offset = INDEX_OFFSET - 199),

@@ -31,7 +31,7 @@ fn same_input_gives_identical_archives() {
     let archives = [1, 8].map(|threads| {
         let out = dir.path().join(format!("{threads}.zipit"));
         let opts = PackOptions { threads, ..PackOptions::new(Mode::Fast) };
-        pack(&[src.clone()], &out, &opts, &()).unwrap();
+        pack(std::slice::from_ref(&src), &out, &opts, &()).unwrap();
         fs::read(out).unwrap()
     });
     assert!(archives[0] == archives[1]);
@@ -73,7 +73,7 @@ fn an_existing_archive_is_left_alone() {
     let (src, out) = (dir.path().join("src"), dir.path().join("a.zipit"));
     tiny_tree(&src);
     fs::write(&out, "precious").unwrap();
-    let result = pack(&[src.clone()], &out, &PackOptions::new(Mode::Fast), &());
+    let result = pack(std::slice::from_ref(&src), &out, &PackOptions::new(Mode::Fast), &());
     assert!(matches!(result, Err(Error::OutputExists(p)) if p == out));
     assert_eq!(fs::read(&out).unwrap(), b"precious");
     let opts = PackOptions { overwrite: true, ..PackOptions::new(Mode::Fast) };
@@ -108,7 +108,6 @@ fn no_inputs_is_an_error() {
     let result = pack(&[], &dir.path().join("a.zipit"), &PackOptions::new(Mode::Fast), &());
     assert!(matches!(result, Err(Error::NothingToPack)));
 }
-
 
 #[test]
 fn cancelling_does_not_wait_for_a_whole_max_block() {

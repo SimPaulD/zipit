@@ -59,7 +59,8 @@ pub fn scan(inputs: &[PathBuf], exclude: &[PathBuf]) -> Result<Scan> {
     let mut scan = Scan::default();
     let mut names = NameSet::new();
     for input in inputs {
-        let meta = fs::metadata(input).map_err(|source| Error::Io { path: input.clone(), source })?;
+        let meta =
+            fs::metadata(input).map_err(|source| Error::Io { path: input.clone(), source })?;
         let prefix = if inputs.len() == 1 && meta.is_dir() {
             String::new()
         } else {
@@ -229,12 +230,17 @@ fn stored_name(prefix: &str, relative: &Path) -> Option<String> {
 }
 
 /// An input that is itself a link is packed as what it points to.
-fn read_item(source: &Path, stored: String, is_input: bool) -> std::result::Result<ScanItem, String> {
+fn read_item(
+    source: &Path,
+    stored: String,
+    is_input: bool,
+) -> std::result::Result<ScanItem, String> {
     let meta = if is_input { fs::metadata(source) } else { fs::symlink_metadata(source) };
     let meta = meta.map_err(|e| e.to_string())?;
     let kind = if meta.is_symlink() {
         let target = fs::read_link(source).map_err(|e| e.to_string())?;
-        let target = target.to_str().ok_or("the link's target isn't valid Unicode")?.replace('\\', "/");
+        let target =
+            target.to_str().ok_or("the link's target isn't valid Unicode")?.replace('\\', "/");
         if !link_stays_inside(&stored, &target) {
             return Err("link points outside the folder".to_owned());
         }
@@ -389,7 +395,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success());
-        let scan = scan(&[root.clone()], &[]).unwrap();
+        let scan = scan(std::slice::from_ref(&root), &[]).unwrap();
         assert_eq!(names(&scan), [""; 0]);
         assert_eq!(scan.skipped.len(), 1);
         assert_eq!(scan.skipped[0].path, root.join("jump"));
@@ -410,7 +416,7 @@ mod tests {
     fn missing_input_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope");
-        match scan(&[missing.clone()], &[]) {
+        match scan(std::slice::from_ref(&missing), &[]) {
             Err(crate::Error::Io { path, .. }) => assert_eq!(path, missing),
             other => panic!("{:?}", other.map(|s| s.items.len())),
         }

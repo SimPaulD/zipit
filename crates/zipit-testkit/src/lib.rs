@@ -70,7 +70,10 @@ pub fn sample_tree(root: &Path) {
         b"level_01/texture_wall.dds;".iter().copied().cycle().take(BIG).collect();
     write("big/repeated.dat", &repeated);
     write("日本語/ünï.txt", "日本語".as_bytes());
-    write(&format!("{}deep.txt", "a rather long folder name to go past the limit/".repeat(7)), b"deep");
+    write(
+        &format!("{}deep.txt", "a rather long folder name to go past the limit/".repeat(7)),
+        b"deep",
+    );
 
     let old = write("old.txt", b"old");
     set_modified(&old, SystemTime::UNIX_EPOCH + Duration::from_secs(981_158_400)); // 2001-02-03
@@ -217,10 +220,8 @@ mod tests {
     fn the_sample_has_the_awkward_cases() {
         let dir = tempfile::tempdir().unwrap();
         sample_tree(dir.path());
-        let paths: Vec<_> = walkdir::WalkDir::new(dir.path())
-            .into_iter()
-            .map(|e| e.unwrap().into_path())
-            .collect();
+        let paths: Vec<_> =
+            walkdir::WalkDir::new(dir.path()).into_iter().map(|e| e.unwrap().into_path()).collect();
         assert!(paths.iter().any(|p| p.as_os_str().len() > 300));
         assert!(paths.iter().filter(|p| p.is_file()).count() > 500);
         assert!(dir.path().join("日本語/ünï.txt").is_file());

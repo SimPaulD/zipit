@@ -92,15 +92,20 @@ pub fn extract(
     let mark = archive.web_mark.clone();
     let sink = Sink::prepare(dest, entries, &wanted, opts.existing, mark)?;
     let files = wanted.into_iter().filter(|&i| sink.wants(i));
-    read_files(archive, files, opts.threads, opts.memory_limit, progress, &|piece| {
-        match piece.data {
+    read_files(
+        archive,
+        files,
+        opts.threads,
+        opts.memory_limit,
+        progress,
+        &|piece| match piece.data {
             Ok(data) => sink.write_at(piece.entry, piece.offset, data),
             Err(reason) => {
                 sink.fail(piece.entry, reason);
                 Ok(())
             }
-        }
-    })?;
+        },
+    )?;
     sink.finish()
 }
 
@@ -200,8 +205,10 @@ fn read_files(
             let block = archive.read_block(job.block).map_err(|e| e.to_string());
             let mut handled = 0;
             for part in &job.parts {
-                let chunks = part.chunks.start.max(job.chunks.start)..part.chunks.end.min(job.chunks.end);
-                let mut offset = part.offset + (start_of(chunks.start) - start_of(part.chunks.start));
+                let chunks =
+                    part.chunks.start.max(job.chunks.start)..part.chunks.end.min(job.chunks.end);
+                let mut offset =
+                    part.offset + (start_of(chunks.start) - start_of(part.chunks.start));
                 let chunks = index.chunks.get(chunks).unwrap_or_default();
                 // Neighbours in the block are written in one go.
                 for group in chunks.chunk_by(|a, b| a.offset + a.len == b.offset) {
@@ -225,9 +232,9 @@ fn read_files(
     thread::scope(|s| {
         let work = || work().inspect_err(|_| failed.store(true, Ordering::Relaxed));
         let workers: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
-        let results = workers.into_iter().map(|worker| {
-            worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        });
+        let results = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
         // Collected first, so that every worker is waited for.
         results.collect::<Vec<_>>().into_iter().collect()
     })
@@ -272,7 +279,8 @@ impl Iterator for Jobs<'_> {
         while !(self.waiting.is_empty() && self.active.is_empty()) {
             let rest = self.index.chunks.get(self.chunk..)?;
             let block = rest.first()?.block;
-            let chunks = self.chunk..self.chunk + rest.iter().take_while(|c| c.block == block).count();
+            let chunks =
+                self.chunk..self.chunk + rest.iter().take_while(|c| c.block == block).count();
             self.chunk = chunks.end;
             while let Some(part) = self.waiting.pop_if(|part| part.chunks.start < chunks.end) {
                 self.active.push(part);

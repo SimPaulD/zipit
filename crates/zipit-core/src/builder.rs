@@ -46,7 +46,11 @@ impl BlockBuilder {
     ///
     /// The outer error comes from `emit` and ends the packing. The inner one means that
     /// this file could not be read; the builder is still good for other files.
-    pub fn add_file(&mut self, mut r: impl Read, emit: Emit) -> Result<io::Result<(u64, Vec<Run>)>> {
+    pub fn add_file(
+        &mut self,
+        mut r: impl Read,
+        emit: Emit,
+    ) -> Result<io::Result<(u64, Vec<Run>)>> {
         // Small files are one chunk, and skipping the chunker saves its 256 KB buffer.
         let mut head = Vec::new();
         if let Err(e) = r.by_ref().take(MIN_CHUNK as u64 + 1).read_to_end(&mut head) {
@@ -140,7 +144,8 @@ mod tests {
             Ok(())
         };
         let mut builder = BlockBuilder::new(block_size);
-        let files = inputs.iter().map(|i| builder.add_file(*i, &mut emit).unwrap().unwrap()).collect();
+        let files =
+            inputs.iter().map(|i| builder.add_file(*i, &mut emit).unwrap().unwrap()).collect();
         let chunks = builder.finish(&mut emit).unwrap();
         Built { blocks, files, chunks }
     }

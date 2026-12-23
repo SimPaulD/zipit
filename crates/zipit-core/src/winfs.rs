@@ -20,10 +20,8 @@ pub const HIDDEN: u32 = 0x2;
 
 /// Physical memory in bytes, or 4 GB if Windows won't say.
 pub fn total_ram() -> u64 {
-    let mut status = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
+    let mut status =
+        MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: `status` is a valid, writable MEMORYSTATUSEX with its length set.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
     if ok != 0 { status.ullTotalPhys } else { 4 << 30 }
@@ -132,7 +130,10 @@ mod tests {
     #[test]
     fn free_space_is_known_even_for_long_folder_names() {
         let dir = tempfile::tempdir().unwrap();
-        let long = dir.path().join("a rather long folder name to go past the limit".repeat(4)).join("b".repeat(200));
+        let long = dir
+            .path()
+            .join("a rather long folder name to go past the limit".repeat(4))
+            .join("b".repeat(200));
         fs::create_dir_all(&long).unwrap();
         for folder in [dir.path(), &long] {
             let free = free_space(folder).unwrap();

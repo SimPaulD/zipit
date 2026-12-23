@@ -465,7 +465,11 @@ impl<'a> Sink<'a> {
         };
         let to = to.replace('/', r"\");
         let temp = self.temp_path(entry, target);
-        if *is_dir { symlink_dir(to, &temp)? } else { symlink_file(to, &temp)? }
+        if *is_dir {
+            symlink_dir(to, &temp)?
+        } else {
+            symlink_file(to, &temp)?
+        }
         self.move_into_place(&temp, target).inspect_err(|_| {
             let _ = if *is_dir { fs::remove_dir(&temp) } else { fs::remove_file(&temp) };
         })
@@ -627,7 +631,13 @@ mod tests {
     use std::path::Path;
 
     fn entry(path: &str, kind: EntryKind) -> Entry {
-        Entry { path: path.into(), kind, modified_ns: 1_000_000_000_000_000_000, readonly: false, hidden: false }
+        Entry {
+            path: path.into(),
+            kind,
+            modified_ns: 1_000_000_000_000_000_000,
+            readonly: false,
+            hidden: false,
+        }
     }
 
     fn file(path: &str, size: u64) -> Entry {
@@ -654,7 +664,8 @@ mod tests {
         let entries =
             [file("../x", 1), file("CON", 1), file("A.txt", 1), file("a.txt", 1), file("ok/b", 1)];
         let sink =
-            Sink::prepare(&dir.path().join("out"), &entries, &all(&entries), Existing::Stop, None).unwrap();
+            Sink::prepare(&dir.path().join("out"), &entries, &all(&entries), Existing::Stop, None)
+                .unwrap();
         let wanted: Vec<_> = (0..5).filter(|&i| sink.wants(i)).collect();
         assert_eq!(wanted, [2, 4]);
         for i in wanted {
@@ -670,7 +681,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let entries = [file("a", 1), file("a/b", 1)];
         let sink =
-            Sink::prepare(&dir.path().join("out"), &entries, &all(&entries), Existing::Stop, None).unwrap();
+            Sink::prepare(&dir.path().join("out"), &entries, &all(&entries), Existing::Stop, None)
+                .unwrap();
         for i in (0..2).filter(|&i| sink.wants(i)) {
             sink.write_at(i, 0, b"1").unwrap();
         }
@@ -683,8 +695,13 @@ mod tests {
         for sizes in [vec![u64::MAX / 4], vec![u64::MAX, u64::MAX]] {
             let entries: Vec<_> =
                 sizes.iter().enumerate().map(|(i, &s)| file(&format!("f{i}"), s)).collect();
-            let sink =
-                Sink::prepare(&dir.path().join("out"), &entries, &all(&entries), Existing::Stop, None);
+            let sink = Sink::prepare(
+                &dir.path().join("out"),
+                &entries,
+                &all(&entries),
+                Existing::Stop,
+                None,
+            );
             assert!(matches!(sink.err(), Some(Error::NotEnoughSpace { .. })));
             assert!(listing(dir.path()).is_empty());
         }
@@ -821,7 +838,8 @@ mod tests {
         let entries = [file("a.exe", 1), file("empty", 0)];
         for (name, mark) in [("marked", Some(mark)), ("plain", None)] {
             let out = dir.path().join(name);
-            let sink = Sink::prepare(&out, &entries, &[0, 1], Existing::Stop, mark.clone()).unwrap();
+            let sink =
+                Sink::prepare(&out, &entries, &[0, 1], Existing::Stop, mark.clone()).unwrap();
             sink.write_at(0, 0, b"1").unwrap();
             sink.finish().unwrap();
             assert_eq!(winfs::read_web_mark(&out.join("a.exe")), mark);
@@ -836,8 +854,12 @@ mod tests {
         let link = |path: &str, target: &str| {
             entry(path, EntryKind::Link { target: target.into(), is_dir: true })
         };
-        let entries =
-            [link("evil", r"C:\Windows"), link("up", ".."), link("real", "other"), file("real/x", 1)];
+        let entries = [
+            link("evil", r"C:\Windows"),
+            link("up", ".."),
+            link("real", "other"),
+            file("real/x", 1),
+        ];
         let sink = Sink::prepare(&out, &entries, &all(&entries), Existing::Stop, None).unwrap();
         sink.write_at(3, 0, b"1").unwrap();
         let skipped = sink.finish().unwrap().skipped;

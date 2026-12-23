@@ -1,7 +1,7 @@
 //! The packing pipeline: one thread reads, many compress, one writes in order.
 
-use std::collections::BTreeMap;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -120,7 +120,8 @@ impl PartFile {
 
     fn rename_to(mut self, out: &Path) -> Result<()> {
         if let Some(path) = &self.0 {
-            fs::rename(path, out).map_err(|source| Error::Io { path: out.to_path_buf(), source })?;
+            fs::rename(path, out)
+                .map_err(|source| Error::Io { path: out.to_path_buf(), source })?;
         }
         self.0 = None;
         Ok(())
