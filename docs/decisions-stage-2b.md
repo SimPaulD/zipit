@@ -34,6 +34,7 @@ What was decided while teaching zipit to open every archive type, beyond the [de
 | Lists of files that would fill the memory are refused | The same as for `.zipit` | None |
 | A size in an archive's list that doesn't fit the data is damage, also if it is too small | The library cut the file without a word | None |
 | The installer writes no app's own entry for a type. It only adds zipit to the list of apps that can open it | It must not take over other apps' files | You choose zipit in Windows' settings |
+| The installer packs both programs in one window of 32 MB | Both contain the same engine, so the second copy costs almost nothing: 4.6 MB instead of 6.1 MB (stage 2a: 3.0 MB) | Installing needs 32 MB of memory for a moment |
 | 27 of libarchive's `.rar` samples are kept, with size and checksum of every file | Nothing but WinRAR can make such files | 125 KB in the project |
 
 ## Known gaps

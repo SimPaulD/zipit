@@ -1,5 +1,9 @@
 ; What Tauri's installer doesn't do by itself. Everything is for the current user only.
 
+; Both programs contain the same engine. With a window of 32 MB, which is larger than both
+; together, the second one costs almost nothing.
+SetCompressorDictSize 32
+
 !define ZIPIT_CLASSES "Software\Classes"
 !define ZIPIT_TYPE "zipit.archive"
 !define ZIPIT_FILES "${ZIPIT_CLASSES}\SystemFileAssociations"
