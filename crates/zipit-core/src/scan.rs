@@ -388,13 +388,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("secret.txt"), "secret").unwrap();
-        // A junction needs no special permission, unlike a symbolic link.
-        let made = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .args([root.join("jump"), outside.clone()])
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        zipit_testkit::junction(&root.join("jump"), &outside);
         let scan = scan(std::slice::from_ref(&root), &[]).unwrap();
         assert_eq!(names(&scan), [""; 0]);
         assert_eq!(scan.skipped.len(), 1);

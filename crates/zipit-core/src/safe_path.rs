@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::winfs;
+
 /// The destination for a stored name, or the reason it is refused.
 pub fn safe_join(dest: &Path, stored: &str) -> Result<PathBuf, &'static str> {
     let mut path = dest.to_path_buf();
@@ -82,15 +84,14 @@ impl NameSet {
     }
 }
 
-/// Windows maps case one character at a time, so letters that grow stay as they are.
+/// Two names are the same to Windows if this is equal for both.
 pub(crate) fn fold_case(name: &str) -> String {
     name.chars()
-        .map(|c| {
-            let mut upper = c.to_uppercase();
-            match (upper.next(), upper.next()) {
-                (Some(u), None) => u,
-                _ => c,
-            }
+        .map(|c| match u16::try_from(c) {
+            _ if c.is_ascii() => c.to_ascii_uppercase(),
+            Ok(letter) => char::from_u32(winfs::upcase(letter).into()).unwrap_or(c),
+            // Windows knows no capitals beyond the first 65,536 characters.
+            Err(_) => c,
         })
         .collect()
 }
@@ -168,6 +169,29 @@ mod tests {
         assert!(!link_stays_inside("link", "/x"));
         assert!(!link_stays_inside("link", r"\\srv\share"));
         assert!(!link_stays_inside("link", ""));
+    }
+
+    /// Asks the drive itself about every letter that has another case.
+    #[test]
+    fn names_collide_exactly_when_windows_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wrong = Vec::new();
+        let mut same = 0;
+        for c in (0x80..=0xFFFF).filter_map(char::from_u32) {
+            for other in [c.to_uppercase().next(), c.to_lowercase().next()] {
+                let Some(other) = other.filter(|&other| other != c) else { continue };
+                let path = dir.path().join(c.to_string());
+                std::fs::write(&path, "").unwrap();
+                let windows = dir.path().join(other.to_string()).exists();
+                std::fs::remove_file(&path).unwrap();
+                same += u32::from(windows);
+                if (fold_case(&c.to_string()) == fold_case(&other.to_string())) != windows {
+                    wrong.push((c, other, windows));
+                }
+            }
+        }
+        assert!(same > 1000, "{same}");
+        assert!(wrong.is_empty(), "{} wrong, like {:?}", wrong.len(), &wrong[..wrong.len().min(5)]);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
+use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
     GetDiskFreeSpaceExW, MoveFileExW, SetFileInformationByHandle,
@@ -17,6 +18,13 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 pub const READONLY: u32 = 0x1;
 pub const HIDDEN: u32 = 0x2;
+
+/// The capital letter that Windows compares names by. Differs from Unicode for a few
+/// hundred letters.
+pub fn upcase(letter: u16) -> u16 {
+    // SAFETY: a plain table lookup.
+    unsafe { RtlUpcaseUnicodeChar(letter) }
+}
 
 /// Physical memory in bytes, or 4 GB if Windows won't say.
 pub fn total_ram() -> u64 {

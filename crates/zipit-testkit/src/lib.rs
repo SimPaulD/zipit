@@ -31,6 +31,17 @@ pub fn set_modified(path: &Path, date: SystemTime) {
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
+/// Makes a folder that leads to another one. Needs no special permission, unlike a
+/// symbolic link.
+pub fn junction(link: &Path, target: &Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([link, target])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
 /// Makes every file writable again, so the folder can be deleted.
 #[allow(clippy::permissions_set_readonly_false)]
 pub fn clear_readonly(root: &Path) {

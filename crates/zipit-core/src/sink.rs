@@ -56,7 +56,7 @@ pub struct Sink<'a> {
     /// The files to write, by entry number.
     targets: Vec<Option<Target>>,
     links: Vec<(usize, Target)>,
-    /// Folders the archive lists itself, so they have a date.
+    /// Folders that get the date the archive has for them.
     dated_folders: Vec<usize>,
     /// Folders made here, parents first.
     created: Vec<PathBuf>,
@@ -102,7 +102,7 @@ impl<'a> Sink<'a> {
         };
         let mut tree = Tree::default();
         let mut items = Vec::new();
-        let mut dated_folders = Vec::new();
+        let mut listed_folders = Vec::new();
         // Links come last, so that nothing is ever written through one.
         let wanted = || wanted.iter().filter_map(|&i| Some((i, entries.get(i)?)));
         let is_link = |entry: &Entry| matches!(entry.kind, EntryKind::Link { .. });
@@ -111,21 +111,20 @@ impl<'a> Sink<'a> {
         for (i, entry) in ordered {
             let added = safe_join(dest, &entry.path).and_then(|path| match &entry.kind {
                 EntryKind::Dir => {
-                    tree.add_folder(&entry.path)?;
-                    dated_folders.push(i);
+                    listed_folders.push((i, tree.add_folder(&entry.path)?));
                     Ok(())
                 }
                 EntryKind::Link { target, .. } if !link_stays_inside(&entry.path, target) => {
                     Err("the link points outside the folder")
                 }
                 EntryKind::Link { .. } => {
-                    tree.add_item(&entry.path)?;
-                    items.push((i, path, 0));
+                    let folder = tree.add_item(&entry.path)?;
+                    items.push((i, folder, path, 0));
                     Ok(())
                 }
                 EntryKind::File { size, .. } => {
-                    tree.add_item(&entry.path)?;
-                    items.push((i, path, *size));
+                    let folder = tree.add_item(&entry.path)?;
+                    items.push((i, folder, path, *size));
                     Ok(())
                 }
             });
@@ -137,12 +136,25 @@ impl<'a> Sink<'a> {
             }
         }
 
+        if !is_new {
+            let blocked = tree.behind_links(dest);
+            let is_blocked = |folder: u32| blocked.get(folder as usize) == Some(&true);
+            let mut open_to_all = |i: usize, folder: u32| {
+                if is_blocked(folder) {
+                    skip(&entries[i].path, "a link in the destination is in the way");
+                }
+                !is_blocked(folder)
+            };
+            listed_folders.retain(|&(i, folder)| open_to_all(i, folder));
+            items.retain(|&(i, folder, ..)| open_to_all(i, folder));
+        }
+
         // (is a folder, size) of whatever is at each path now.
         let mut found: Vec<Option<(bool, u64)>> = vec![None; items.len()];
         if !is_new {
             found = items
                 .par_iter()
-                .map(|(_, path, _)| path.symlink_metadata().ok().map(|m| (m.is_dir(), m.len())))
+                .map(|(_, _, path, _)| path.symlink_metadata().ok().map(|m| (m.is_dir(), m.len())))
                 .collect();
         }
         if !is_new && existing == Existing::Stop {
@@ -150,7 +162,7 @@ impl<'a> Sink<'a> {
             let blocked = folders.filter(|path| path.exists() && !path.is_dir());
             let taken = items.iter().zip(&found).filter(|(_, found)| found.is_some());
             let mut conflicts: Vec<_> =
-                taken.map(|((_, path, _), _)| path.clone()).chain(blocked).collect();
+                taken.map(|((_, _, path, _), _)| path.clone()).chain(blocked).collect();
             if !conflicts.is_empty() {
                 conflicts.sort();
                 return Err(Error::WouldOverwrite(conflicts));
@@ -161,7 +173,7 @@ impl<'a> Sink<'a> {
         let mut links = Vec::new();
         let mut kept_existing = 0;
         let (mut needed, mut freed) = (0u64, 0u64);
-        for ((i, path, size), found) in items.into_iter().zip(found) {
+        for ((i, _, path, size), found) in items.into_iter().zip(found) {
             match found {
                 Some(_) if existing == Existing::Skip => {
                     kept_existing += 1;
@@ -198,7 +210,7 @@ impl<'a> Sink<'a> {
             web_mark,
             targets,
             links,
-            dated_folders,
+            dated_folders: Vec::new(),
             created: Vec::new(),
             kept_existing,
             skipped: Mutex::new(skipped),
@@ -207,7 +219,9 @@ impl<'a> Sink<'a> {
         if is_new {
             sink.create_new_root().map_err(io_error)?;
         }
-        sink.create_folders(&tree);
+        let changeable = sink.create_folders(&tree, existing);
+        listed_folders.retain(|&(_, folder)| changeable.get(folder as usize) == Some(&true));
+        sink.dated_folders = listed_folders.into_iter().map(|(i, _)| i).collect();
         Ok(sink)
     }
 
@@ -296,10 +310,11 @@ impl<'a> Sink<'a> {
         for (i, target) in self.targets.iter().enumerate() {
             let Some(target) = target else { continue };
             if target.size == 0 {
-                let created = self
-                    .create_file(i, target, 0)
-                    .and_then(|file| self.complete(i, target, &Arc::new(file)));
-                *lock(&target.state) = State::Done;
+                let created = self.create_file(i, target, 0).and_then(|file| {
+                    // Only now is there a file to remove if something goes wrong.
+                    *lock(&target.state) = State::Done;
+                    self.complete(i, target, &Arc::new(file))
+                });
                 if let Err(e) = created {
                     self.failed(i, e)?;
                 }
@@ -392,15 +407,23 @@ impl<'a> Sink<'a> {
         Ok(())
     }
 
-    fn create_folders(&mut self, tree: &Tree) {
+    /// Returns, by folder number, whose dates may be changed: new folders, and with
+    /// [`Existing::Overwrite`] also those that were there.
+    fn create_folders(&mut self, tree: &Tree, existing: Existing) -> Vec<bool> {
+        let mut changeable = vec![false; tree.folders.len() + 1];
         for at in 0..tree.folders.len() {
             let path = tree.path(&self.root, at);
             let problem = match fs::create_dir(&path) {
                 Ok(()) => {
                     self.created.push(path);
+                    changeable[at + 1] = true;
                     continue;
                 }
-                Err(_) if path.is_dir() => continue,
+                // Also true for links, which are reported already.
+                Err(_) if path.is_dir() => {
+                    changeable[at + 1] = existing == Existing::Overwrite;
+                    continue;
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     "a file with this name is in the way".to_owned()
                 }
@@ -409,6 +432,7 @@ impl<'a> Sink<'a> {
             let name = tree.path(Path::new(""), at);
             lock(&self.skipped).push(Skipped { path: name, reason: problem });
         }
+        changeable
     }
 
     /// The name a file has until it is complete.
@@ -532,7 +556,8 @@ impl Tree {
         Ok(at)
     }
 
-    fn add_item(&mut self, path: &str) -> std::result::Result<(), &'static str> {
+    /// Returns the number of the folder it goes into.
+    fn add_item(&mut self, path: &str) -> std::result::Result<u32, &'static str> {
         let (at, name) = match path.rsplit_once('/') {
             Some((folder, name)) => (self.add_folder(folder)?, name),
             None => (TOP, path),
@@ -541,9 +566,19 @@ impl Tree {
             Slot::Occupied(_) => Err("another item already has this name"),
             Slot::Vacant(slot) => {
                 slot.insert(None);
-                Ok(())
+                Ok(at)
             }
         }
+    }
+
+    /// Finds, by folder number, the folders that are links in `root`, or behind one.
+    /// They could lead anywhere, so nothing may be written there.
+    fn behind_links(&self, root: &Path) -> Vec<bool> {
+        let mut blocked = vec![false; self.folders.len() + 1];
+        for (at, (parent, _)) in self.folders.iter().enumerate() {
+            blocked[at + 1] = blocked[*parent as usize] || self.path(root, at).is_symlink();
+        }
+        blocked
     }
 
     /// The path of the folder at `index` in `folders`.
@@ -628,6 +663,7 @@ mod tests {
     use crate::format::{Entry, EntryKind};
     use crate::winfs;
     use std::fs;
+    use std::os::windows::fs::MetadataExt;
     use std::path::Path;
 
     fn entry(path: &str, kind: EntryKind) -> Entry {
@@ -735,6 +771,70 @@ mod tests {
         names.sort();
         assert_eq!(names, ["failed", "part"]);
         assert_eq!(listing(&out), ["empty", "whole"]);
+    }
+
+    #[test]
+    fn an_empty_file_that_cannot_be_created_harms_no_other_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = [file("empty", 0)];
+        let sink =
+            Sink::prepare(&dir.path().join("out"), &entries, &[0], Existing::Stop, None).unwrap();
+        // Two names can mean the same file, for example a short name like LONGNA~1.TXT.
+        fs::write(sink.root.join("empty"), "another file").unwrap();
+        let report = sink.finish().unwrap();
+        assert_eq!((report.files, report.skipped.len()), (0, 1));
+        assert_eq!(fs::read(dir.path().join("out/empty")).unwrap(), b"another file");
+    }
+
+    #[test]
+    fn folders_and_files_that_were_there_keep_their_dates_and_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, note) = (dir.path().join("folder"), dir.path().join("note"));
+        fs::create_dir(&folder).unwrap();
+        fs::write(&note, "mine").unwrap();
+        let state = |path: &Path| {
+            let meta = fs::metadata(path).unwrap();
+            (meta.modified().unwrap(), meta.file_attributes())
+        };
+        let before = (state(&folder), state(&note));
+        let mut entries = ["folder", "note", "new"].map(|name| entry(name, EntryKind::Dir));
+        entries.iter_mut().for_each(|e| e.hidden = true);
+        for (existing, kept) in [(Existing::Skip, true), (Existing::Overwrite, false)] {
+            let sink = Sink::prepare(dir.path(), &entries, &[0, 1, 2], existing, None).unwrap();
+            sink.finish().unwrap();
+            assert_eq!(state(&folder) == before.0, kept, "{existing:?}");
+            assert_eq!(state(&note), before.1, "{existing:?}");
+        }
+        let (date, flags) = state(&dir.path().join("new"));
+        assert_eq!(date, std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+        assert_ne!(flags & winfs::HIDDEN, 0);
+    }
+
+    #[test]
+    fn nothing_is_written_through_a_link_that_was_there() {
+        for existing in [Existing::Stop, Existing::Skip, Existing::Overwrite] {
+            let dir = tempfile::tempdir().unwrap();
+            let (out, elsewhere) = (dir.path().join("out"), dir.path().join("elsewhere"));
+            fs::create_dir(&out).unwrap();
+            fs::create_dir_all(elsewhere.join("sub")).unwrap();
+            fs::write(elsewhere.join("a"), "mine").unwrap();
+            zipit_testkit::junction(&out.join("jump"), &elsewhere);
+            let entries = [
+                entry("jump", EntryKind::Dir),
+                file("jump/a", 1),
+                file("jump/sub/b", 1),
+                file("jump/empty", 0),
+                file("c", 1),
+            ];
+            let sink = Sink::prepare(&out, &entries, &all(&entries), existing, None).unwrap();
+            for i in [1, 2, 4].into_iter().filter(|&i| sink.wants(i)) {
+                sink.write_at(i, 0, b"1").unwrap();
+            }
+            let report = sink.finish().unwrap();
+            assert_eq!((report.files, report.skipped.len()), (1, 4), "{:?}", report.skipped);
+            assert_eq!(listing(&elsewhere), ["a", "sub"]);
+            assert_eq!(fs::read(elsewhere.join("a")).unwrap(), b"mine");
+        }
     }
 
     #[test]

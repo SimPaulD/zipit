@@ -19,6 +19,7 @@ serde.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
 windows-sys = { workspace = true, features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_SystemInformation",

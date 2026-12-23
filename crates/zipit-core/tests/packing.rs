@@ -52,6 +52,20 @@ fn does_not_pack_itself() {
 }
 
 #[test]
+fn names_that_only_look_alike_are_both_packed() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for name in ["k\u{131}\u{15f}.txt", "ki\u{15f}.txt", "yedeki.zipit"] {
+        fs::write(src.join(name), name).unwrap();
+    }
+    // Differs from `yedeki.zipit` only by the Turkish i without a dot.
+    let out = src.join("yedek\u{131}.zipit");
+    pack_to(&src, &out, Mode::Fast);
+    assert_eq!(index_of(&out).entries.len(), 3);
+}
+
+#[test]
 fn a_locked_file_is_skipped_and_listed() {
     let dir = tempfile::tempdir().unwrap();
     let (src, out) = (dir.path().join("src"), dir.path().join("a.zipit"));
