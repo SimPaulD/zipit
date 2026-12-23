@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zipit window mockup</title>
+<style>
+/* Every theme is these eight values and nothing else. */
+[data-theme="light"]    { --bg:#fafafa; --surface:#ffffff; --line:#e2e2e6; --text:#18181b; --muted:#65656e; --accent:#2f5bea; --on-accent:#ffffff; --hover:#f0f0f3; }
+[data-theme="dark"]     { --bg:#1b1c1f; --surface:#232529; --line:#373a41; --text:#ecedef; --muted:#a0a3ac; --accent:#8aa6ff; --on-accent:#10131c; --hover:#2b2e33; }
+[data-theme="midnight"] { --bg:#000000; --surface:#0d0d0f; --line:#29292d; --text:#f2f2f3; --muted:#94949c; --accent:#f2f2f3; --on-accent:#000000; --hover:#18181b; }
+[data-theme="sand"]     { --bg:#f1ebdf; --surface:#faf6ee; --line:#d9cfbc; --text:#2e2920; --muted:#6b604e; --accent:#7a4e17; --on-accent:#ffffff; --hover:#e8e0d0; }
+[data-theme="pine"]     { --bg:#12201b; --surface:#192b24; --line:#2e463c; --text:#e4efe9; --muted:#97b0a4; --accent:#6fd3a2; --on-accent:#0b1813; --hover:#20352c; }
+
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+body { min-height: 100vh; display: flex; flex-direction: column; align-items: center; gap: 20px; padding: 28px 16px;
+       background: #8b8e95; font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Outside the app: controls for reviewing the mockup */
+.review { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; padding: 4px; border-radius: 8px; background: #2a2c31; color: #e9eaec; }
+.review button { padding: 5px 12px; border-radius: 5px; }
+.review button[aria-pressed="true"] { background: #e9eaec; color: #1b1c1f; }
+.note { color: #16171a; font-size: 13px; text-align: center; }
+
+/* The window */
+.window { position: relative; width: min(720px, 100%); height: 500px; display: flex; flex-direction: column; overflow: hidden;
+          border-radius: 9px; background: var(--bg); color: var(--text); box-shadow: 0 18px 50px rgba(0,0,0,.35); }
+.bar { height: 40px; flex: none; display: flex; align-items: center; padding-left: 16px; }
+.bar .name { font-weight: 600; flex: 1; }
+.bar button { height: 40px; min-width: 44px; display: grid; place-items: center; color: var(--muted); }
+.bar button:hover { background: var(--hover); color: var(--text); }
+.bar svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.3; }
+.screen { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 16px 40px 32px; }
+
+h1 { font: 600 26px/1.25 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; letter-spacing: -.01em; }
+.muted { color: var(--muted); }
+.num { font-variant-numeric: tabular-nums; }
+.primary { padding: 9px 24px; border-radius: 6px; background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.primary:hover { filter: brightness(1.08); }
+.quiet { padding: 9px 14px; border-radius: 6px; color: var(--muted); }
+.quiet:hover { background: var(--hover); color: var(--text); }
+.link { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; padding: 0; }
+.foot { margin-top: auto; display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+
+/* Home */
+.drop { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center;
+        border: 1.5px dashed color-mix(in srgb, var(--muted) 65%, var(--bg)); border-radius: 8px; transition: border-color .15s, background .15s; }
+.drop:hover { border-color: var(--accent); background: var(--surface); }
+
+/* Pack */
+.modes { display: grid; grid-template-columns: repeat(3, 1fr); margin-top: 28px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--surface); }
+.modes button { padding: 14px 16px; text-align: left; }
+.modes button + button { border-left: 1px solid var(--line); }
+.modes button:hover { background: var(--hover); }
+.modes b { display: block; font-weight: 600; }
+.modes span { color: var(--muted); font-size: 13px; }
+.modes button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+.modes button[aria-pressed="true"] span { color: inherit; }
+.modes button:focus-visible { outline-offset: -4px; }
+.modes button[aria-pressed="true"]:focus-visible { outline-color: var(--on-accent); }
+.dest { display: flex; align-items: center; gap: 12px; margin-top: 20px; }
+.dest .path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The squeeze bar: full width = original size, solid = packed size, tint = read so far */
+.squeeze { position: relative; height: 28px; margin: 24px 0 12px; border-radius: 6px; overflow: hidden; background: var(--surface); border: 1px solid var(--line); }
+.squeeze i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--accent); }
+.squeeze .read { opacity: .28; }
+.row { display: flex; justify-content: space-between; gap: 16px; }
+.big { font: 600 44px/1.1 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; letter-spacing: -.02em; }
+
+/* Archive */
+.files { flex: 1; min-height: 0; overflow: auto; margin: 18px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.files table { width: 100%; border-collapse: collapse; }
+.files td { padding: 7px 4px; border-bottom: 1px solid var(--line); }
+.files tr:last-child td { border-bottom: 0; }
+.files td + td { text-align: right; color: var(--muted); width: 110px; }
+.files tr:hover td { background: var(--hover); }
+
+/* Themes */
+.themes { position: absolute; top: 44px; right: 96px; z-index: 2; width: 190px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+.themes button { width: 100%; display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 5px; text-align: left; }
+.themes button:hover { background: var(--hover); }
+.themes button[aria-pressed="true"] { font-weight: 600; }
+.themes button[aria-pressed="true"]::after { content: "✓"; margin-left: auto; }
+.themes hr { border: 0; border-top: 1px solid var(--line); margin: 6px 4px; }
+.ask { display: flex; align-items: center; gap: 8px; margin-top: 16px; }
+.ask p { flex: 1; }
+.themes i { width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--line); background: linear-gradient(90deg, var(--bg) 50%, var(--accent) 50%); }
+@media (max-width: 560px) { .screen { padding: 12px 20px 20px; } .modes span { display: none; } .big { font-size: 34px; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="review" role="group" aria-label="Mockup screens">
+  <button data-go="home">Start</button><button data-go="pack">Pack</button><button data-go="work">Working</button><button data-go="done">Done</button><button data-go="open">Open archive</button>
+</div>
+
+<main class="window" aria-label="zipit">
+  <div class="bar">
+    <span class="name">zipit</span>
+    <button id="themeBtn" aria-label="Settings" aria-expanded="false"><svg viewBox="0 0 14 14"><path d="M1 4h6M11 4h2M1 10h2M7 10h6"/><circle cx="9" cy="4" r="1.8"/><circle cx="5" cy="10" r="1.8"/></svg></button>
+    <button aria-label="Minimize"><svg viewBox="0 0 14 14"><path d="M2 7h10"/></svg></button>
+    <button aria-label="Close"><svg viewBox="0 0 14 14"><path d="M2.5 2.5l9 9M11.5 2.5l-9 9"/></svg></button>
+  </div>
+  <div class="themes" id="themes" hidden></div>
+
+  <section class="screen" data-screen="home">
+    <button class="drop" data-go="pack"><h1>Drop files or a folder</h1><span class="muted">Drop an archive to open it, or click to browse</span></button>
+    <div class="ask" id="ask"><p>Open all your archives with zipit?</p><button class="quiet" data-ask>Not now</button><button class="link" data-ask>Choose in Windows settings</button></div>
+  </section>
+
+  <section class="screen" data-screen="pack" hidden>
+    <h1>MyGame</h1><p class="muted num">48.2 GB in 12,418 files</p>
+    <div class="modes" role="group" aria-label="Mode">
+      <button aria-pressed="false"><b>Fast</b><span>Done soonest</span></button>
+      <button aria-pressed="true"><b>Balanced</b><span>Small, opens fast</span></button>
+      <button aria-pressed="false"><b>Max</b><span>Smallest, takes longer</span></button>
+    </div>
+    <div class="dest"><span class="muted">Save to</span><span class="path">D:\Archives\MyGame.zipit</span><button class="link">Change</button></div>
+    <div class="foot"><button class="quiet" data-go="home">Cancel</button><button class="primary" data-go="work">Pack</button></div>
+  </section>
+
+  <section class="screen" data-screen="work" hidden>
+    <h1>Packing MyGame</h1>
+    <div class="squeeze" role="progressbar" aria-label="Packing" aria-valuemin="0" aria-valuemax="100"><i class="read"></i><i class="packed"></i></div>
+    <div class="row num"><span id="pct">0%</span><span class="muted" id="left"></span></div>
+    <p class="muted num" style="margin-top:18px" id="sofar"></p>
+    <div class="foot"><button class="quiet" data-go="home">Cancel</button></div>
+  </section>
+
+  <section class="screen" data-screen="done" hidden>
+    <p class="big num">31.8 GB</p><p class="muted num">was 48.2 GB, now 34% smaller</p>
+    <div class="squeeze" aria-hidden="true"><i class="packed" style="width:66%"></i></div>
+    <p class="muted">Checked: every file can be restored exactly.</p>
+    <div class="foot"><button class="quiet" data-go="home">Pack something else</button><button class="primary">Show in folder</button></div>
+  </section>
+
+  <section class="screen" data-screen="open" hidden>
+    <h1>MyGame.zipit</h1><p class="muted num">12,418 files, 48.2 GB when extracted</p>
+    <div class="files" tabindex="0" aria-label="Files"><table class="num">
+      <tr><td>Audio</td><td>6.1 GB</td></tr><tr><td>Levels</td><td>14.7 GB</td></tr><tr><td>Textures</td><td>27.1 GB</td></tr>
+      <tr><td>Game.exe</td><td>182 MB</td></tr><tr><td>Engine.dll</td><td>64 MB</td></tr><tr><td>settings.json</td><td>4 KB</td></tr><tr><td>readme.txt</td><td>2 KB</td></tr>
+    </table></div>
+    <div class="dest" style="margin:0"><span class="muted">Extract to</span><span class="path">D:\Games\MyGame</span><button class="link">Change</button><button class="primary">Extract all</button></div>
+  </section>
+</main>
+<p class="note">Mockup only. The sizes and speeds are made-up samples, not measurements.</p>
+
+<script>
+const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const themes = [["system","Match Windows"],["light","Light"],["dark","Dark"],["midnight","Midnight"],["sand","Sand"],["pine","Pine"]];
+const systemDark = matchMedia("(prefers-color-scheme: dark)");
+let picked = "system", timer;
+const resolve = id => id === "system" ? (systemDark.matches ? "dark" : "light") : id;
+function theme(id) {
+  picked = id; document.documentElement.dataset.theme = resolve(id);
+  $("#themes").innerHTML = themes.map(([k, n]) => `<button data-pick="${k}" aria-pressed="${k === id}"><i data-theme="${resolve(k)}"></i>${n}</button>`).join("") + `<hr><button data-ask>Make default app</button>`;
+}
+systemDark.addEventListener("change", () => theme(picked));
+function menu(open) { $("#themes").hidden = !open; $("#themeBtn").setAttribute("aria-expanded", open); }
+function paint(p) {
+  const s = $('[data-screen="work"]');
+  $(".read", s).style.width = p + "%"; $(".packed", s).style.width = p * .66 + "%";
+  $(".squeeze", s).setAttribute("aria-valuenow", Math.round(p));
+  $("#pct").textContent = Math.round(p) + "%";
+  $("#left").textContent = p < 97 ? "About " + Math.max(1, Math.round((100 - p) / 8)) + " min left" : "Checking the archive";
+  $("#sofar").textContent = (48.2 * p / 100).toFixed(1) + " GB packed into " + (31.8 * p / 100).toFixed(1) + " GB";
+}
+function go(name) {
+  clearInterval(timer); menu(false);
+  $$("[data-screen]").forEach(s => s.hidden = s.dataset.screen !== name);
+  $$(".review button").forEach(b => b.setAttribute("aria-pressed", b.dataset.go === name));
+  if (name === "work") { let p = 0; paint(0); timer = setInterval(() => { p += .8; if (p >= 100) go("done"); else paint(p); }, 50); }
+}
+document.addEventListener("click", e => {
+  const pick = e.target.closest("[data-pick]"), to = e.target.closest("[data-go]"), mode = e.target.closest(".modes button");
+  if (e.target.closest("[data-ask]")) { $("#ask").hidden = true; menu(false); }
+  else if (pick) { theme(pick.dataset.pick); menu(false); $("#themeBtn").focus(); }
+  else if (e.target.closest("#themeBtn")) menu($("#themes").hidden);
+  else if (to) go(to.dataset.go);
+  else { menu(false); if (mode) $$(".modes button").forEach(b => b.setAttribute("aria-pressed", b === mode)); }
+});
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("#themes").hidden) { menu(false); $("#themeBtn").focus(); } });
+theme("system"); go("home");
+</script>
+</body>
+</html>

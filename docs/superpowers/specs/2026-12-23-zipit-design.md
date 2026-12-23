@@ -1,0 +1,214 @@
+# zipit design
+
+Date: 2026-12-23. Status: approved in conversation, on condition that zipit is a desktop app that can be the default app for archives. That is included below.
+Window mockup: [2026-12-23-zipit-mockup.html](2026-12-23-zipit-mockup.html)
+
+Lines marked **(call)** are decisions made for you. Change any you disagree with.
+
+## What it is and why
+
+zipit is a Windows desktop app that packs and extracts files. You install it like any other program, and it can be the default app for every common archive type. It combines the strengths of several compression methods by choosing the right one for each piece of data. It is tuned first for game files and huge folders, and it has a simple, modern, minimalist window with themes.
+
+It exists because today's tools are each good at one thing: some extract fast, some compress small, some find duplicates. zipit should be the one you reach for because it does all three well.
+
+## Goals
+
+1. **Fast extraction at a good size.** See the targets below.
+2. **Exact restoration.** Every extracted file matches the original, byte for byte.
+3. **A window anyone understands at first sight.** One main action per screen.
+4. **Good enough to be the default.** Double-clicking any common archive opens it in zipit and just works.
+5. **Proof.** Speed and size claims come from repeatable benchmarks.
+
+### Targets
+
+The comparison is NanaZip, the 7-Zip-based app already on this PC.
+
+| Mode | Target |
+|---|---|
+| Fast | Packs at least 5x faster than NanaZip's normal level |
+| Balanced | Extracts at least 3x faster than NanaZip's normal level, at most 5% larger |
+| Max | Smaller than NanaZip's highest level, and extracts at least as fast |
+| Opening `.zip` files | Extracts at least as fast as NanaZip |
+
+These are starting goals, not promises. The first benchmark may show that the SSD limits both tools, or that NanaZip already extracts on many cores, and either would narrow the lead. If so, we look at the numbers together and adjust. Max is judged after stage 3, when its special methods exist.
+
+### What would make this a failure
+
+- One corrupted or lost file, however fast the app is.
+- A window full of settings.
+- Claims the benchmarks don't support.
+
+## Not in the first version
+
+- **Creating password-protected archives (call).** Doing encryption well is a project of its own. The format leaves room for it. *Opening* password-protected `.zip`, `.7z` and `.rar` files is included.
+- Creating `.rar` files, which its licence doesn't allow.
+- Creating `.zip` or `.7z` files, changing an existing archive, or splitting one into parts.
+- A new compression algorithm, AI restoration, or games that start before extraction finishes.
+- macOS and Linux.
+
+**A known limit:** many modern games ship with assets that are already compressed. Those shrink very little in any tool. The gains come from uncompressed assets, duplicates and repeated builds.
+
+## Approaches considered
+
+**Language: Rust.** Approved in conversation.
+
+| Option | For | Against |
+|---|---|---|
+| **Rust** | About as fast as C++, memory-safe, easy to use every core, has all the libraries we need | Must be installed |
+| C++ | Same speed, most libraries | Memory bugs, which are dangerous when opening untrusted archives |
+| C# | Already installed, quick to write | Slower core code, larger app |
+
+**Archive format: our own (call).** Putting newer methods inside `.7z` or `.zip` would lose duplicate finding across files, and most apps still couldn't open the result.
+
+**Window: Tauri 2 (call).** The engine stays in Rust and the window is plain HTML and CSS, which makes a clean look and themes easy. It uses the browser component already in Windows 11, so the app stays small. A fully native Windows toolkit would start a little faster but make custom themes harder.
+
+## How packing works
+
+1. **Scan** the folder and list files, sizes and dates.
+2. **Recognise** each file by its contents, not its extension.
+3. **Find duplicates.** Files are cut into chunks averaging 64 KB, at points decided by the content (FastCDC). Each chunk is identified by a BLAKE3 hash, and repeated chunks are stored once.
+4. **Group** similar data together into independent blocks.
+5. **Choose a method** per block. A quick sample detects data that won't shrink, and that is stored as is.
+6. **Compress** blocks on all cores.
+7. **Check** each block by decompressing it and comparing it with the original before writing it. If a special method fails the check, that data falls back to plain zstd.
+8. **Write** to a temporary name, then rename when complete. A cancelled or failed run removes its own unfinished archive. Original files are never changed or deleted.
+
+| | Fast | Balanced (default) | Max |
+|---|---|---|---|
+| Method | zstd, low level | zstd, high level | zstd or LZMA2, whichever suits the block |
+| Block size | 4 MB | 16 MB | 64 MB |
+| Duplicate finding | Yes | Yes | Yes |
+| Filters for EXE, audio, textures | No | Yes | Yes |
+| JPEG and zip-style recompression | No | No | Yes |
+
+Exact levels and block sizes are tuned by benchmark. In Max, zstd wins ties within 2% because it extracts faster.
+
+**Memory (call):** zipit uses at most half of the PC's RAM. When large blocks would exceed that, it runs fewer at once.
+
+## How extracting works
+
+- Work goes **block by block**: each block is decompressed once and its chunks are written to every file that needs them. All cores work at the same time.
+- Extracting a single file reads only the blocks it uses.
+- Free disk space is checked first, and file space is reserved up front.
+- A new destination folder is filled under a temporary name on the same drive, then renamed once everything is checked. Nothing is copied twice.
+- When extracting into an existing folder, unfinished files are removed on cancel or error, and finished ones stay.
+- **Existing files are never overwritten silently.** The window asks. The command line stops unless told to overwrite or skip.
+
+## The `.zipit` file
+
+- **Header:** a signature and format version.
+- **Blocks:** each records the method and filters used, its sizes and a checksum of the original data.
+- **Index at the end:** folders, files, dates, attributes, and which chunks make up each file. It is compressed and has its own checksum.
+
+Methods are numbered, so later versions can add new ones. An older app that meets an unknown method says the archive needs a newer zipit. A damaged block affects only the files that use it; the rest can still be extracted.
+
+**Kept:** names in any language, empty folders, modified dates, read-only and hidden flags, and symbolic links as links. **Not kept (call):** Windows permissions and alternate data streams.
+
+## Safety
+
+Archives from the internet are untrusted. zipit must:
+
+- write every extracted file through its own single, checked code path, whatever the archive type; format libraries only supply the data and never write files themselves
+- keep Windows' "downloaded from the internet" mark: if the archive has it, the extracted files get it too, so Windows' own protections still work
+- never write outside the chosen folder, including through `..`, absolute paths, links or alternate data streams
+- refuse names Windows treats specially, such as `CON`
+- never write more data than the index declares, and show the total before extracting
+- report damaged archives with a clear message and never crash
+- support paths longer than 260 characters
+- report a link as skipped if it points outside the chosen folder or Windows doesn't allow creating it
+
+If a file can't be read while packing, zipit continues, lists what it skipped, and never shows the result as fully successful.
+
+## The window
+
+Five screens, all in the mockup: **Start** (drop files), **Pack** (choose a mode), **Working**, **Done** and **Open archive**.
+
+Rules:
+
+- One main button per screen. No toolbars or tabs. One small settings menu holds the themes and the default-app option.
+- Three modes in plain words. Technical settings exist only on the command line.
+- The one distinctive element is the **squeeze bar**. Its full width is the original size, and the solid part is how small the data has become. It shows progress while packing and the saving when done.
+- Extraction uses the same Working and Done screens with a plain progress bar.
+- Dropping an archive opens it. Dropping anything else starts packing.
+- Closing the window during work asks first.
+- Everything works by keyboard and has names for screen readers.
+
+**Themes:** Match Windows (default), Light, Dark, Midnight, Sand and Pine. A theme is eight colours and nothing else, so adding one is easy. Text must keep a contrast of at least 4.5 to 1. The choice is remembered.
+
+## Archives it opens
+
+| Type | Notes |
+|---|---|
+| `.zipit` | Our own format, all features |
+| `.zip` | Files are independent, so extraction uses all cores |
+| `.7z` | Including password-protected |
+| `.rar` | Old and new versions, including password-protected |
+| `.tar`, `.gz`, `.tgz`, `.bz2`, `.xz`, `.zst` | Including combinations such as `.tar.gz` |
+
+All of them use the same screens. If a password is needed, the Open archive screen asks for it in place and says so if it's wrong. Passwords are never saved. Archives split into several parts open from the first part where the library supports it; otherwise zipit says plainly that it can't.
+
+**RAR library:** first choice is `rars`, which is pure Rust and memory-safe. It is young, so stage 2 tests it on real archives first. The fallback is the official UnRAR code, version 7.13 or later. The popular `unrar` library is ruled out as it stands: it bundles version 7.1, from before the fix for CVE-2025-8088, a flaw attackers have used.
+
+## The command line
+
+```
+zipit pack <files or folders> [-o out.zipit] [--mode fast|balanced|max] [--overwrite]
+zipit extract <archive> [-o folder] [--only <path>] [--overwrite | --skip-existing]
+zipit list <archive>
+zipit test <archive>
+```
+
+**Default names (call):** an archive is saved next to the first item packed and named after it. An archive extracts into a new folder next to it with the same name. If that name is taken, the rule about never overwriting silently applies.
+
+It returns a non-zero code if anything failed or was skipped.
+
+## Windows integration
+
+- **A normal desktop program:** Start menu entry, optional desktop shortcut, own icon for archive files, and a clean uninstall.
+- **Default app:** the installer registers zipit for every type in the table above. Windows doesn't let an app make itself the default, so zipit asks once on the Start screen, then opens Windows' settings on zipit's own page, where you confirm. The option stays in the settings menu, and zipit never asks again.
+- **Double-click:** opens the archive on the Open archive screen with the destination already filled in, so pressing Enter extracts it. A second double-click opens a second window.
+- **Right-click menu:** "Pack with zipit", "Extract here" and "Extract to folder". On Windows 11 these appear under **Show more options**. The top-level menu requires a digitally signed package, which needs a signing certificate, so that comes later.
+- **Self-extracting `.exe`:** for people without zipit. Windows can't run an `.exe` over 4 GB, so larger archives become a small `.exe` next to the `.zipit` file.
+- **Installer:** for the current user, no administrator rights. Until the app is signed, Windows may show an "unknown publisher" warning.
+
+## Building blocks
+
+All permissively licensed and checked on 2026-12-23.
+
+| Need | Library | Licence |
+|---|---|---|
+| zstd | `zstd` | BSD-3-Clause |
+| LZMA2 | `lzma-rust2` | Apache-2.0 |
+| JPEG recompression | `lepton_jpeg` (Microsoft) | Apache-2.0 |
+| Zip-style recompression | `preflate-rs` (Microsoft) | Apache-2.0 |
+| Chunking, hashing | `fastcdc`, `blake3` | MIT, CC0 or Apache-2.0 |
+| Opening `.zip`, `.7z`, `.rar` | `zip`, `sevenz-rust2`, `rars` | MIT, Apache-2.0, Apache-2.0 |
+| Opening `.tar`, `.gz`, `.bz2` | `tar`, `flate2`, `bzip2` | MIT or Apache-2.0 |
+| Window | `tauri` 2, latest stable (3 is still alpha) | Apache-2.0 or MIT |
+
+**To install, only after your OK:** Rust, and the "Desktop development with C++" part of the Visual Studio already on this PC.
+
+## Testing and benchmarks
+
+- **Round trips:** pack, extract and compare every byte, across random data, empty files, huge files, odd names and thousands of tiny files.
+- **Damage:** cut, flipped and hostile archives must give an error, not a crash or a stray file. The archive reader is also fuzz tested.
+- **Other formats:** archives made by other programs, including old ones, non-English names and passwords, must extract to the same bytes as NanaZip gives.
+- **Format:** sample archives from each version are kept, and newer versions must still open them.
+- **Benchmarks:** a separate tool runs zipit and NanaZip on the same folders and reports packing time, extraction time and size. It uses the median of three runs and checks the output each time. Test sets are a game folder, two versions of the same build, photos, and a folder of many small files. You choose the folders. They are only read, and nothing leaves this PC.
+
+**A technique stays only if it earns its place:** at least 1% smaller on the files it targets, without missing the mode's extraction target.
+
+## Build order
+
+This is several projects in a row. Each stage ends with something that works and gets its own plan.
+
+1. **Engine and command line:** put the project under git **(call)**, then format, duplicate finding, zstd, LZMA2, all three modes, safety, and the first benchmark against NanaZip.
+2. **Desktop app:** the five screens, themes, every archive type above, installer, default app, double-click and right-click menu. After this stage zipit can replace your current extractor.
+3. **Special methods:** filters for EXE, audio and textures, then JPEG and zip-style recompression.
+4. **Extras:** self-extracting archives, and the top-level Windows 11 menu if you decide to get a signing certificate.
+
+The desktop app comes before the special methods **(call)** so there is a usable app sooner. The format supports adding methods later.
+
+## Left to the builder
+
+Code structure, exact index layout, compression levels, chunk size limits, the sampling rule for data that won't shrink, and thread scheduling, as long as the rules above hold.
