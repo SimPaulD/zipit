@@ -1,0 +1,134 @@
+//! What is picked in the list of an open archive.
+
+use std::collections::BTreeMap;
+use std::iter;
+
+use serde::Serialize;
+use zipit_core::format::{Entry, EntryKind};
+use zipit_core::words::count;
+
+/// How much of a line in the list is picked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Picked {
+    #[default]
+    None,
+    /// Only a part of a folder.
+    Some,
+    All,
+}
+
+/// Rules about files and folders, of which the nearest one decides: a folder that is picked
+/// without one of its files has two. "" stands for the whole archive.
+#[derive(Clone, Debug, Default)]
+pub struct Picks(BTreeMap<String, bool>);
+
+impl Picks {
+    /// Picks this and everything in it, or puts it back.
+    pub fn set(&mut self, path: &str, on: bool) {
+        let inside = format!("{path}/");
+        self.0.retain(|name, _| !(path.is_empty() || name == path || name.starts_with(&inside)));
+        if self.has(path) != on {
+            self.0.insert(path.to_owned(), on);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn has(&self, path: &str) -> bool {
+        let folders = path.rmatch_indices('/').filter_map(|(end, _)| path.get(..end));
+        let mut names = iter::once(path).chain(folders).chain([""]);
+        names.find_map(|name| self.0.get(name).copied()).unwrap_or(false)
+    }
+
+    /// What to extract. Nothing stands for everything.
+    pub fn names(&self, entries: &[Entry]) -> Vec<String> {
+        if self.is_empty() || entries.iter().all(|entry| self.has(&entry.path)) {
+            return Vec::new();
+        }
+        // The name of a folder would bring back what was taken out of it.
+        let is_whole = |entry: &Entry| {
+            let inside = format!("{}/", entry.path);
+            !self.0.iter().any(|(name, on)| !on && name.starts_with(&inside))
+        };
+        let picked = entries.iter().filter(|entry| self.has(&entry.path));
+        let names = picked.filter(|entry| !is_folder(entry) || is_whole(entry));
+        names.map(|entry| entry.path.clone()).collect()
+    }
+
+    /// For the button that extracts it.
+    pub fn label(&self, entries: &[Entry]) -> String {
+        let picked: Vec<_> = entries.iter().filter(|entry| self.has(&entry.path)).collect();
+        if picked.is_empty() || picked.len() == entries.len() {
+            return "Extract all".to_owned();
+        }
+        let folders = picked.iter().filter(|entry| is_folder(entry)).count();
+        match picked.len() - folders {
+            0 => format!("Extract {}", count(folders as u64, "folder")),
+            files => format!("Extract {}", count(files as u64, "file")),
+        }
+    }
+}
+
+fn is_folder(entry: &Entry) -> bool {
+    matches!(entry.kind, EntryKind::Dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries() -> Vec<Entry> {
+        let paths = ["a/", "a/1", "a/2", "a/b/", "a/b/3", "a/empty/", "ab/4", "5"];
+        let entry = |path: &str| Entry {
+            path: path.trim_end_matches('/').to_owned(),
+            kind: match path.ends_with('/') {
+                true => EntryKind::Dir,
+                false => EntryKind::File { size: 1, runs: vec![] },
+            },
+            modified_ns: 0,
+            readonly: false,
+            hidden: false,
+        };
+        paths.map(entry).into()
+    }
+
+    #[test]
+    fn the_nearest_rule_decides() {
+        let all = entries();
+        let mut picks = Picks::default();
+        assert_eq!((picks.names(&all), &*picks.label(&all)), (vec![], "Extract all"));
+        picks.set("a", true);
+        assert_eq!(picks.names(&all), ["a", "a/1", "a/2", "a/b", "a/b/3", "a/empty"]);
+        assert_eq!(picks.label(&all), "Extract 3 files");
+        assert!(!picks.has("ab/4") && !picks.has("5"));
+        // Without its name, or the file would come back.
+        picks.set("a/b/3", false);
+        assert_eq!(picks.names(&all), ["a/1", "a/2", "a/empty"]);
+        picks.set("a/b", true);
+        assert_eq!(picks.label(&all), "Extract 3 files");
+        picks.set("a/b", false);
+        picks.set("a/b/3", true);
+        assert_eq!(picks.names(&all), ["a/1", "a/2", "a/b/3", "a/empty"]);
+        picks.set("a", false);
+        assert!(picks.is_empty());
+    }
+
+    #[test]
+    fn everything_at_once() {
+        let all = entries();
+        let mut picks = Picks::default();
+        picks.set("a/1", true);
+        picks.set("", true);
+        assert_eq!((picks.names(&all), &*picks.label(&all)), (vec![], "Extract all"));
+        picks.set("5", false);
+        assert_eq!(picks.label(&all), "Extract 4 files");
+        assert!(!picks.names(&all).contains(&"5".to_owned()));
+        picks.set("", false);
+        assert!(picks.is_empty());
+        picks.set("a/empty", true);
+        assert_eq!(picks.label(&all), "Extract 1 folder");
+    }
+}

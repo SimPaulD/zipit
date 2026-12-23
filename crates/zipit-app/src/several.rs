@@ -1,4 +1,4 @@
-//! Several archives that were selected together and are extracted one after another.
+//! Several archives that were selected together and are extracted or tested one after another.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -13,15 +13,15 @@ pub struct Several {
     total: usize,
     /// Extract into the folder an archive is in, not into one of its own.
     pub here: bool,
-    /// The archive that is extracted now.
+    /// The archive it is at now.
     name: String,
     sum: Summary,
 }
 
 impl Several {
-    pub fn new(archives: Vec<PathBuf>, here: bool) -> Self {
-        let (name, sum) = Default::default();
-        Self { total: archives.len(), left: archives.into(), here, name, sum }
+    pub fn new(archives: Vec<PathBuf>, here: bool, tested: bool) -> Self {
+        let sum = Summary { tested, ..Summary::default() };
+        Self { total: archives.len(), left: archives.into(), here, name: String::new(), sum }
     }
 
     pub fn next(&mut self) -> Option<PathBuf> {
@@ -35,7 +35,7 @@ impl Several {
         format!("{} of {}", self.total - self.left.len(), self.total)
     }
 
-    pub fn extracted(&mut self, one: Summary) {
+    pub fn finished(&mut self, one: Summary) {
         let Self { sum, name, .. } = self;
         if sum.archives == 0 {
             sum.path = one.path;
@@ -56,7 +56,7 @@ impl Several {
 
     /// What came of all of them.
     pub fn finish(self) -> Result<Summary, Message> {
-        if self.sum.archives > 0 {
+        if self.sum.archives > 0 || self.sum.tested {
             return Ok(self.sum);
         }
         let reasons = self.sum.failed.into_iter().map(|(name, reason)| format!("{name}: {reason}"));
@@ -67,7 +67,8 @@ impl Several {
     pub fn stopped(self) -> Message {
         let (n, all) = (self.sum.archives, count(self.total as u64, "archive"));
         let was = if n == 1 { "was" } else { "were" };
-        let detail = format!("{n} of {all} {was} extracted completely.");
+        let done = if self.sum.tested { "tested" } else { "extracted" };
+        let detail = format!("{n} of {all} {was} {done} completely.");
         Message { title: "Stopped".to_owned(), detail }
     }
 }

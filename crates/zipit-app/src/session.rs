@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::{fs, slice, thread};
+use std::{fs, mem, slice, thread};
 
 use serde::{Deserialize, Serialize};
 use zipit_core::names::{another_name, default_folder};
@@ -13,10 +13,11 @@ use zipit_core::words::{count, saving, size};
 use zipit_core::{Error, Existing, Mode, Password, Progress};
 
 use crate::jobs::{Event, Job, Position, Runner, Summary};
+use crate::looks::{Looks, is_program};
 use crate::several::Several;
 use crate::start::Start;
 use crate::view::{self, ArchiveView, Row, Screen, describe, rows, title, to_pack};
-use crate::words::{Message, explain, left};
+use crate::words::{Message, explain, left, plain};
 
 /// Everything the page can be told. All but the last three are screens.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -36,13 +37,19 @@ pub enum ToPage {
         title: String,
         about: String,
         dest: String,
+        /// What the main button does.
+        action: String,
         lock: Lock,
         /// The password that was entered.
         wrong: bool,
+        /// Not only the same archive again.
+        fresh: bool,
     },
     Working {
         title: String,
         packing: bool,
+        /// This may only take a moment.
+        quick: bool,
     },
     /// Something exists already. The first choice is the safe one.
     Asking {
@@ -56,6 +63,13 @@ pub enum ToPage {
         percent: Option<f64>,
         lines: Vec<String>,
         left_out: Vec<(String, String)>,
+    },
+    /// What came of looking for damage.
+    Tested {
+        title: String,
+        about: String,
+        note: String,
+        problems: Vec<(String, String)>,
     },
     Failed {
         title: String,
@@ -127,8 +141,20 @@ impl From<Packing> for Mode {
 #[derive(Clone)]
 pub struct Session(Arc<Shared>);
 
+/// What to do with the archive that is open.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Task {
+    #[default]
+    Extract,
+    Test,
+    /// Show this file in the app it belongs to.
+    View(String),
+}
+
 struct Shared {
     send: Box<dyn Fn(ToPage) + Send + Sync>,
+    /// Opens a file in the app it belongs to.
+    show_file: Box<dyn Fn(&Path) -> Result<(), String> + Send + Sync>,
     runner: Runner,
     state: Mutex<State>,
 }
@@ -138,6 +164,10 @@ struct State {
     /// that there is a way back.
     view: Screen,
     packing: Packing,
+    task: Task,
+    /// What zipit was started for, until that begins.
+    then: Option<Task>,
+    looks: Looks,
     /// Stops the thread that reads names and sizes now.
     reading: Option<Arc<AtomicBool>>,
     asking: bool,
@@ -157,6 +187,16 @@ impl Progress for Reading {
 }
 
 impl State {
+    /// What the main button does.
+    fn action(&self) -> String {
+        match (&self.view, &self.then) {
+            (_, Some(Task::Test)) => "Test".to_owned(),
+            (Screen::Locked(_), None) => "Open".to_owned(),
+            (Screen::Open(view), _) => view.picks.label(view.archive.entries()),
+            _ => "Extract all".to_owned(),
+        }
+    }
+
     fn lock(&self) -> Lock {
         match &self.view {
             Screen::Locked(_) => Lock::Names,
@@ -173,27 +213,39 @@ impl State {
 }
 
 impl Session {
-    pub fn new(send: impl Fn(ToPage) + Send + Sync + 'static) -> Self {
+    pub fn new(
+        send: impl Fn(ToPage) + Send + Sync + 'static,
+        show_file: impl Fn(&Path) -> Result<(), String> + Send + Sync + 'static,
+        looks: Looks,
+    ) -> Self {
         let state = State {
             view: Screen::Start,
             packing: Packing::default(),
+            task: Task::default(),
+            then: None,
+            looks,
             reading: None,
             asking: false,
             several: None,
             result: None,
             closing: None,
         };
-        let (send, runner) = (Box::new(send), Runner::default());
-        Self(Arc::new(Shared { send, runner, state: Mutex::new(state) }))
+        Self(Arc::new(Shared {
+            send: Box::new(send),
+            show_file: Box::new(show_file),
+            runner: Runner::default(),
+            state: Mutex::new(state),
+        }))
     }
 
     pub fn begin(&self, start: Start) {
         match start {
             Start::Empty => self.home(),
             Start::Open(paths) => self.open(paths),
-            Start::Pack(paths) => self.read(title(&paths), false, |stop| to_pack(paths, stop)),
-            Start::ExtractHere(paths) => self.extract(paths, true),
-            Start::ExtractToFolder(paths) => self.extract(paths, false),
+            Start::Pack(paths) => self.read(title(&paths), None, |stop| to_pack(paths, stop)),
+            Start::ExtractHere(paths) => self.start_with(paths, Task::Extract, true),
+            Start::ExtractToFolder(paths) => self.start_with(paths, Task::Extract, false),
+            Start::Test(paths) => self.start_with(paths, Task::Test, false),
         }
     }
 
@@ -214,16 +266,17 @@ impl Session {
         });
     }
 
-    fn extract(&self, mut paths: Vec<PathBuf>, here: bool) {
+    fn start_with(&self, mut paths: Vec<PathBuf>, task: Task, here: bool) {
         if paths.len() == 1 {
             let path = paths.remove(0);
             let title = title(slice::from_ref(&path));
-            return self.read(title, true, move |stop| describe_archive(path, here, stop));
+            return self.read(title, Some(task), move |stop| view::open(&path, here, stop));
         }
         let mut state = self.state();
         if !self.working(&state) {
             state.asking = false;
-            state.several = Some(Several::new(paths, here));
+            state.several = Some(Several::new(paths, here, task == Task::Test));
+            state.task = task;
             self.next(&mut state);
         }
     }
@@ -233,7 +286,8 @@ impl Session {
         let Some(several) = &mut state.several else { return };
         if let Some(path) = several.next() {
             let (title, here) = (title(slice::from_ref(&path)), several.here);
-            return self.look(state, title, true, move |stop| describe_archive(path, here, stop));
+            let task = Some(state.task.clone());
+            return self.look(state, title, task, move |stop| view::open(&path, here, stop));
         }
         state.view = Screen::Start;
         match state.several.take().map(Several::finish) {
@@ -244,6 +298,9 @@ impl Session {
     }
 
     fn finished(&self, state: &mut State, summary: Summary) {
+        if summary.tested {
+            return self.send(tested(summary));
+        }
         state.result = Some(summary.path.clone());
         self.send(done(summary));
     }
@@ -267,21 +324,20 @@ impl Session {
 
     /// Reads the names and sizes of these files and shows them. Ignored during work.
     pub fn open(&self, paths: Vec<PathBuf>) {
-        self.read(title(&paths), false, |stop| describe(paths, stop));
+        self.read(title(&paths), None, |stop| describe(paths, stop));
     }
 
-    /// Runs `look` beside the window and shows what it finds. With `extract`, an archive is
-    /// extracted right away.
+    /// Runs `look` beside the window and shows what it finds, or does `then` right away.
     fn read(
         &self,
         title: String,
-        extract: bool,
+        then: Option<Task>,
         look: impl FnOnce(&dyn Progress) -> Result<Screen, Message> + Send + 'static,
     ) {
         let mut state = self.state();
         if !self.working(&state) {
             state.asking = false;
-            self.look(&mut state, title, extract, look);
+            self.look(&mut state, title, then, look);
         }
     }
 
@@ -297,25 +353,34 @@ impl Session {
         &self,
         state: &mut State,
         title: String,
-        extract: bool,
+        then: Option<Task>,
         look: impl FnOnce(&dyn Progress) -> Result<Screen, Message> + Send + 'static,
     ) {
         self.beside(state, title, look, move |session, state, found| match found {
             Ok(screen) => {
-                state.view = screen;
-                if !extract {
-                    session.show(state);
-                } else if state.lock() == Lock::None {
-                    session.work(state, None);
+                (state.view, state.then) = (screen, then);
+                if state.lock() == Lock::None {
+                    session.go_on(state);
                 } else if state.several.is_some() {
                     let title = "It needs a password. Open it on its own.".to_owned();
                     session.failed_one(state, Message { title, detail: String::new() });
                 } else {
-                    session.show(state);
+                    session.show_as(state, true, false);
                 }
             }
             Err(message) => session.failed_one(state, message),
         });
+    }
+
+    /// Does what zipit was started for, or shows the archive.
+    fn go_on(&self, state: &mut State) {
+        match state.then.take() {
+            Some(task) => {
+                state.task = task;
+                self.work(state, None);
+            }
+            None => self.show_as(state, true, false),
+        }
     }
 
     /// Runs `look` beside the window, and `then` unless it was cancelled meanwhile.
@@ -339,18 +404,17 @@ impl Session {
         });
     }
 
-    /// Tries the password, and goes on if it is right.
-    fn unlock(&self, state: &mut State, password: String) {
+    /// Tries the password, and goes on with `task` if it is right.
+    fn unlock(&self, state: &mut State, password: String, task: Task) {
         let password = Password::new(password);
         match &state.view {
             Screen::Locked(view) => {
-                let (view, extract) = (view.clone(), view.extract);
-                let title = view.title.clone();
+                let (view, title) = (view.clone(), view.title.clone());
                 let look = move |stop: &dyn Progress| view.open(Some(&password), stop);
-                self.beside(state, title, look, move |session, state, found| {
+                self.beside(state, title, look, |session, state, found| {
                     session.unlocked(state, found, |session, state, view| {
                         state.view = Screen::Open(view);
-                        if extract { session.work(state, None) } else { session.show(state) }
+                        session.go_on(state);
                     });
                 });
             }
@@ -358,7 +422,10 @@ impl Session {
                 let archive = view.archive.clone();
                 let look = move |_: &dyn Progress| archive.unlock(&password);
                 self.beside(state, view.title.clone(), look, |session, state, found| {
-                    session.unlocked(state, found, |session, state, ()| session.work(state, None));
+                    session.unlocked(state, found, |session, state, ()| {
+                        (state.task, state.then) = (task, None);
+                        session.work(state, None);
+                    });
                 });
             }
             Screen::Start | Screen::Pack(_) => {}
@@ -373,7 +440,7 @@ impl Session {
     ) {
         match found {
             Ok(found) => then(self, state, found),
-            Err(Error::WrongPassword) => self.show_with(state, true),
+            Err(Error::WrongPassword) => self.show_as(state, false, true),
             Err(error) => self.failed(explain(&error)),
         }
     }
@@ -398,10 +465,10 @@ impl Session {
     }
 
     fn show(&self, state: &State) {
-        self.show_with(state, false);
+        self.show_as(state, false, false);
     }
 
-    fn show_with(&self, state: &State, wrong: bool) {
+    fn show_as(&self, state: &State, fresh: bool, wrong: bool) {
         self.send(match &state.view {
             Screen::Start => ToPage::Start,
             Screen::Pack(view) => ToPage::Pack {
@@ -421,15 +488,19 @@ impl Session {
                     size(view.bytes)
                 ),
                 dest: view.dest.display().to_string(),
+                action: state.action(),
                 lock: state.lock(),
                 wrong,
+                fresh,
             },
             Screen::Locked(view) => ToPage::Open {
                 title: view.title.clone(),
                 about: "Enter its password to see what is inside.".to_owned(),
                 dest: String::new(),
+                action: state.action(),
                 lock: Lock::Names,
                 wrong,
+                fresh,
             },
         });
     }
@@ -442,11 +513,21 @@ impl Session {
 
     /// What is in `folder` of the open archive, starting with line `from`.
     pub fn rows(&self, folder: &str, from: usize) -> Vec<Row> {
-        let archive = match &self.state().view {
-            Screen::Open(view) => view.archive.clone(),
+        let (archive, picks) = match &self.state().view {
+            Screen::Open(view) => (view.archive.clone(), view.picks.clone()),
             _ => return Vec::new(),
         };
-        rows(archive.entries(), folder, from)
+        rows(archive.entries(), &picks, folder, from)
+    }
+
+    /// Picks a file or a folder to extract, or puts it back. "" is everything. Returns what
+    /// the main button does then.
+    pub fn pick(&self, path: &str, on: bool) -> String {
+        let mut state = self.state();
+        if let Screen::Open(view) = &mut state.view {
+            view.picks.set(path, on);
+        }
+        state.action()
     }
 
     /// Where the result goes now, for the dialog that changes it.
@@ -476,20 +557,38 @@ impl Session {
     /// Packs or extracts what is shown. If it is locked, the password is tried first.
     pub fn go(&self, packing: Packing, password: Option<String>) {
         let mut state = self.state();
+        state.packing = packing;
+        let task = state.then.clone().unwrap_or_default();
+        self.start(&mut state, task, password);
+    }
+
+    /// Looks for damage in the open archive.
+    pub fn test(&self, password: Option<String>) {
+        self.start(&mut self.state(), Task::Test, password);
+    }
+
+    /// Shows a file of the open archive in the app it belongs to.
+    pub fn view(&self, name: String, password: Option<String>) {
+        self.start(&mut self.state(), Task::View(name), password);
+    }
+
+    fn start(&self, state: &mut State, task: Task, password: Option<String>) {
         if self.0.runner.busy() || state.reading.is_some() {
             return;
         }
-        state.packing = packing;
         match password.filter(|password| !password.is_empty()) {
-            _ if state.lock() == Lock::None => self.work(&mut state, None),
-            Some(password) => self.unlock(&mut state, password),
-            None => self.show(&state),
+            _ if state.lock() == Lock::None => {
+                (state.task, state.then) = (task, None);
+                self.work(state, None);
+            }
+            Some(password) => self.unlock(state, password, task),
+            None => self.show(state),
         }
     }
 
     pub fn answer(&self, choice: Choice) {
         let mut state = self.state();
-        if std::mem::take(&mut state.asking) {
+        if mem::take(&mut state.asking) {
             self.work(&mut state, Some(choice));
         }
     }
@@ -499,6 +598,7 @@ impl Session {
         if self.0.runner.busy() || state.reading.is_some() {
             return;
         }
+        let mut quick = false;
         let (job, title, packing) = match &mut state.view {
             Screen::Start | Screen::Locked(_) => return,
             Screen::Pack(view) => {
@@ -514,8 +614,13 @@ impl Session {
                 (job, format!("Packing {}", view.title), true)
             }
             Screen::Open(view) => {
-                let job = Job::Extract {
-                    archive: view.archive.clone(),
+                let archive = view.archive.clone();
+                let at = state.several.as_ref().map(|several| format!(", {}", several.at()));
+                let title = format!("{}{}", view.title, at.unwrap_or_default());
+                let picks = view.picks.clone();
+                let extract = Job::Extract {
+                    archive: archive.clone(),
+                    picks,
                     dest: view.dest.clone(),
                     own_folder: !view.here,
                     existing: match choice {
@@ -524,11 +629,32 @@ impl Session {
                         _ => Existing::Stop,
                     },
                 };
-                let at = state.several.as_ref().map(|several| format!(", {}", several.at()));
-                (job, format!("Extracting {}{}", view.title, at.unwrap_or_default()), false)
+                match &state.task {
+                    Task::Extract => (extract, format!("Extracting {title}"), false),
+                    Task::Test => (Job::Test { archive }, format!("Testing {title}"), false),
+                    Task::View(path) => {
+                        let name = path.rsplit('/').next().unwrap_or(path);
+                        if is_program(name) {
+                            return self.failed(Message {
+                                title: "Extract it first to run it".to_owned(),
+                                detail: format!("{name} is a program or can start one."),
+                            });
+                        }
+                        let folder = match state.looks.folder() {
+                            Ok(folder) => folder,
+                            Err(source) => {
+                                let path = std::env::temp_dir();
+                                return self.failed(explain(&Error::Io { path, source }));
+                            }
+                        };
+                        quick = true;
+                        let title = format!("Opening {name}");
+                        (Job::View { archive, name: path.clone(), folder }, title, false)
+                    }
+                }
             }
         };
-        self.send(ToPage::Working { title, packing });
+        self.send(ToPage::Working { title, packing, quick });
         let session = self.clone();
         self.0.runner.start(job, move |event| session.heard(event, packing));
     }
@@ -538,8 +664,13 @@ impl Session {
             return self.send(progress(&at, packing));
         }
         let mut state = self.state();
+        let mut to_show = None;
         match event {
             Event::Progress(_) => {}
+            Event::View(path) => {
+                self.show(&state);
+                to_show = Some(path);
+            }
             Event::Conflict { count: n, examples } => {
                 state.asking = true;
                 let exist = if n == 1 { "exists" } else { "exist" };
@@ -556,11 +687,14 @@ impl Session {
             }
             Event::Finished(summary) => match &mut state.several {
                 None => {
-                    state.view = Screen::Start;
+                    // After testing, it can still be extracted.
+                    if !summary.tested {
+                        state.view = Screen::Start;
+                    }
                     self.finished(&mut state, summary);
                 }
                 Some(several) => {
-                    several.extracted(summary);
+                    several.finished(summary);
                     if state.closing.is_none() {
                         self.next(&mut state);
                     }
@@ -578,8 +712,16 @@ impl Session {
         }
         let closing = state.closing.take();
         drop(state);
-        if let Some(then) = closing {
-            then();
+        match (closing, to_show) {
+            (Some(then), _) => then(),
+            // Windows may ask with which app, and the window has to work meanwhile.
+            (None, Some(path)) => {
+                if let Err(problem) = (self.0.show_file)(&path) {
+                    let title = "This file can't be opened".to_owned();
+                    self.failed(Message { title, detail: plain(&problem) });
+                }
+            }
+            (None, None) => {}
         }
     }
 
@@ -617,9 +759,19 @@ impl Session {
         if !self.working(&state) {
             return true;
         }
-        let what = if matches!(state.view, Screen::Pack(_)) { "packing" } else { "extracting" };
+        let what = match (&state.view, &state.task) {
+            (Screen::Pack(_), _) => "packing",
+            (_, Task::Extract) => "extracting",
+            (_, Task::Test) => "testing",
+            (_, Task::View(_)) => "opening",
+        };
         self.send(ToPage::AskToStop { title: format!("Stop {what}?") });
         false
+    }
+
+    /// Deletes the files that were only looked at.
+    pub fn clean_up(&self) {
+        self.state().looks.clean();
     }
 
     /// Stops the work, and calls `then` once everything unfinished is deleted.
@@ -635,15 +787,6 @@ impl Session {
             then();
         }
     }
-}
-
-/// An archive from the right-click menu.
-fn describe_archive(path: PathBuf, here: bool, stop: &dyn Progress) -> Result<Screen, Message> {
-    let mut screen = view::open(&path, here, stop)?;
-    if let Screen::Locked(view) = &mut screen {
-        view.extract = true;
-    }
-    Ok(screen)
 }
 
 /// Without it, a double click wouldn't open the archive.
@@ -691,26 +834,72 @@ fn progress(at: &Position, packing: bool) -> ToPage {
     }
 }
 
+/// "1 archive and 2 files"
+fn archives_and_files(archives: usize, files: usize) -> String {
+    let numbers = [(archives as u64, "archive"), (files as u64, "file")];
+    let numbers = numbers.into_iter().filter(|(n, _)| *n > 0).map(|(n, what)| count(n, what));
+    numbers.collect::<Vec<_>>().join(" and ")
+}
+
+/// Puts everything with a reason in one list.
+fn reasons(
+    mut archives: Vec<(String, String)>,
+    files: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let all = archives.len() + files.len();
+    archives.extend(files);
+    if all > MOST_LEFT_OUT {
+        archives.truncate(MOST_LEFT_OUT);
+        let more = count((all - MOST_LEFT_OUT) as u64, "more item");
+        archives.push((format!("and {more}"), String::new()));
+    }
+    archives
+}
+
+fn tested(summary: Summary) -> ToPage {
+    let Summary { archives, files, bytes, unchecked, skipped, failed, .. } = summary;
+    let problems = failed.len() + skipped.len();
+    let what = match archives {
+        1 => "Everything in this archive".to_owned(),
+        n => format!("Everything in these {}", count(n, "archive")),
+    };
+    let title = match problems {
+        0 if unchecked => format!("{what} can be read"),
+        0 => format!("{what} is fine"),
+        1 => format!("{} has a problem", archives_and_files(failed.len(), skipped.len())),
+        _ => format!("{} have a problem", archives_and_files(failed.len(), skipped.len())),
+    };
+    let note = match unchecked {
+        true => {
+            "Not every kind of damage can be seen, because .tar and some .zst files have \
+                 no checksums."
+        }
+        false => "",
+    };
+    ToPage::Tested {
+        title,
+        about: format!("{}, {} tested", count(files, "file"), size(bytes)),
+        note: note.to_owned(),
+        problems: reasons(failed, skipped),
+    }
+}
+
 /// More would only slow the page down.
 const MOST_LEFT_OUT: usize = 500;
 
 fn done(summary: Summary) -> ToPage {
     let Summary { path, archives, files, bytes, packed, kept, unchecked, .. } = summary;
-    let (mut skipped, mut failed) = (summary.skipped, summary.failed);
+    let (skipped, failed) = (summary.skipped, summary.failed);
     let was = |n| if n == 1 { "was" } else { "were" };
-    let numbers = [(failed.len() as u64, "archive"), (skipped.len() as u64, "file")];
-    let numbers: Vec<_> =
-        numbers.into_iter().filter(|(n, _)| *n > 0).map(|(n, what)| count(n, what)).collect();
     let left_out = (failed.len() + skipped.len()) as u64;
     let mut lines = Vec::new();
     if left_out > 0 {
-        lines.push(format!("Finished, but {} {} left out", numbers.join(" and "), was(left_out)));
+        let what = archives_and_files(failed.len(), skipped.len());
+        lines.push(format!("Finished, but {what} {} left out", was(left_out)));
     } else if packed.is_some() {
         lines.push("Checked: every file can be restored exactly.".to_owned());
     } else if unchecked {
         // Nobody could tell.
-    } else if kept == 0 {
-        lines.push("Checked: every file is exactly as it was packed.".to_owned());
     } else if files > 0 {
         lines.push("Checked: every extracted file is exactly as it was packed.".to_owned());
     }
@@ -719,16 +908,9 @@ fn done(summary: Summary) -> ToPage {
         let (old, new) = (name(&old), name(&path));
         lines.push(format!("So {old} was not replaced. The new archive is called {new}."));
     }
-    failed.append(&mut skipped);
-    let mut skipped = failed;
     if kept > 0 {
         let they = if kept == 1 { "it" } else { "they" };
         lines.push(format!("{} stayed as {they} {}.", count(kept, "file"), was(kept)));
-    }
-    if skipped.len() > MOST_LEFT_OUT {
-        skipped.truncate(MOST_LEFT_OUT);
-        let more = count(left_out - MOST_LEFT_OUT as u64, "more item");
-        skipped.push((format!("and {more}"), String::new()));
     }
     let (big, about) = match packed {
         None if archives > 1 => {
@@ -744,7 +926,7 @@ fn done(summary: Summary) -> ToPage {
         }
     };
     let percent = packed.filter(|_| bytes > 0).map(|packed| percent(packed, bytes));
-    ToPage::Done { big, about, percent, lines, left_out: skipped }
+    ToPage::Done { big, about, percent, lines, left_out: reasons(failed, skipped) }
 }
 
 #[cfg(test)]
@@ -756,6 +938,8 @@ mod tests {
     use zipit_core::{PackOptions, pack};
     use zipit_testkit::{hex_noise, noise};
 
+    use crate::picks::Picked;
+
     /// The page must never hear them.
     const PASSWORDS: [&str; 2] = ["correct horse", "another one"];
 
@@ -763,17 +947,26 @@ mod tests {
     struct Page {
         session: Session,
         told: Receiver<ToPage>,
+        /// What was opened in other apps.
+        shown: Receiver<PathBuf>,
         dir: tempfile::TempDir,
+        looks: tempfile::TempDir,
     }
 
     impl Page {
         fn new() -> Self {
             let (tx, told) = channel();
-            let session = Session::new(move |message| {
-                // The page of a finished test is gone.
-                let _ = tx.send(message);
-            });
-            Self { session, told, dir: tempfile::tempdir().unwrap() }
+            let (show, shown) = channel();
+            let looks = tempfile::tempdir().unwrap();
+            // The page of a finished test is gone.
+            let send = move |message| drop(tx.send(message));
+            let show = move |path: &Path| {
+                drop(show.send(path.to_path_buf()));
+                let is_known = path.extension().is_some_and(|ending| ending != "unknown");
+                is_known.then_some(()).ok_or("no app (os error 1155)".to_owned())
+            };
+            let session = Session::new(send, show, Looks::new(looks.path().into()));
+            Self { session, told, shown, dir: tempfile::tempdir().unwrap(), looks }
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -865,7 +1058,8 @@ mod tests {
         assert_eq!((&*title, &*about, &*note), ("My Game", "3.9 KB in 2 files", ""));
         assert_eq!(Path::new(&dest), page.path("My Game.zipit"));
         page.session.go(Packing::Balanced, None);
-        let working = ToPage::Working { title: "Packing My Game".into(), packing: true };
+        let working =
+            ToPage::Working { title: "Packing My Game".into(), packing: true, quick: false };
         assert_eq!(page.next(), working);
         let ToPage::Done { big, about, percent, lines, left_out } = page.next() else { panic!() };
         let packed = fs::metadata(page.path("My Game.zipit")).unwrap().len();
@@ -885,21 +1079,24 @@ mod tests {
         page.write("src/a.txt", &[b'a'; 3000]);
         page.write("src/sub/b.txt", b"b");
         page.archive("src", "x.zipit");
-        let ToPage::Open { title, about, dest, lock, wrong } = page.open(&["x.zipit"]) else {
+        let ToPage::Open { title, about, dest, lock, wrong, action, fresh } =
+            page.open(&["x.zipit"])
+        else {
             panic!()
         };
-        assert_eq!((lock, wrong), (Lock::None, false));
+        assert_eq!((&*action, lock, wrong, fresh), ("Extract all", Lock::None, false, true));
         assert_eq!((&*title, &*about), ("x.zipit", "2 files, 2.9 KB when extracted"));
         assert_eq!(Path::new(&dest), page.path("x"));
         let names = |rows: Vec<Row>| rows.into_iter().map(|row| row.name).collect::<Vec<_>>();
         assert_eq!(names(page.session.rows("", 0)), ["sub", "a.txt"]);
         assert_eq!(names(page.session.rows("sub", 0)), ["b.txt"]);
         page.session.go(Packing::Balanced, None);
-        let working = ToPage::Working { title: "Extracting x.zipit".into(), packing: false };
+        let working =
+            ToPage::Working { title: "Extracting x.zipit".into(), packing: false, quick: false };
         assert_eq!(page.next(), working);
         let ToPage::Done { big, about, percent, lines, .. } = page.next() else { panic!() };
         assert_eq!((&*big, &*about, percent), ("2.9 KB", "2 files extracted", None));
-        assert_eq!(lines, ["Checked: every file is exactly as it was packed."]);
+        assert_eq!(lines, ["Checked: every extracted file is exactly as it was packed."]);
         assert_eq!(page.session.result(), Some(page.path("x")));
         assert_eq!(fs::read(page.path("x/sub/b.txt")).unwrap(), b"b");
     }
@@ -1088,7 +1285,7 @@ mod tests {
             assert_eq!(page.next(), ToPage::Reading { title: name.into() });
             if name != "2.zipit" {
                 let title = format!("Extracting {name}, {} of 3", at + 1);
-                assert_eq!(page.next(), ToPage::Working { title, packing: false });
+                assert_eq!(page.next(), ToPage::Working { title, packing: false, quick: false });
             }
         }
         let ToPage::Done { big, about, lines, left_out, .. } = page.next() else { panic!() };
@@ -1313,7 +1510,7 @@ mod tests {
         // Without a password nothing happens.
         for nothing in [None, Some(String::new())] {
             page.session.go(Packing::Balanced, nothing);
-            assert_eq!(page.next(), locked);
+            assert!(matches!(page.next(), ToPage::Open { lock: Lock::Files, fresh: false, .. }));
         }
         let ToPage::Open { lock, wrong, .. } = page.unlock("another one") else { panic!() };
         assert_eq!((lock, wrong), (Lock::Files, true));
@@ -1390,11 +1587,11 @@ mod tests {
     fn entering_the_password_can_be_cancelled() {
         let page = Page::new();
         page.sample("7z/nanazip-password-hidden.7z", "a.7z");
-        let locked = page.open(&["a.7z"]);
+        page.open(&["a.7z"]);
         page.session.go(Packing::Balanced, Some("correct horse".into()));
         page.session.back();
         assert!(matches!(page.next(), ToPage::Reading { .. }));
-        assert_eq!(page.next(), locked);
+        assert!(matches!(page.next(), ToPage::Open { lock: Lock::Names, wrong: false, .. }));
         assert!(page.told.recv_timeout(Duration::from_millis(1500)).is_err());
     }
 
@@ -1430,5 +1627,218 @@ mod tests {
         page.next();
         assert!(matches!(page.after_working(), ToPage::Done { .. }));
         assert!(page.path("other/MyGame/MyGame/b").is_file());
+    }
+
+    #[test]
+    fn only_what_is_picked_is_extracted() {
+        let page = Page::new();
+        for name in ["data/1", "data/2", "data/deep/3", "data/deep/4", "other/5", "6"] {
+            page.write(&format!("src/{name}"), b"1");
+        }
+        page.archive("src", "x.zipit");
+        page.open(&["x.zipit"]);
+        assert_eq!(page.session.pick("data", true), "Extract 4 files");
+        assert_eq!(page.session.pick("data/deep/3", false), "Extract 3 files");
+        assert_eq!(page.session.pick("6", true), "Extract 4 files");
+        let picked = |folder| {
+            let rows = page.session.rows(folder, 0).into_iter();
+            rows.map(|row| (row.name, row.picked)).collect::<Vec<_>>()
+        };
+        let some = |list: &[(&str, Picked)]| {
+            list.iter().map(|(name, picked)| (name.to_string(), *picked)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            picked(""),
+            some(&[("data", Picked::Some), ("other", Picked::None), ("6", Picked::All)])
+        );
+        assert_eq!(
+            picked("data"),
+            some(&[("deep", Picked::Some), ("1", Picked::All), ("2", Picked::All)])
+        );
+        assert_eq!(picked("data/deep"), some(&[("3", Picked::None), ("4", Picked::All)]));
+        // It is still picked after a question.
+        page.write("x/6", b"mine");
+        assert!(matches!(page.go(Packing::Balanced), ToPage::Asking { .. }));
+        page.session.back();
+        let ToPage::Open { action, fresh, .. } = page.next() else { panic!() };
+        assert_eq!((&*action, fresh), ("Extract 4 files", false));
+        page.go(Packing::Balanced);
+        page.session.answer(Choice::Replace);
+        let ToPage::Done { about, .. } = page.after_working() else { panic!() };
+        assert_eq!(about, "4 files extracted");
+        for (name, wanted) in [("data/1", true), ("data/deep/3", false), ("data/deep/4", true)] {
+            assert_eq!(page.path("x").join(name).exists(), wanted, "{name}");
+        }
+        assert!(!page.path("x/other").exists());
+        // The next archive starts without.
+        let ToPage::Open { action, .. } = page.open(&["x.zipit"]) else { panic!() };
+        assert_eq!(action, "Extract all");
+        assert_eq!(page.session.pick("", true), "Extract all");
+        assert!(picked("").iter().all(|(_, picked)| *picked == Picked::All));
+        assert_eq!(page.session.pick("other", false), "Extract 5 files");
+        assert_eq!(page.session.pick("", false), "Extract all");
+        assert!(picked("").iter().all(|(_, picked)| *picked == Picked::None));
+        // A folder whose files were picked one by one is picked too.
+        page.session.pick("data/deep/3", true);
+        page.session.pick("data/deep/4", true);
+        assert_eq!(picked("data")[0], ("deep".into(), Picked::All));
+    }
+
+    #[test]
+    fn a_file_can_be_looked_at() {
+        let page = Page::new();
+        page.write("src/data/deep/ü.txt", b"look");
+        page.write("src/setup.exe", b"MZ");
+        page.write("src/x.unknown", b"1");
+        page.archive("src", "x.zipit");
+        let mark = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        fs::write(page.path("x.zipit:Zone.Identifier"), mark).unwrap();
+        page.open(&["x.zipit"]);
+        page.session.view("data/deep/ü.txt".into(), None);
+        let working =
+            ToPage::Working { title: "Opening ü.txt".into(), packing: false, quick: true };
+        assert_eq!(page.next(), working);
+        assert!(matches!(page.next(), ToPage::Open { fresh: false, .. }));
+        let shown = page.shown.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(shown.starts_with(page.looks.path()) && shown.ends_with("ü.txt"), "{shown:?}");
+        assert!(!shown.display().to_string().contains("deep"), "{shown:?}");
+        assert_eq!(fs::read(&shown).unwrap(), b"look");
+        assert!(fs::metadata(&shown).unwrap().permissions().readonly());
+        let zone = shown.with_file_name("ü.txt:Zone.Identifier");
+        assert_eq!(fs::read_to_string(zone).unwrap(), mark);
+        assert!(!page.path("x").exists());
+        // Programs aren't started.
+        page.session.view("setup.exe".into(), None);
+        let ToPage::Failed { title, detail } = page.next() else { panic!() };
+        assert_eq!(title, "Extract it first to run it");
+        assert_eq!(detail, "setup.exe is a program or can start one.");
+        assert!(page.shown.try_recv().is_err());
+        page.session.back();
+        assert!(matches!(page.next(), ToPage::Open { fresh: false, .. }));
+        // Nothing on this PC can open this one.
+        page.session.view("x.unknown".into(), None);
+        page.next();
+        page.next();
+        let ToPage::Failed { title, detail } = page.next() else { panic!() };
+        assert_eq!((&*title, &*detail), ("This file can't be opened", "no app"));
+        page.session.back();
+        page.next();
+        assert!(matches!(page.go(Packing::Balanced), ToPage::Done { .. }));
+        zipit_testkit::clear_readonly(page.looks.path());
+    }
+
+    #[test]
+    fn looking_at_a_locked_or_damaged_file() {
+        let page = Page::new();
+        page.sample("zip/nanazip-password-aes.zip", "a.zip");
+        page.open(&["a.zip"]);
+        page.session.view("notes.txt".into(), None);
+        assert!(matches!(page.next(), ToPage::Open { lock: Lock::Files, .. }));
+        page.session.view("notes.txt".into(), Some("correct horse".into()));
+        page.next();
+        assert!(matches!(page.next(), ToPage::Working { .. }));
+        let ToPage::Open { lock, .. } = page.next() else { panic!() };
+        assert_eq!(lock, Lock::None);
+        assert!(page.shown.recv_timeout(Duration::from_secs(5)).is_ok());
+        page.write("src/a", &noise("a", 3000));
+        page.archive("src", "x.zipit");
+        let mut data = fs::read(page.path("x.zipit")).unwrap();
+        data[1000] ^= 1;
+        page.write("x.zipit", &data);
+        page.open(&["x.zipit"]);
+        page.session.view("a".into(), None);
+        page.next();
+        let ToPage::Failed { title, detail } = page.next() else { panic!() };
+        assert_eq!(title, "This file can't be opened");
+        assert!(detail.contains("damaged"), "{detail}");
+        assert!(page.shown.try_recv().is_err());
+        zipit_testkit::clear_readonly(page.looks.path());
+    }
+
+    fn all_fine(page: &Page, name: &str) -> ToPage {
+        page.session.test(None);
+        let title = format!("Testing {name}");
+        assert_eq!(page.next(), ToPage::Working { title, packing: false, quick: false });
+        page.next()
+    }
+
+    #[test]
+    fn an_archive_is_tested_without_writing_anything() {
+        let page = Page::new();
+        page.write("src/a", &noise("a", 3000));
+        page.write("src/b", b"1");
+        page.archive("src", "x.zipit");
+        page.open(&["x.zipit"]);
+        let before = page.names();
+        let fine = ToPage::Tested {
+            title: "Everything in this archive is fine".into(),
+            about: "2 files, 2.9 KB tested".into(),
+            note: String::new(),
+            problems: vec![],
+        };
+        assert_eq!(all_fine(&page, "x.zipit"), fine);
+        assert_eq!(page.names(), before);
+        page.session.back();
+        assert!(matches!(page.next(), ToPage::Open { .. }));
+        assert!(matches!(page.go(Packing::Balanced), ToPage::Done { .. }));
+        let mut data = fs::read(page.path("x.zipit")).unwrap();
+        data[1000] ^= 1;
+        page.write("x.zipit", &data);
+        page.open(&["x.zipit"]);
+        let ToPage::Tested { title, problems, .. } = all_fine(&page, "x.zipit") else { panic!() };
+        assert!(title.ends_with(" a problem"), "{title}");
+        assert!(problems.iter().any(|(name, reason)| name == "a" && reason.contains("damaged")));
+        // Without checksums, nobody can promise that.
+        page.sample("tar/windows.tar", "a.tar");
+        page.open(&["a.tar"]);
+        let ToPage::Tested { title, note, .. } = all_fine(&page, "a.tar") else { panic!() };
+        assert_eq!(title, "Everything in this archive can be read");
+        assert!(note.starts_with("Not every kind of damage can be seen"), "{note}");
+    }
+
+    #[test]
+    fn testing_from_the_menu() {
+        let page = Page::new();
+        let good = page.sample("zip/nanazip-deflate.zip", "1.zip");
+        let locked = page.sample("zip/nanazip-password-aes.zip", "2.zip");
+        page.session.begin(Start::Test(vec![good.clone()]));
+        page.next();
+        assert!(matches!(page.after_working(), ToPage::Tested { .. }));
+        // It asks for the password, and then does what it was started for.
+        page.session.begin(Start::Test(vec![locked.clone()]));
+        page.next();
+        let ToPage::Open { action, lock, .. } = page.next() else { panic!() };
+        assert_eq!((&*action, lock), ("Test", Lock::Files));
+        assert!(matches!(page.unlock("correct horse"), ToPage::Working { .. }));
+        let ToPage::Tested { title, .. } = page.next() else { panic!() };
+        assert_eq!(title, "Everything in this archive is fine");
+        page.session.back();
+        let ToPage::Open { action, .. } = page.next() else { panic!() };
+        assert_eq!(action, "Extract all");
+        // Several at once.
+        let bad = page.write("3.zip", b"nothing");
+        let begin = |paths: &[&PathBuf]| {
+            page.session.begin(Start::Test(paths.iter().map(|path| path.to_path_buf()).collect()));
+            loop {
+                if let message @ (ToPage::Tested { .. } | ToPage::Failed { .. }) = page.next() {
+                    return message;
+                }
+            }
+        };
+        let ToPage::Tested { title, about, problems, .. } = begin(&[&good, &good]) else {
+            panic!()
+        };
+        assert_eq!(title, "Everything in these 2 archives is fine");
+        assert_eq!((&*about, problems.len()), ("10 files, 111.5 KB tested", 0));
+        let ToPage::Tested { title, problems, .. } = begin(&[&good, &locked, &bad]) else {
+            panic!()
+        };
+        assert_eq!(title, "2 archives have a problem");
+        assert_eq!(problems[0].1, "It needs a password. Open it on its own.");
+        assert_eq!(problems[1].0, "3.zip");
+        let ToPage::Tested { title, .. } = begin(&[&bad, &bad]) else { panic!() };
+        assert_eq!(title, "2 archives have a problem");
+        page.session.back();
+        assert_eq!(page.next(), ToPage::Start);
     }
 }

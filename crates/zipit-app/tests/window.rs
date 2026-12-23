@@ -216,7 +216,14 @@ impl App {
     }
 
     fn press(&self, key: &str) {
+        self.press_with(key, 0);
+    }
+
+    /// `held` is 2 for Ctrl.
+    fn press_with(&self, key: &str, held: u32) {
         let (code, text) = match key {
+            " " => (32, " "),
+            "a" => (65, ""),
             "Backspace" => (8, ""),
             "Tab" => (9, ""),
             "Enter" => (13, "\r"),
@@ -228,7 +235,7 @@ impl App {
         let kind = if text.is_empty() { "rawKeyDown" } else { "keyDown" };
         for kind in [kind, "keyUp"] {
             let event = json!({ "type": kind, "key": key, "code": key, "text": text,
-                                "windowsVirtualKeyCode": code });
+                                "modifiers": held, "windowsVirtualKeyCode": code });
             self.send("Input.dispatchKeyEvent", event);
         }
     }
@@ -484,6 +491,155 @@ fn folders_in_an_archive_can_be_opened() {
     app.wait("document.querySelector('#files .name')?.textContent === 'data'");
 }
 
+/// The ticks of the lines that are shown, by name.
+const TICKS: &str = "[...document.querySelectorAll('#files > *')].map((row) => \
+                     `${row.querySelector('.name').textContent}:${row.ariaChecked}`).join()";
+
+#[test]
+fn files_are_picked_with_the_mouse_and_the_keyboard() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[dir.archive().as_ref()]);
+    app.screen("open");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    let action = |text: &str| {
+        app.wait(&format!("document.querySelector('#open .primary').innerText === '{text}'"));
+    };
+    assert_eq!(app.eval("document.querySelector('#files').ariaMultiSelectable"), "true");
+    assert_eq!(app.string(TICKS), "data:false,readme.txt:false");
+    // The box of a folder picks it, and doesn't open it.
+    app.click("#files > .folder .tick");
+    action("Extract 2 files");
+    assert_eq!(app.string(TICKS), "data:true,readme.txt:false");
+    app.click("#files > .folder .name");
+    app.wait("document.querySelector('#folder').textContent === 'data'");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    assert_eq!(app.string(TICKS), "levels:true,sound.ogg:true");
+    // With the keyboard alone.
+    app.eval("document.querySelector('#files').focus()");
+    app.press("ArrowDown");
+    app.press(" ");
+    action("Extract 1 file");
+    assert_eq!(app.string(TICKS), "levels:true,sound.ogg:false");
+    app.press("Backspace");
+    app.wait("document.querySelector('#files .name')?.textContent === 'data'");
+    assert_eq!(app.string(TICKS), "data:mixed,readme.txt:false");
+    app.press_with("a", 2);
+    action("Extract all");
+    assert_eq!(app.string(TICKS), "data:true,readme.txt:true");
+    app.press_with("a", 2);
+    action("Extract all");
+    assert_eq!(app.string(TICKS), "data:false,readme.txt:false");
+    // A click with Ctrl anywhere on the line.
+    let (x, y) = app.place("#files > :last-child .name");
+    for kind in ["mousePressed", "mouseReleased"] {
+        let event = json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1,
+                            "modifiers": 2 });
+        app.send("Input.dispatchMouseEvent", event);
+    }
+    action("Extract 1 file");
+    app.click("#open .primary");
+    app.screen("done");
+    assert_eq!(app.text("#done [data-text=about]"), "1 file extracted");
+    assert!(dir.path().join("MyGame/readme.txt").is_file());
+    assert!(!dir.path().join("MyGame/data").exists());
+}
+
+#[test]
+fn a_file_is_opened_with_a_double_click() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[dir.archive().as_ref()]);
+    app.screen("open");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    let shown = dir.path().join("settings/shown");
+    let opened = || until("the file", || fs::read_to_string(&shown).ok().filter(|t| !t.is_empty()));
+    let file = app.place("#files > :last-child .name");
+    app.click_at(file, 1);
+    assert_eq!(app.text("[aria-selected=true] .name"), "readme.txt");
+    app.click_at(file, 2);
+    let path = PathBuf::from(opened());
+    assert!(path.ends_with("readme.txt") && path.starts_with(dir.path().join("settings")));
+    assert_eq!(fs::read(&path).unwrap(), b"hello");
+    assert!(!dir.path().join("MyGame").exists());
+    fs::remove_file(&shown).unwrap();
+    // In a folder, with the keyboard. The place in the list isn't lost.
+    app.click("#files > .folder .name");
+    app.wait("document.querySelector('#folder').textContent === 'data'");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    // The second click of a double click on a folder opens nothing.
+    assert!(!shown.exists());
+    app.eval("document.querySelector('#files').focus()");
+    app.press("ArrowDown");
+    app.press("Enter");
+    assert!(PathBuf::from(opened()).ends_with("sound.ogg"));
+    app.wait("document.querySelector('#folder').textContent === 'data'");
+    assert_eq!(app.eval("document.activeElement.id"), "files");
+    assert_eq!(app.text("[aria-selected=true] .name"), "sound.ogg");
+    app.screen("open");
+    zipit_testkit::clear_readonly(&dir.path().join("settings"));
+}
+
+/// As if it had been there for an hour.
+fn make_old(folder: &Path) {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // for folders
+    let hour = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let folder =
+        File::options().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(folder).unwrap();
+    folder.set_times(fs::FileTimes::new().set_created(hour)).unwrap();
+}
+
+#[test]
+fn files_that_were_looked_at_are_deleted() {
+    let dir = Folder::new();
+    let archive = dir.archive();
+    let looks = dir.path().join("settings/zipit-looks");
+    // Left by a window that crashed.
+    dir.write("settings/zipit-looks/1/1/old.txt", b"old");
+    dir.write("settings/zipit-looks/1/in-use", b"");
+    make_old(&looks.join("1/1"));
+    make_old(&looks.join("1"));
+    let mut app = App::start(dir.path(), &[archive.as_ref()]);
+    app.screen("open");
+    until("the old file to be deleted", || (!looks.join("1").exists()).then_some(()));
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    let file = app.place("#files > :last-child .name");
+    app.click_at(file, 1);
+    app.click_at(file, 2);
+    let shown = dir.path().join("settings/shown");
+    let shown = until("the file", || fs::read_to_string(&shown).ok().filter(|t| !t.is_empty()));
+    let folder = Path::new(&shown).parent().unwrap();
+    make_old(folder);
+    make_old(folder.parent().unwrap());
+    app.wait("!document.querySelector('#open').hidden");
+    app.close();
+    until("the window to close", || app.has_ended().then_some(()));
+    assert!(!looks.exists());
+}
+
+#[test]
+fn an_archive_is_tested() {
+    let dir = Folder::new();
+    let archive = dir.archive();
+    let app = App::start(dir.path(), &[archive.as_ref()]);
+    app.screen("open");
+    app.click("#test");
+    app.screen("tested");
+    assert_eq!(app.text("#tested h1"), "Everything in this archive is fine");
+    assert_eq!(app.text("#tested [data-text=about]"), "3 files, 7.8 KB tested");
+    assert_eq!(app.focus(), "Back");
+    app.press("Enter");
+    app.screen("open");
+    drop(app);
+    let mut data = fs::read(&archive).unwrap();
+    data[40] ^= 1;
+    fs::write(&archive, data).unwrap();
+    let app = App::start(dir.path(), &["--test".as_ref(), archive.as_ref()]);
+    app.screen("tested");
+    assert!(app.text("#tested h1").ends_with(" a problem"), "{}", app.seen());
+    assert!(app.text("#problems").contains("damaged"), "{}", app.seen());
+    assert!(!dir.path().join("MyGame").exists());
+}
+
 #[test]
 fn a_password_is_asked_for() {
     let dir = Folder::new();
@@ -515,7 +671,7 @@ fn a_password_is_asked_for() {
     app.eval("document.querySelector('#password').select()");
     app.type_in("correct horsee");
     // Another folder was chosen meanwhile.
-    app.eval("hear({ is: 'open', title: 'a.zip', about: '', dest: 'D:\\\\x', lock: 'files', wrong: false })");
+    app.eval("hear({ is: 'open', title: 'a.zip', about: '', dest: 'D:\\\\x', action: 'Extract all', lock: 'files', wrong: false })");
     assert_eq!(app.text("#extract-to .path"), r"D:\x");
     assert_eq!(app.eval("document.querySelector('#password').value"), "correct horsee");
     app.press("End");
@@ -721,10 +877,10 @@ fn every_button_can_be_reached_and_has_a_name() {
     };
     app.screen("open");
     app.wait("document.querySelectorAll('#files > *').length === 2");
-    let names = after_settings(6);
+    let names = after_settings(7);
     assert_eq!(names[..3], ["Minimize", "Close", "Contents"]);
-    assert_eq!(names[3..], ["Change where to extract", "Cancel", "Extract all"]);
-    app.click("#open .quiet");
+    assert_eq!(names[3..], ["Change where to extract", "Test", "Cancel", "Extract all"]);
+    app.click("#open [data-call=home]");
     app.screen("start");
     let names = after_settings(4);
     assert!(names[2].starts_with("Drop files or a folder"), "{names:?}");
@@ -759,19 +915,17 @@ fn themes_are_chosen_and_remembered() {
 }
 
 #[test]
-fn the_logo_is_in_the_corner() {
+fn the_name_in_the_corner_starts_with_the_logo() {
     let dir = Folder::new();
     let app = App::start(dir.path(), &[]);
     let logo = "document.querySelector('.bar .logo')";
-    let at = |side: &str| app.eval(&format!("{logo}?.getBoundingClientRect().{side}"));
-    let sides = ["left", "top", "width", "height"].map(|side| at(side).as_f64());
-    assert_eq!(sides, [16.0, 10.0, 20.0, 20.0].map(Some));
+    let at = |side: &str| {
+        app.eval(&format!("{logo}.querySelector('svg').getBoundingClientRect().{side}")).as_f64()
+    };
+    assert_eq!(["left", "top", "width", "height"].map(at), [16.0, 10.0, 20.0, 20.0].map(Some));
+    // The drawing is the Z.
+    assert_eq!(app.text(".bar .logo"), "ipit");
     assert_eq!(app.string(&format!("{logo}.getAttribute('role') + {logo}.ariaLabel")), "imgzipit");
-    let name = "document.querySelector('.bar').cloneNode(true)";
-    let words = format!(
-        "(() => {{ const bar = {name}; bar.querySelector('#themes').remove(); return bar.textContent.trim(); }})()"
-    );
-    assert_eq!(app.string(&words), "");
     // The same drawing as the icon in the taskbar.
     let icon = include_str!("../../../assets/icon/app.svg");
     for part in ["path", "rect"] {
@@ -930,9 +1084,11 @@ fn pictures() {
     app.wait("document.querySelectorAll('#files > *').length === 4");
     let screens = [
         ("open", ""),
-        ("password", r"hear({ is: 'open', title: 'MyGame.7z', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', lock: 'files', wrong: false })"),
-        ("wrong", r"hear({ is: 'open', title: 'MyGame.7z', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', lock: 'files', wrong: true })"),
-        ("hidden", "hear({ is: 'open', title: 'MyGame.7z', about: 'Enter its password to see what is inside.', dest: '', lock: 'names', wrong: false })"),
+        ("picked", "files.children[0].querySelector('.tick').click(); files.children[2].querySelector('.tick').click();
+                    files.children[1].ariaChecked = 'mixed'"),
+        ("password", r"hear({ is: 'open', title: 'MyGame.7z', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', action: 'Extract all', lock: 'files', wrong: false })"),
+        ("wrong", r"hear({ is: 'open', title: 'MyGame.7z', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', action: 'Extract all', lock: 'files', wrong: true })"),
+        ("hidden", "hear({ is: 'open', title: 'MyGame.7z', about: 'Enter its password to see what is inside.', dest: '', action: 'Open', lock: 'names', wrong: false })"),
         ("start", "hear({ is: 'start' })"),
         ("pack", r"hear({ is: 'pack', title: 'MyGame', about: '48.2 GB in 12,418 files', note: '', dest: 'D:\\Archives\\MyGame.zipit' })"),
         ("working", "hear({ is: 'working', title: 'Packing MyGame', packing: true });
@@ -944,6 +1100,10 @@ fn pictures() {
                         leftOut: [['D:\\Games\\MyGame\\save.lock', 'The process cannot access the file because it is being used by another process.']] })"),
         ("asking", r"hear({ is: 'asking', title: '3 files already exist', choices: ['keepMine', 'replace'],
                         examples: ['data\\levels\\1.dat', 'data\\sound.ogg', 'readme.txt'] })"),
+        ("tested", "hear({ is: 'tested', title: 'Everything in this archive is fine', about: '12,418 files, 48.2 GB tested', note: '', problems: [] })"),
+        ("problems", r"hear({ is: 'tested', title: '2 files have a problem', about: '12,418 files, 48.2 GB tested',
+                        note: 'Not every kind of damage can be seen, because .tar and some .zst files have no checksums.',
+                        problems: [['data/levels/1.dat', 'it is damaged'], ['data/sound.ogg', 'part of its data is missing']] })"),
         ("failed", r"hear({ is: 'failed', title: 'There isn\'t enough space', detail: '48.2 GB needed, 12.0 GB free.' })"),
         ("settings", "hear({ is: 'start' }); menu(true)"),
         ("about", "hear({ is: 'start' }); about()"),

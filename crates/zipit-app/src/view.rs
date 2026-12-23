@@ -12,6 +12,7 @@ use zipit_core::scan::{self, ItemKind, ScanItem};
 use zipit_core::words::{count, size};
 use zipit_core::{Archive, Error, Password, Progress};
 
+use crate::picks::{Picked, Picks};
 use crate::words::{Message, explain};
 
 pub enum Screen {
@@ -40,6 +41,7 @@ pub struct ArchiveView {
     pub dest: PathBuf,
     /// Extract into the folder the archive is in, not into one of its own.
     pub here: bool,
+    pub picks: Picks,
 }
 
 #[derive(Clone)]
@@ -47,8 +49,6 @@ pub struct LockedView {
     pub title: String,
     pub path: PathBuf,
     pub here: bool,
-    /// Whether to extract as soon as the password is known.
-    pub extract: bool,
 }
 
 /// One line in the list of an archive's contents.
@@ -60,6 +60,7 @@ pub struct Row {
     #[serde(rename = "size", serialize_with = "in_words")]
     pub bytes: u64,
     pub folder: bool,
+    pub picked: Picked,
 }
 
 fn in_words<S: Serializer>(bytes: &u64, serializer: S) -> Result<S::Ok, S::Error> {
@@ -81,7 +82,7 @@ pub fn describe(paths: Vec<PathBuf>, progress: &dyn Progress) -> Result<Screen, 
 
 /// Opens an archive, whatever its name is. `here` is where to extract it to.
 pub fn open(path: &Path, here: bool, progress: &dyn Progress) -> Result<Screen, Message> {
-    let locked = LockedView { title: name(path), path: path.to_path_buf(), here, extract: false };
+    let locked = LockedView { title: name(path), path: path.to_path_buf(), here };
     match locked.open(None, progress) {
         Ok(view) => Ok(Screen::Open(view)),
         Err(Error::PasswordNeeded) => Ok(Screen::Locked(locked)),
@@ -124,6 +125,7 @@ impl LockedView {
                 _ => default_folder(&self.path),
             },
             here: self.here,
+            picks: Picks::default(),
             archive: Arc::new(archive),
         })
     }
@@ -154,8 +156,15 @@ fn unnamed_archive(paths: &[PathBuf]) -> PathBuf {
 }
 
 /// What is directly in `folder`, starting with line `from`: folders first, then files.
-pub fn rows(entries: &[Entry], folder: &str, from: usize) -> Vec<Row> {
-    let mut folders: HashMap<&str, u64> = HashMap::new();
+pub fn rows(entries: &[Entry], picks: &Picks, folder: &str, from: usize) -> Vec<Row> {
+    /// All in it, and whether some of it is picked and some isn't.
+    #[derive(Default)]
+    struct Inside {
+        bytes: u64,
+        on: bool,
+        off: bool,
+    }
+    let mut folders: HashMap<&str, Inside> = HashMap::new();
     let mut files = Vec::new();
     for entry in entries {
         let inside = match folder {
@@ -166,8 +175,12 @@ pub fn rows(entries: &[Entry], folder: &str, from: usize) -> Vec<Row> {
         let bytes = if let EntryKind::File { size, .. } = entry.kind { size } else { 0 };
         match inside.split_once('/') {
             Some((name, _)) if !name.is_empty() => {
-                let total = folders.entry(name).or_default();
-                *total = total.saturating_add(bytes);
+                let inside = folders.entry(name).or_default();
+                inside.bytes = inside.bytes.saturating_add(bytes);
+                let picked = !picks.is_empty() && picks.has(&entry.path);
+                inside.on |= picked;
+                // A folder has no tick of its own if all its files were picked one by one.
+                inside.off |= !picked && !matches!(entry.kind, EntryKind::Dir);
             }
             _ if matches!(entry.kind, EntryKind::Dir) => {
                 folders.entry(inside).or_default();
@@ -175,18 +188,34 @@ pub fn rows(entries: &[Entry], folder: &str, from: usize) -> Vec<Row> {
             _ => files.push((inside, bytes)),
         }
     }
-    let by_name = |rows: &mut Vec<(&str, u64)>| rows.sort_by_cached_key(|row| fold_case(row.0));
-    let mut folders: Vec<_> = folders.into_iter().collect();
-    by_name(&mut folders);
-    by_name(&mut files);
-    let row = |(name, bytes): (&str, u64), is_folder| Row {
+    let path = |name: &str| match folder {
+        "" => name.to_owned(),
+        _ => format!("{folder}/{name}"),
+    };
+    let row = |name: &str, bytes, is_folder, picked: Option<Picked>| Row {
         name: name.to_owned(),
-        path: if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") },
         bytes,
         folder: is_folder,
+        picked: picked.unwrap_or(match picks.has(&path(name)) {
+            true => Picked::All,
+            false => Picked::None,
+        }),
+        path: path(name),
     };
-    let folders = folders.into_iter().map(|line| row(line, true));
-    folders.chain(files.into_iter().map(|line| row(line, false))).skip(from).take(ROWS).collect()
+    let mut folders: Vec<_> = folders.into_iter().collect();
+    folders.sort_by_cached_key(|(name, _)| fold_case(name));
+    files.sort_by_cached_key(|(name, _)| fold_case(name));
+    let folders = folders.into_iter().map(|(name, inside)| {
+        let picked = match (inside.on, inside.off) {
+            (true, true) => Some(Picked::Some),
+            (true, false) => Some(Picked::All),
+            (false, true) => Some(Picked::None),
+            (false, false) => None,
+        };
+        row(name, inside.bytes, true, picked)
+    });
+    let files = files.into_iter().map(|(name, bytes)| row(name, bytes, false, None));
+    folders.chain(files).skip(from).take(ROWS).collect()
 }
 
 #[cfg(test)]
@@ -349,7 +378,7 @@ mod tests {
     }
 
     fn row(name: &str, path: &str, bytes: u64, folder: bool) -> Row {
-        Row { name: name.into(), path: path.into(), bytes, folder }
+        Row { name: name.into(), path: path.into(), bytes, folder, picked: Picked::None }
     }
 
     #[test]
@@ -364,7 +393,7 @@ mod tests {
             entry("audio/song", Some(7)),
         ];
         assert_eq!(
-            rows(&entries, "", 0),
+            rows(&entries, &Picks::default(), "", 0),
             [
                 row("audio", "audio", 7, true),
                 row("Zebra", "Zebra", 11, true),
@@ -373,30 +402,30 @@ mod tests {
             ]
         );
         assert_eq!(
-            rows(&entries, "Zebra", 0),
+            rows(&entries, &Picks::default(), "Zebra", 0),
             [row("deep", "Zebra/deep", 10, true), row("y", "Zebra/y", 1, false)]
         );
-        assert_eq!(rows(&entries, "Zeb", 0), []);
+        assert_eq!(rows(&entries, &Picks::default(), "Zeb", 0), []);
     }
 
     #[test]
     fn long_lists_come_in_parts() {
         let entries: Vec<_> = (0..1200).map(|i| entry(&format!("{i:04}"), Some(i))).collect();
-        assert_eq!(rows(&entries, "", 0).len(), 500);
-        let last = rows(&entries, "", 1000);
+        assert_eq!(rows(&entries, &Picks::default(), "", 0).len(), 500);
+        let last = rows(&entries, &Picks::default(), "", 1000);
         assert_eq!((last.len(), &*last[0].name), (200, "1000"));
-        assert_eq!(rows(&entries, "", 1200), []);
+        assert_eq!(rows(&entries, &Picks::default(), "", 1200), []);
     }
 
     #[test]
     fn odd_names_from_a_hostile_archive_do_no_harm() {
         let entries = [entry("", Some(1)), entry("/x", Some(2)), entry("a//b", Some(u64::MAX))];
-        let all = rows(&entries, "", 0);
+        let all = rows(&entries, &Picks::default(), "", 0);
         assert_eq!(
             all,
             [row("a", "a", u64::MAX, true), row("", "", 1, false), row("/x", "/x", 2, false)]
         );
-        assert_eq!(rows(&entries, "a", 0), [row("/b", "a//b", u64::MAX, false)]);
+        assert_eq!(rows(&entries, &Picks::default(), "a", 0), [row("/b", "a//b", u64::MAX, false)]);
     }
 
     struct Cancelled;

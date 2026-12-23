@@ -11,7 +11,7 @@
 </head>
 <body>
 <header class="bar" data-tauri-drag-region>
-  <svg class="logo" role="img" aria-label="zipit" viewBox="0 0 256 256"><rect width="256" height="256" rx="58" fill="#2f5bea"/><path d="M66 62H190V96L118 160H190V194H66V160L138 96H66Z" fill="#fff"/></svg>
+  <span class="logo" role="img" aria-label="zipit"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="58" fill="#2f5bea"/><path d="M66 62H190V96L118 160H190V194H66V160L138 96H66Z" fill="#fff"/></svg>ipit</span>
   <button id="settings" aria-label="Settings" aria-expanded="false" aria-controls="themes"><svg viewBox="0 0 14 14" aria-hidden="true"><path d="M1 4h6M11 4h2M1 10h2M7 10h6"/><circle cx="9" cy="4" r="1.8"/><circle cx="5" cy="10" r="1.8"/></svg></button>
   <div class="themes" id="themes" role="group" aria-label="Theme and about" hidden>
     <button data-pick="system"><i></i>Match Windows</button>
@@ -61,9 +61,9 @@
     <p id="wrong" role="alert"></p>
   </div>
   <div class="where" id="where" hidden><button class="link" id="up">Back</button><span id="folder" class="muted"></span></div>
-  <div class="list num" id="files" role="listbox" tabindex="0" aria-label="Contents"></div>
+  <div class="list num" id="files" role="listbox" tabindex="0" aria-label="Contents" aria-multiselectable="true"></div>
   <div class="dest" id="extract-to"><span class="muted">Extract to</span><span class="path"><bdi data-text="dest"></bdi></span><button class="link" data-call="change_dest" aria-label="Change where to extract">Change</button></div>
-  <div class="foot"><button class="quiet" data-call="home" data-escape>Cancel</button><button class="primary" data-go data-first>Extract all</button></div>
+  <div class="foot"><button class="quiet aside" id="test" title="Look for damage without extracting anything">Test</button><button class="quiet" data-call="home" data-escape>Cancel</button><button class="primary" id="extract" data-go data-first></button></div>
 </section>
 
 <section class="screen" id="working" hidden>
@@ -92,6 +92,14 @@
   <div class="gap" id="lines"></div>
   <ul class="list reasons" id="left-out" tabindex="0" aria-label="Files that were left out"></ul>
   <div class="foot"><button class="quiet" data-call="home" data-escape>Back to start</button><button class="primary" data-call="show_result" data-first>Show in folder</button></div>
+</section>
+
+<section class="screen" id="tested" hidden>
+  <h1 data-text="title"></h1>
+  <p class="muted num" data-text="about"></p>
+  <p class="muted gap" data-text="note"></p>
+  <ul class="list reasons" id="problems" tabindex="0" aria-label="Problems"></ul>
+  <div class="foot"><button class="primary" data-call="back" data-escape data-first>Back</button></div>
 </section>
 
 <section class="screen" id="failed" hidden>

@@ -5,6 +5,8 @@
 mod browser;
 mod gather;
 mod jobs;
+mod looks;
+mod picks;
 mod session;
 mod settings;
 mod several;
@@ -12,15 +14,18 @@ mod start;
 mod view;
 mod words;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tauri::ipc::Channel;
-use tauri::{DragDropEvent, Manager, State, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    DragDropEvent, Manager, RunEvent, State, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
 use gather::Gathering;
+use looks::Looks;
 use session::{Choice, Dest, Packing, Session, ToPage};
 use settings::{Settings, Theme};
 use start::Start;
@@ -103,6 +108,22 @@ fn rows(app: State<App>, folder: &str, from: usize) -> Vec<Row> {
 #[tauri::command]
 fn go(app: State<App>, packing: Packing, password: Option<String>) {
     app.session.go(packing, password);
+}
+
+/// Returns what the main button does then.
+#[tauri::command(async)]
+fn pick(app: State<App>, path: &str, on: bool) -> String {
+    app.session.pick(path, on)
+}
+
+#[tauri::command]
+fn view(app: State<App>, name: String, password: Option<String>) {
+    app.session.view(name, password);
+}
+
+#[tauri::command]
+fn test(app: State<App>, password: Option<String>) {
+    app.session.test(password);
 }
 
 #[tauri::command]
@@ -216,12 +237,15 @@ fn set_up(
     let theme = Settings::load(&settings_folder).theme;
     let page = Page::default();
     let to_page = page.clone();
-    let session = Session::new(move |message| {
+    let send = move |message| {
         if let Some(page) = &*lock(&to_page) {
             // Fails only if the window is gone.
             let _ = page.send(message);
         }
-    });
+    };
+    let looks = test_settings().unwrap_or_else(std::env::temp_dir).join("zipit-looks");
+    let session = Session::new(send, show_in_its_app, Looks::new(looks.clone()));
+    std::thread::spawn(move || looks::clean_old(&looks));
     let start = Mutex::new(Some((start, gathering)));
     app.manage(App { session, page, start, settings_folder });
 
@@ -241,6 +265,15 @@ fn set_up(
     use_background(&window, theme);
     window.show()?;
     Ok(())
+}
+
+/// Opens a file from an archive in the app it belongs to.
+fn show_in_its_app(path: &Path) -> Result<(), String> {
+    if let Some(folder) = test_settings() {
+        return std::fs::write(folder.join("shown"), path.display().to_string())
+            .map_err(|e| e.to_string());
+    }
+    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| e.to_string())
 }
 
 /// Tests must not change the user's settings or cover their screen.
@@ -272,6 +305,9 @@ fn main() {
             change_dest,
             rows,
             go,
+            pick,
+            view,
+            test,
             answer,
             back,
             home,
@@ -284,6 +320,11 @@ fn main() {
         ])
         .on_window_event(heard)
         .setup(move |app| set_up(app, start, gathering))
-        .run(tauri::generate_context!())
-        .expect("the window could not be opened");
+        .build(tauri::generate_context!())
+        .expect("the window could not be opened")
+        .run(|app, event| {
+            if let (RunEvent::Exit, Some(app)) = (event, app.try_state::<App>()) {
+                app.session.clean_up();
+            }
+        });
 }

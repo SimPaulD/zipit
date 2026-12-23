@@ -15,6 +15,8 @@ pub enum Start {
     ExtractHere(Vec<PathBuf>),
     /// Extract each archive into a folder of its own beside it.
     ExtractToFolder(Vec<PathBuf>),
+    /// Look for damage in each archive.
+    Test(Vec<PathBuf>),
 }
 
 impl Start {
@@ -26,6 +28,7 @@ impl Start {
             Start::Pack(paths) => Some(("pack", paths)),
             Start::ExtractHere(paths) => Some(("extract-here", paths)),
             Start::ExtractToFolder(paths) => Some(("extract-to-folder", paths)),
+            Start::Test(paths) => Some(("test", paths)),
         }
     }
 }
@@ -46,6 +49,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Start {
         Some(Some("--pack")) => some(paths.collect(), Start::Pack),
         Some(Some("--extract-here")) => some(paths.collect(), Start::ExtractHere),
         Some(Some("--extract-to-folder")) => some(paths.collect(), Start::ExtractToFolder),
+        Some(Some("--test")) => some(paths.collect(), Start::Test),
         Some(_) => Start::Empty,
     }
 }
@@ -75,7 +79,9 @@ mod tests {
         );
         let all = vec![a.clone()];
         assert_eq!(start(&["--extract-here", r"C:\a b\ü.zipit"]), Start::ExtractHere(all.clone()));
-        assert_eq!(start(&["--extract-to-folder", r"C:\a b\ü.zipit"]), Start::ExtractToFolder(all));
+        let to_folder = start(&["--extract-to-folder", r"C:\a b\ü.zipit"]);
+        assert_eq!(to_folder, Start::ExtractToFolder(all.clone()));
+        assert_eq!(start(&["--test", r"C:\a b\ü.zipit"]), Start::Test(all));
     }
 
     #[test]

@@ -9,7 +9,7 @@ const screens = all(".screen");
 
 let mode = "balanced";
 let waiting; // shows "Reading…" only if it takes a moment
-let fresh = true; // whether something was read since an archive was shown
+let returnTo; // what had the focus before something was done with the open archive
 let announced = 0;
 
 function call(command, args) {
@@ -30,8 +30,7 @@ function hear(message) {
     case "askToStop": return askToStop(message);
   }
   clearTimeout(waiting);
-  if (message.is === "reading") {
-    fresh = true;
+  if (message.is === "reading" || message.quick) {
     waiting = setTimeout(() => show(message), 200);
   } else {
     show(message);
@@ -47,28 +46,29 @@ function show(message) {
     element.hidden = text === "";
   }
   // It is only kept to be corrected, or if just the destination was changed.
-  if (message.is === "open" ? fresh && !message.wrong : message.is !== "reading") forget();
-  if (message.is === "open") fresh = false;
+  if (message.is === "open" ? message.fresh : message.is !== "reading") forget();
   fill[message.is]?.(message);
   for (const other of screens) other.hidden = other !== screen;
   if ($("stop").open) $("stop").close();
   menu(false);
   screen.scrollTop = 0;
-  const first = all("[data-first]", screen).find((element) => !element.hidden);
+  const before = message.is === "open" && !message.fresh && !message.wrong && returnTo;
+  const first = before?.offsetParent ? before : all("[data-first]", screen).find((element) => !element.hidden);
   first?.focus({ preventScroll: true });
   if (first === password) password.select();
   say([message.title ?? message.big, message.about, message.detail, ...(message.lines ?? [])].filter(Boolean).join(". "));
 }
 
 const fill = {
-  open({ lock, wrong }) {
+  open({ lock, wrong, action, fresh }) {
     const secret = lock === "names";
     $("secret").hidden = lock === "none";
     password.toggleAttribute("data-first", lock !== "none");
     $("wrong").textContent = wrong ? "That password is wrong" : "";
     files.hidden = $("extract-to").hidden = secret;
-    $("open").querySelector("[data-go]").textContent = secret ? "Open" : "Extract all";
-    openFolder("");
+    $("extract").textContent = action;
+    $("test").hidden = secret || action === $("test").textContent;
+    if (fresh) openFolder("");
   },
   working() {
     announced = 0;
@@ -87,6 +87,10 @@ const fill = {
     $("lines").replaceChildren(...lines.map((text) => Object.assign(document.createElement("p"), { textContent: text })));
     $("left-out").hidden = leftOut.length === 0;
     $("left-out").replaceChildren(...leftOut.map(([name, reason]) => line("li", name, reason)));
+  },
+  tested({ problems }) {
+    $("problems").hidden = problems.length === 0;
+    $("problems").replaceChildren(...problems.map(([name, reason]) => line("li", name, reason)));
   },
 };
 
@@ -150,9 +154,11 @@ async function more(select) {
     element.id = `file-${first + i}`;
     element.setAttribute("role", "option");
     element.setAttribute("aria-selected", "false");
+    element.setAttribute("aria-checked", { all: true, some: "mixed", none: false }[row.picked]);
+    element.prepend(Object.assign(document.createElement("span"), { className: "tick" }));
+    element.dataset.path = row.path;
     if (row.folder) {
       element.className = "folder";
-      element.dataset.path = row.path;
       element.setAttribute("aria-label", `${row.name}, folder, ${row.size}`);
     }
     return element;
@@ -178,17 +184,37 @@ function up() {
 files.addEventListener("scroll", () => {
   if (files.scrollTop + 2 * files.clientHeight > files.scrollHeight) more();
 });
-files.addEventListener("click", ({ target }) => {
+/** Picks these lines to extract, or puts them back. */
+async function pick(path, rows, on) {
+  for (const row of rows) row.setAttribute("aria-checked", on);
+  const mine = request;
+  const action = await call("pick", { path, on });
+  if (action && mine === request) $("extract").textContent = action;
+  if (action) say(action);
+}
+
+const isPicked = (row) => row.getAttribute("aria-checked") === "true";
+
+files.addEventListener("click", ({ target, detail, ctrlKey }) => {
   const row = target.closest("[role=option]");
-  if (row?.dataset.path !== undefined) openFolder(row.dataset.path);
-  else if (row) choose([...files.children].indexOf(row));
+  if (!row) return;
+  const isFolder = row.classList.contains("folder");
+  const toPick = ctrlKey || target.closest(".tick");
+  if (toPick || !isFolder) choose([...files.children].indexOf(row));
+  if (toPick) pick(row.dataset.path, [row], !isPicked(row));
+  else if (isFolder) openFolder(row.dataset.path);
+  else if (detail === 2) start("view", { name: row.dataset.path });
 });
 files.addEventListener("keydown", (event) => {
   const page = Math.max(1, Math.floor(files.clientHeight / (files.firstElementChild?.offsetHeight || 1)) - 1);
   const steps = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -Infinity, End: Infinity };
+  const row = files.children[chosen()];
   if (event.key in steps) choose(chosen() + steps[event.key]);
-  else if (event.key === "Enter") files.children[chosen()]?.click();
-  else return;
+  else if (event.key === "a" && event.ctrlKey) pick(folder, files.children, ![...files.children].every(isPicked));
+  else if (event.key === " ") row && pick(row.dataset.path, [row], !isPicked(row));
+  else if (event.key !== "Enter") return;
+  else if (row?.classList.contains("folder")) openFolder(row.dataset.path);
+  else if (row) start("view", { name: row.dataset.path });
   event.preventDefault();
 });
 $("up").addEventListener("click", () => {
@@ -210,14 +236,18 @@ function reveal(shown) {
   $("reveal").setAttribute("aria-label", `${$("reveal").textContent} the password`);
 }
 
-function go() {
+/** Does something with what is shown, once there is a password if it needs one. */
+function start(command, args) {
   const secret = !$("open").hidden && !$("secret").hidden;
   if (secret && password.value === "") {
     $("wrong").textContent = "Enter the password first";
     return password.focus();
   }
-  call("go", { packing: mode, password: secret ? password.value : null });
+  returnTo = document.activeElement;
+  call(command, { ...args, password: secret ? password.value : null });
 }
+
+const go = () => start("go", { packing: mode });
 
 password.addEventListener("keydown", (event) => {
   if (event.key === "Enter") go();
@@ -275,18 +305,19 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("click", ({ target }) => {
   const button = target.closest("button");
-  const { call: command, answer, mode: picked, pick, go: start, show: file } = button?.dataset ?? {};
+  const { call: command, answer, mode: picked, pick: newTheme, go: main, show: file } = button?.dataset ?? {};
   if (button === $("settings")) return menu($("themes").hidden);
   if (!target.closest("#themes")) menu(false);
   if (command) call(command);
-  else if (start !== undefined) go();
+  else if (main !== undefined) go();
+  else if (button === $("test")) start("test");
   else if (answer) call("answer", { choice: answer });
   else if (button === $("reveal")) reveal(password.type === "password");
   else if (button === $("go-on")) $("stop").close();
   else if (button === $("about-zipit")) about();
   else if (button === $("about-close")) $("about").close();
   else if (file) showFile(file);
-  else if (pick) pickTheme(pick);
+  else if (newTheme) pickTheme(newTheme);
   else if (picked) {
     mode = picked;
     for (const other of all("[data-mode]")) other.setAttribute("aria-pressed", other === button);

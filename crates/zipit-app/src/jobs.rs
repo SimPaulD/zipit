@@ -1,18 +1,21 @@
 //! Runs one job at a time beside the window, and reports about it.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
+use zipit_core::format::{Entry, EntryKind};
 use zipit_core::names::without_double_folder;
 use zipit_core::{
     Archive, Error, Existing, ExtractOptions, Mode, PackOptions, Progress, Skipped, extract, pack,
-    winfs,
+    test_archive, winfs,
 };
 
+use crate::picks::Picks;
 use crate::words::{Message, explain, plain};
 
 pub enum Job {
@@ -26,8 +29,19 @@ pub enum Job {
     Extract {
         archive: Arc<Archive>,
         dest: PathBuf,
+        picks: Picks,
         own_folder: bool,
         existing: Existing,
+    },
+    /// Looks for damage and writes nothing.
+    Test {
+        archive: Arc<Archive>,
+    },
+    /// Extracts one file into this empty folder, to be shown by another app.
+    View {
+        archive: Arc<Archive>,
+        name: String,
+        folder: PathBuf,
     },
 }
 
@@ -40,6 +54,8 @@ pub enum Event {
         examples: Vec<String>,
     },
     Finished(Summary),
+    /// This file can be shown now.
+    View(PathBuf),
     Failed(Message),
     Cancelled,
 }
@@ -59,8 +75,10 @@ pub struct Position {
 pub struct Summary {
     /// The new archive, or the folder with the extracted files.
     pub path: PathBuf,
-    /// How many archives were extracted.
+    /// How many archives were extracted or tested.
     pub archives: u64,
+    /// They were only tested.
+    pub tested: bool,
     pub files: u64,
     pub bytes: u64,
     /// The size of the new archive.
@@ -99,8 +117,9 @@ impl Job {
                     Err(error) => error.into(),
                 }
             }
-            Job::Extract { archive, dest, own_folder, existing } => {
-                let options = ExtractOptions { existing, ..ExtractOptions::default() };
+            Job::Extract { archive, picks, dest, own_folder, existing } => {
+                let only = picks.names(archive.entries());
+                let options = ExtractOptions { only, existing, ..ExtractOptions::default() };
                 let into = match own_folder {
                     true => without_double_folder(archive.entries(), dest.clone()),
                     false => dest.clone(),
@@ -128,8 +147,55 @@ impl Job {
                     Err(error) => error.into(),
                 }
             }
+            Job::Test { archive } => match test_archive(&archive, progress) {
+                Ok(damaged) => {
+                    let entries = archive.entries().iter();
+                    let is_file = |entry: &&Entry| matches!(entry.kind, EntryKind::File { .. });
+                    Event::Finished(Summary {
+                        tested: true,
+                        archives: 1,
+                        files: entries.filter(is_file).count() as u64,
+                        bytes: archive.total_size(),
+                        unchecked: !archive.kind().has_checksums(),
+                        skipped: in_words(damaged),
+                        ..Summary::default()
+                    })
+                }
+                Err(error) => error.into(),
+            },
+            Job::View { archive, name, folder } => {
+                view(&archive, name, &folder, progress).map_or_else(|event| event, Event::View)
+            }
         }
     }
+}
+
+/// Its folders in the archive are left out, because many apps can't open long paths.
+fn view(
+    archive: &Archive,
+    name: String,
+    folder: &Path,
+    progress: &dyn Progress,
+) -> Result<PathBuf, Event> {
+    let cant =
+        |detail| Event::Failed(Message { title: "This file can't be opened".to_owned(), detail });
+    let path = folder.join(name.replace('/', r"\"));
+    let options = ExtractOptions { only: vec![name], ..ExtractOptions::default() };
+    let report = extract(archive, folder, &options, progress)?;
+    if let Some(item) = report.skipped.first() {
+        return Err(cant(plain(&item.reason)));
+    }
+    let short = folder.join(path.file_name().unwrap_or_default());
+    let path = if fs::rename(&path, &short).is_ok() { short } else { path };
+    protect(&path).map_err(|e| cant(plain(&e.to_string())))?;
+    Ok(path)
+}
+
+/// What is changed there would be lost, so other apps should say that it can't be.
+fn protect(path: &Path) -> io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions)
 }
 
 fn in_words(skipped: Vec<Skipped>) -> Vec<(String, String)> {
@@ -295,7 +361,8 @@ mod tests {
 
     fn extract_job(archive: &Path, dest: &Path, existing: Existing) -> Job {
         let archive = Arc::new(Archive::open(archive).unwrap());
-        Job::Extract { archive, dest: dest.into(), own_folder: true, existing }
+        let picks = Picks::default();
+        Job::Extract { archive, picks, dest: dest.into(), own_folder: true, existing }
     }
 
     /// Runs a job and returns its progress and its last event.
