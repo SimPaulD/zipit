@@ -4,6 +4,7 @@ pub mod builder;
 pub mod codec;
 pub mod format;
 mod error;
+mod pack;
 pub mod safe_path;
 pub mod scan;
 pub mod winfs;
@@ -11,6 +12,20 @@ pub mod winfs;
 use std::path::PathBuf;
 
 pub use error::{Error, Result};
+pub use pack::{PackOptions, PackReport, pack};
+
+/// Lets a window or terminal follow long work and cancel it.
+pub trait Progress: Sync {
+    /// `done` of `total` original bytes are finished; `packed` is the archive's size so far.
+    fn update(&self, _done: u64, _total: u64, _packed: u64) {}
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// For callers that don't need progress.
+impl Progress for () {}
 
 /// Something that was left out, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,4 +53,8 @@ impl Mode {
             Mode::Max => 64 * MIB,
         }
     }
+}
+
+fn all_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
