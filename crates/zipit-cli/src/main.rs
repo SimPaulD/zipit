@@ -13,6 +13,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use zipit_core::format::EntryKind;
+use zipit_core::names::{default_archive, default_folder};
+use zipit_core::words::{count, saving, size};
 use zipit_core::{
     Archive, Error, Existing, ExtractOptions, Mode, PackOptions, Progress, Skipped, extract, pack,
     test_archive,
@@ -180,8 +182,7 @@ fn run_extract(
     let archive = Archive::open(path).map_err(|e| explain(e, path))?;
     let dest = match output {
         Some(folder) => without_quote(folder),
-        None if path.extension().is_some() => path.with_extension(""),
-        None => return Err(Failure::WrongUsage("choose a folder to extract into with -o".into())),
+        None => default_folder(path),
     };
     let full = std::path::absolute(&dest).unwrap_or_else(|_| dest.clone());
     match &only {
@@ -276,20 +277,6 @@ fn explain(e: Error, path: &Path) -> Failure {
     })
 }
 
-/// Beside the first item and named after it. A drive has no obvious name, and an archive
-/// can't be packed into itself.
-fn default_archive(paths: &[PathBuf]) -> Option<PathBuf> {
-    let path = std::path::absolute(paths.first()?).ok()?;
-    let mut name = if path.is_file() { path.file_stem() } else { path.file_name() }?.to_owned();
-    name.push(".zipit");
-    let archive = path.with_file_name(name);
-    let is_archive = |path: &PathBuf| {
-        std::path::absolute(path)
-            .is_ok_and(|path| path.as_os_str().eq_ignore_ascii_case(archive.as_os_str()))
-    };
-    (!paths.iter().any(is_archive)).then_some(archive)
-}
-
 /// The shell turns `"C:\My Games\"` into a path that ends with a quote.
 fn without_quote(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(|text| text.strip_suffix('"')) {
@@ -306,32 +293,6 @@ fn shown(path: &Path) -> String {
 fn contents(archive: &Archive) -> String {
     let files = archive.entries().iter().filter(|e| matches!(e.kind, EntryKind::File { .. }));
     format!("{}, {}", count(files.count() as u64, "file"), size(archive.total_size()))
-}
-
-fn count(n: u64, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
-}
-
-/// In units of 1024, as Windows shows them.
-fn size(bytes: u64) -> String {
-    let mut value = bytes as f64;
-    let mut unit = "B";
-    for larger in ["KB", "MB", "GB", "TB"] {
-        // 1023.95 would be rounded to 1024.0.
-        if value < 1023.95 {
-            break;
-        }
-        value /= 1024.0;
-        unit = larger;
-    }
-    if unit == "B" { format!("{bytes} B") } else { format!("{value:.1} {unit}") }
-}
-
-fn saving(before: u64, after: u64) -> String {
-    if after >= before {
-        return "not smaller".to_owned();
-    }
-    format!("{:.0}% smaller", (before - after) as f64 / before as f64 * 100.0)
 }
 
 /// Hidden by indicatif when the output isn't a terminal.
@@ -365,28 +326,6 @@ impl Progress for Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sizes_look_like_in_windows() {
-        let cases = [
-            (0, "0 B"),
-            (1023, "1023 B"),
-            (1024, "1.0 KB"),
-            (1_048_575, "1.0 MB"),
-            (51_754_355_917, "48.2 GB"),
-            (u64::MAX, "16777216.0 TB"),
-        ];
-        for (bytes, want) in cases {
-            assert_eq!(size(bytes), want);
-        }
-    }
-
-    #[test]
-    fn savings_are_rounded_and_never_negative() {
-        assert_eq!(saving(482, 318), "34% smaller");
-        assert_eq!(saving(10, 12), "not smaller");
-        assert_eq!(saving(0, 100), "not smaller");
-    }
 
     #[test]
     fn names_cannot_control_the_terminal() {

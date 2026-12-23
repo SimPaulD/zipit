@@ -1,0 +1,151 @@
+//! What the window says about time and problems, without technical words.
+
+use std::io::{self, ErrorKind};
+use std::path::Path;
+
+use serde::Serialize;
+use zipit_core::Error;
+use zipit_core::words::{count, size};
+
+/// Something to tell the user.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Message {
+    pub title: String,
+    /// More about it, or nothing.
+    pub detail: String,
+}
+
+/// How long it will still take.
+pub fn left(seconds: u64) -> String {
+    let minutes = (seconds + 30) / 60;
+    if seconds < 60 {
+        "Less than a minute left".to_owned()
+    } else if minutes < 60 {
+        format!("About {minutes} min left")
+    } else {
+        // More detail would only make it jump around.
+        let tens = (minutes + 5) / 10;
+        match (tens / 6, tens % 6) {
+            (hours, 0) => format!("About {hours} h left"),
+            (hours, tens) => format!("About {hours} h {tens}0 min left"),
+        }
+    }
+}
+
+pub fn explain(error: &Error) -> Message {
+    let at = |path: &Path| path.display().to_string();
+    let (title, detail) = match error {
+        Error::Io { path, source } => {
+            let title = match source.kind() {
+                ErrorKind::StorageFull => "There isn't enough space",
+                ErrorKind::PermissionDenied => "Windows doesn't allow this",
+                ErrorKind::NotFound => "Something wasn't found",
+                _ => "Windows reported a problem",
+            };
+            (title, format!("{}\n{}", at(path), plain(source)))
+        }
+        Error::NotAnArchive => {
+            ("This isn't a zipit archive", "It may be damaged, or be another type.".to_owned())
+        }
+        Error::Damaged(what) => ("This archive is damaged", sentence(what)),
+        Error::NewerVersion => {
+            ("This archive needs a newer zipit", "It was made by a later version.".to_owned())
+        }
+        Error::OutputExists(path) => ("This name is already taken", at(path)),
+        Error::OutputIsInput(path) => (
+            "Choose another name",
+            format!("{}\nThis is one of the files to pack, and would be replaced.", at(path)),
+        ),
+        Error::WouldOverwrite(files) => {
+            let exist = if files.len() == 1 { "exists" } else { "exist" };
+            let title = format!("{} already {exist}", count(files.len() as u64, "file"));
+            let examples: Vec<_> = files.iter().take(5).map(|file| at(file)).collect();
+            return Message { title, detail: examples.join("\n") };
+        }
+        Error::NotEnoughSpace { needed, free } => {
+            ("There isn't enough space", format!("{} needed, {} free.", size(*needed), size(*free)))
+        }
+        Error::NotEnoughMemory => (
+            "This archive is too large for this PC",
+            "Its list of files needs more memory than this PC can spare.".to_owned(),
+        ),
+        Error::NoSuchEntry(name) => ("This isn't in the archive", name.clone()),
+        Error::NothingToPack => ("There is nothing to pack", String::new()),
+        Error::Compression(why) => ("This couldn't be packed", why.clone()),
+        Error::Cancelled => ("Cancelled", String::new()),
+    };
+    Message { title: title.to_owned(), detail }
+}
+
+/// Without the number that Rust adds.
+pub fn plain(error: &io::Error) -> String {
+    let text = error.to_string();
+    text.split(" (os error").next().unwrap_or(&text).to_owned()
+}
+
+fn sentence(text: &str) -> String {
+    let mut letters = text.chars();
+    match letters.next() {
+        Some(first) => format!("{}{}.", first.to_uppercase(), letters.as_str()),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn times_are_rough() {
+        for (seconds, want) in [
+            (0, "Less than a minute left"),
+            (40, "Less than a minute left"),
+            (61, "About 1 min left"),
+            (170, "About 3 min left"),
+            (3500, "About 58 min left"),
+            (3590, "About 1 h left"),
+            (5400, "About 1 h 30 min left"),
+            (7300, "About 2 h left"),
+        ] {
+            assert_eq!(left(seconds), want, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn problems_are_explained_in_plain_words() {
+        let path = || PathBuf::from(r"D:\MyGame.zipit");
+        let io = |code| Error::Io { path: path(), source: io::Error::from_raw_os_error(code) };
+        for (error, title, detail) in [
+            (io(112), "There isn't enough space", r"D:\MyGame.zipit"),
+            (io(5), "Windows doesn't allow this", r"D:\MyGame.zipit"),
+            (io(3), "Something wasn't found", r"D:\MyGame.zipit"),
+            (io(1117), "Windows reported a problem", r"D:\MyGame.zipit"),
+            (Error::NotAnArchive, "This isn't a zipit archive", ""),
+            (
+                Error::Damaged("the file is cut short".into()),
+                "This archive is damaged",
+                "The file is cut short.",
+            ),
+            (Error::NewerVersion, "This archive needs a newer zipit", ""),
+            (Error::OutputExists(path()), "This name is already taken", r"D:\MyGame.zipit"),
+            (Error::OutputIsInput(path()), "Choose another name", r"D:\MyGame.zipit"),
+            (Error::WouldOverwrite(vec![path()]), "1 file already exists", r"D:\MyGame.zipit"),
+            (
+                Error::NotEnoughSpace { needed: 2048, free: 1024 },
+                "There isn't enough space",
+                "2.0 KB needed, 1.0 KB free.",
+            ),
+            (Error::NotEnoughMemory, "This archive is too large for this PC", ""),
+            (Error::NoSuchEntry("a.txt".into()), "This isn't in the archive", "a.txt"),
+            (Error::NothingToPack, "There is nothing to pack", ""),
+            (Error::Compression("zstd: 12".into()), "This couldn't be packed", "zstd: 12"),
+            (Error::Cancelled, "Cancelled", ""),
+        ] {
+            let message = explain(&error);
+            assert_eq!(message.title, title, "{error:?}");
+            assert!(message.detail.contains(detail), "{error:?}: {}", message.detail);
+            assert!(!message.detail.contains("os error"), "{}", message.detail);
+        }
+    }
+}

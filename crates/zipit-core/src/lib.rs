@@ -5,11 +5,13 @@ pub mod codec;
 mod error;
 mod extract;
 pub mod format;
+pub mod names;
 mod pack;
 pub mod safe_path;
 pub mod scan;
 pub mod sink;
 pub mod winfs;
+pub mod words;
 
 use std::path::PathBuf;
 
