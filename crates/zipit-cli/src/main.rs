@@ -269,7 +269,7 @@ fn run_test(path: &Path) -> Outcome {
 fn explain(e: Error, path: &Path) -> Failure {
     let path = shown(path);
     Failure::Failed(match e {
-        Error::NotAnArchive => format!("{path} is not a zipit archive"),
+        Error::NotAnArchive => format!("{path} is not an archive zipit can open"),
         Error::Damaged(_) | Error::NewerVersion => format!("{path}: {e}"),
         Error::NotEnoughSpace { needed, free } => {
             format!("not enough free space: {} needed, {} available", size(needed), size(free))

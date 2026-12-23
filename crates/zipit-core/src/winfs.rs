@@ -22,6 +22,8 @@ use windows_sys::Win32::System::Power::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
+use crate::other::NO_DATE;
+
 pub const READONLY: u32 = 0x1;
 pub const HIDDEN: u32 = 0x2;
 
@@ -111,7 +113,8 @@ pub fn patiently(limit: Duration, mut action: impl FnMut() -> io::Result<()>) ->
     }
 }
 
-/// Sets the modified date in nanoseconds since 1970, and adds the flags that are true.
+/// Sets the modified date in nanoseconds since 1970, unless it is [`NO_DATE`], and adds
+/// the flags that are true.
 pub fn set_date_and_flags(
     file: &File,
     modified_ns: i64,
@@ -122,8 +125,12 @@ pub fn set_date_and_flags(
     const TO_1970: i64 = 116_444_736_000_000_000;
     let flags = if readonly { READONLY } else { 0 } | if hidden { HIDDEN } else { 0 };
     let info = FILE_BASIC_INFO {
-        LastWriteTime: modified_ns.div_euclid(100) + TO_1970,
         // Windows leaves everything that is 0 as it was.
+        LastWriteTime: if modified_ns == NO_DATE {
+            0
+        } else {
+            modified_ns.div_euclid(100) + TO_1970
+        },
         FileAttributes: if flags == 0 { 0 } else { file.metadata()?.file_attributes() | flags },
         ..Default::default()
     };
@@ -231,6 +238,19 @@ mod tests {
         assert_eq!(meta.modified().unwrap(), date);
         assert_eq!(meta.file_attributes() & (READONLY | HIDDEN), READONLY | HIDDEN);
         zipit_testkit::clear_readonly(dir.path());
+    }
+
+    #[test]
+    fn an_unknown_date_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, "").unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        set_date_and_flags(&file, NO_DATE, false, true).unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.modified().unwrap(), before);
+        assert_eq!(after.file_attributes() & HIDDEN, HIDDEN);
     }
 
     #[test]

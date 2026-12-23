@@ -7,34 +7,123 @@ use std::ops::Range;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::thread;
 
 use rayon::prelude::*;
 
 use crate::codec::decompress_block;
 use crate::format::{Entry, EntryKind, Index, read_index};
+use crate::other::parts::Parts;
+use crate::other::{self, Opened, Reader, Run, guarded};
 use crate::safe_path::fold_case;
 use crate::sink::{Existing, ExtractReport, Sink};
-use crate::{Error, Progress, Result, Skipped, winfs};
+use crate::{Error, Kind, Password, Progress, Result, Skipped, winfs};
 
-/// An opened `.zipit` file whose list of contents has been checked.
+/// An opened archive of any type.
 pub struct Archive {
     path: PathBuf,
-    file: File,
+    kind: Kind,
     size: u64,
+    /// Those of other programs only have entries.
     index: Index,
+    left_out: Vec<Skipped>,
     web_mark: Option<Vec<u8>>,
+    content: Content,
+    /// Whether some files need a password.
+    has_lock: bool,
+    /// One that was checked.
+    password: RwLock<Option<Password>>,
+}
+
+enum Content {
+    Zipit(File),
+    Other(Box<dyn Reader>),
 }
 
 impl Archive {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, None, &())
+    }
+
+    /// Some types have no list of their files, so this can take as long as extracting.
+    pub fn open_with(
+        path: &Path,
+        password: Option<&Password>,
+        progress: &dyn Progress,
+    ) -> Result<Self> {
+        let mut parts = Parts::open(path)?;
+        match Kind::of_parts(&mut parts).map_err(|e| Error::from(e).at(path))? {
+            None => Err(Error::NotAnArchive),
+            Some(Kind::Zipit) => Self::open_zipit(path),
+            Some(kind) => {
+                let size = parts.len();
+                let opened = guarded(|| other::open(parts, kind, password, progress));
+                let archive = Self::new_other(path, kind, size, opened.map_err(|e| e.at(path))?);
+                if let Some(password) = password {
+                    archive.unlock(password)?;
+                }
+                Ok(archive)
+            }
+        }
+    }
+
+    fn open_zipit(path: &Path) -> Result<Self> {
         let io_error = |source| Error::Io { path: path.to_path_buf(), source };
         let mut file = File::open(path).map_err(io_error)?;
         let size = file.metadata().map_err(io_error)?.len();
         let index = read_index(&mut file).map_err(|e| e.at(path))?;
-        let web_mark = winfs::read_web_mark(path);
-        Ok(Self { path: path.to_path_buf(), file, size, index, web_mark })
+        Ok(Self {
+            path: path.to_path_buf(),
+            kind: Kind::Zipit,
+            size,
+            index,
+            left_out: Vec::new(),
+            web_mark: winfs::read_web_mark(path),
+            content: Content::Zipit(file),
+            has_lock: false,
+            password: RwLock::default(),
+        })
+    }
+
+    pub(crate) fn new_other(path: &Path, kind: Kind, size: u64, opened: Opened) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            kind,
+            size,
+            index: Index { entries: opened.entries, ..Default::default() },
+            left_out: opened.left_out,
+            web_mark: winfs::read_web_mark(path),
+            content: Content::Other(opened.reader),
+            has_lock: opened.locked,
+            password: RwLock::default(),
+        }
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// What zipit can't extract, for example special files that only Linux has.
+    pub fn left_out(&self) -> &[Skipped] {
+        &self.left_out
+    }
+
+    /// Whether files can't be extracted before [`unlock`](Self::unlock).
+    pub fn locked(&self) -> bool {
+        self.has_lock && self.password.read().unwrap_or_else(PoisonError::into_inner).is_none()
+    }
+
+    /// Remembers the password until this is dropped, if it is right.
+    pub fn unlock(&self, password: &Password) -> Result<()> {
+        if let Content::Other(reader) = &self.content
+            && self.has_lock
+        {
+            guarded(|| reader.check(password)).map_err(|e| e.at(&self.path))?;
+            let mut known = self.password.write().unwrap_or_else(PoisonError::into_inner);
+            *known = Some(password.clone());
+        }
+        Ok(())
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -43,17 +132,38 @@ impl Archive {
 
     /// The size of all files once extracted.
     pub fn total_size(&self) -> u64 {
-        self.entries().iter().map(file_size).fold(0, u64::saturating_add)
+        self.entries().iter().filter_map(Entry::file_size).fold(0, u64::saturating_add)
     }
 
-    fn read_block(&self, block: u32) -> Result<Vec<u8>> {
+    /// Hands the data of these files to `handle`, in any order and from many threads.
+    fn read_files(
+        &self,
+        files: impl Iterator<Item = usize>,
+        (threads, memory_limit): (usize, u64),
+        progress: &dyn Progress,
+        handle: &(dyn Fn(Piece) -> Result<()> + Sync),
+    ) -> Result<()> {
+        match &self.content {
+            Content::Zipit(file) => {
+                read_blocks(self, file, files, threads, memory_limit, progress, handle)
+            }
+            Content::Other(reader) => {
+                let password = self.password.read().unwrap_or_else(PoisonError::into_inner);
+                let limits = (threads, memory_limit);
+                Run::new(self.entries(), limits, password.as_ref(), self.size, progress, handle)
+                    .read(&**reader, files)
+            }
+        }
+    }
+
+    fn read_block(&self, file: &File, block: u32) -> Result<Vec<u8>> {
         let missing = || Error::damaged("a block is missing");
         let block = self.index.blocks.get(block as usize).ok_or_else(missing)?;
         if !block.filters.is_empty() {
             return Err(Error::NewerVersion);
         }
         let mut packed = vec![0; block.packed_len as usize];
-        read_exact_at(&self.file, &mut packed, block.offset)
+        read_exact_at(file, &mut packed, block.offset)
             .map_err(|source| Error::Io { path: self.path.clone(), source })?;
         decompress_block(block.method, &packed, block.raw_len, &block.hash)
     }
@@ -89,6 +199,9 @@ pub fn extract(
     opts: &ExtractOptions,
     progress: &dyn Progress,
 ) -> Result<ExtractReport> {
+    if archive.locked() {
+        return Err(Error::PasswordNeeded);
+    }
     let entries = archive.entries();
     let wanted = match &opts.only {
         None => (0..entries.len()).collect(),
@@ -97,29 +210,33 @@ pub fn extract(
     let mark = archive.web_mark.clone();
     let sink = Sink::prepare(dest, entries, &wanted, opts.existing, mark, progress)?;
     let files = wanted.into_iter().filter(|&i| sink.wants(i));
-    read_files(
-        archive,
-        files,
-        opts.threads,
-        opts.memory_limit,
-        progress,
-        &|piece| match piece.data {
-            Ok(data) => sink.write_at(piece.entry, piece.offset, data),
-            Err(reason) => {
-                sink.fail(piece.entry, reason);
-                Ok(())
-            }
-        },
-    )?;
-    sink.finish()
+    let limits = (opts.threads, opts.memory_limit);
+    archive.read_files(files, limits, progress, &|piece| match piece.data {
+        Ok(data) => sink.write_at(piece.entry, piece.offset, data),
+        Err(reason) => {
+            sink.fail(piece.entry, reason);
+            Ok(())
+        }
+    })?;
+    let mut report = sink.finish()?;
+    let left_out = archive.left_out.iter().filter(|item| match &opts.only {
+        None => true,
+        Some(name) => is_inside(&item.path.to_string_lossy(), &normal_name(name)),
+    });
+    report.skipped.extend(left_out.cloned());
+    Ok(report)
 }
 
-/// Decompresses everything without writing it, and returns the files that are damaged.
+/// Decompresses everything without writing it, and returns the files that are damaged or
+/// can't be extracted.
 pub fn test_archive(archive: &Archive, progress: &dyn Progress) -> Result<Vec<Skipped>> {
+    if archive.locked() {
+        return Err(Error::PasswordNeeded);
+    }
     let ExtractOptions { threads, memory_limit, .. } = ExtractOptions::default();
     let damaged = Mutex::new(BTreeMap::new());
     let files = 0..archive.entries().len();
-    read_files(archive, files, threads, memory_limit, progress, &|piece| {
+    archive.read_files(files, (threads, memory_limit), progress, &|piece| {
         if let Err(reason) = piece.data {
             let mut damaged = damaged.lock().unwrap_or_else(PoisonError::into_inner);
             damaged.entry(piece.entry).or_insert_with(|| reason.to_owned());
@@ -131,39 +248,41 @@ pub fn test_archive(archive: &Archive, progress: &dyn Progress) -> Result<Vec<Sk
     Ok(damaged
         .into_iter()
         .filter_map(|(i, reason)| Some(Skipped { path: name(i)?, reason }))
+        .chain(archive.left_out.iter().cloned())
         .collect())
-}
-
-fn file_size(entry: &Entry) -> u64 {
-    match entry.kind {
-        EntryKind::File { size, .. } => size,
-        _ => 0,
-    }
 }
 
 /// The entry with this name, and everything inside it if it is a folder.
 fn find(entries: &[Entry], name: &str) -> Result<Vec<usize>> {
-    let wanted = fold_case(&name.replace('\\', "/"));
-    let wanted = wanted.trim_matches('/');
-    let is_match = |entry: &Entry| {
-        let path = fold_case(&entry.path);
-        path.strip_prefix(wanted).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    };
+    let folder = normal_name(name);
+    let entries = entries.iter().enumerate();
     let found: Vec<_> =
-        entries.iter().enumerate().filter(|(_, e)| is_match(e)).map(|(i, _)| i).collect();
+        entries.filter(|(_, entry)| is_inside(&entry.path, &folder)).map(|(i, _)| i).collect();
     if found.is_empty() { Err(Error::NoSuchEntry(name.to_owned())) } else { Ok(found) }
 }
 
+/// A name the user gave, in the form that [`is_inside`] compares.
+fn normal_name(name: &str) -> String {
+    fold_case(&name.replace('\\', "/")).trim_matches('/').to_owned()
+}
+
+/// Also true for the folder itself.
+fn is_inside(path: &str, folder: &str) -> bool {
+    let path = fold_case(path);
+    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Part of a file's data, or why it could not be read.
-struct Piece<'a> {
-    entry: usize,
-    offset: u64,
-    data: std::result::Result<&'a [u8], &'a str>,
+pub(crate) struct Piece<'a> {
+    pub entry: usize,
+    pub offset: u64,
+    pub data: std::result::Result<&'a [u8], &'a str>,
 }
 
 /// Decompresses each needed block once and hands its data to every file that uses it.
-fn read_files(
+fn read_blocks(
     archive: &Archive,
+    file: &File,
     files: impl Iterator<Item = usize>,
     threads: usize,
     memory_limit: u64,
@@ -214,7 +333,7 @@ fn read_files(
             }
             let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
             let Some(job) = job else { break };
-            let block = archive.read_block(job.block).map_err(|e| e.to_string());
+            let block = archive.read_block(file, job.block).map_err(|e| e.to_string());
             let write = |part: &Part| -> Result<()> {
                 if progress.cancelled() {
                     return Err(Error::Cancelled);
@@ -366,12 +485,13 @@ mod tests {
         let archive = one_block(dir.path());
         for threads in [1, 4] {
             let used = Mutex::new(HashSet::new());
-            read_files(&archive, 0..100, threads, 1 << 30, &(), &|_| {
-                thread::sleep(Duration::from_millis(1));
-                used.lock().unwrap().insert(thread::current().id());
-                Ok(())
-            })
-            .unwrap();
+            archive
+                .read_files(0..100, (threads, 1 << 30), &(), &|_| {
+                    thread::sleep(Duration::from_millis(1));
+                    used.lock().unwrap().insert(thread::current().id());
+                    Ok(())
+                })
+                .unwrap();
             let used = used.into_inner().unwrap().len();
             assert!(used <= threads && (used > 1) == (threads > 1), "{used} of {threads}");
         }
@@ -392,7 +512,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = one_block(dir.path());
         let handled = AtomicU32::new(0);
-        let result = read_files(&archive, 0..100, 2, 1 << 30, &AfterTen::default(), &|_| {
+        let result = archive.read_files(0..100, (2, 1 << 30), &AfterTen::default(), &|_| {
             handled.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });

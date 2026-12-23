@@ -247,7 +247,7 @@ mod tests {
         fs::write(&path, &data[..data.len() - 20]).unwrap();
         assert_eq!(problem(&path).title, "This archive is damaged");
         fs::write(&path, "").unwrap();
-        assert_eq!(problem(&path).title, "This isn't a zipit archive");
+        assert_eq!(problem(&path).title, "This isn't an archive zipit can open");
     }
 
     #[test]

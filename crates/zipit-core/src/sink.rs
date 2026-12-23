@@ -324,7 +324,7 @@ impl<'a> Sink<'a> {
         for (i, target) in self.targets.iter().enumerate() {
             go_on(self.progress)?;
             let Some(target) = target else { continue };
-            if target.size == 0 {
+            if target.size == 0 && matches!(*lock(&target.state), State::Waiting) {
                 let created = self.create_file(i, target, 0).and_then(|file| {
                     // Only now is there a file to remove if something goes wrong.
                     *lock(&target.state) = State::Done;

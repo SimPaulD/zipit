@@ -10,8 +10,18 @@ pub enum Error {
     /// The drive was unplugged, or someone deleted the folder.
     #[error("{} is no longer there", .0.display())]
     Gone(PathBuf),
-    #[error("this is not a zipit archive")]
+    #[error("this is not an archive zipit can open")]
     NotAnArchive,
+    /// Not even the names can be read without it.
+    #[error("this archive needs a password")]
+    PasswordNeeded,
+    #[error("that password is wrong")]
+    WrongPassword,
+    #[error("{} is missing, which is a part of this archive", .0.display())]
+    MissingPart(PathBuf),
+    /// Names what is in the way, as in "archives that are split this way".
+    #[error("zipit can't open {0}")]
+    NotSupported(String),
     #[error("the archive is damaged: {0}")]
     Damaged(String),
     #[error("this archive was made by a newer version of zipit")]

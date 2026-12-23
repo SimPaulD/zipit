@@ -75,6 +75,16 @@ pub struct Entry {
     pub hidden: bool,
 }
 
+impl Entry {
+    /// `None` for folders and links.
+    pub fn file_size(&self) -> Option<u64> {
+        match self.kind {
+            EntryKind::File { size, .. } => Some(size),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Index {
     pub blocks: Vec<BlockInfo>,

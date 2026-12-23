@@ -143,7 +143,7 @@ fn not_an_archive_is_a_clear_message() {
     fs::write(dir.path().join("photo.jpg"), "not really").unwrap();
     let (code, _, err) = zipit(dir.path(), &["extract", "photo.jpg"]);
     assert_eq!(code, 1);
-    assert!(err.contains("photo.jpg is not a zipit archive"), "{err}");
+    assert!(err.contains("photo.jpg is not an archive zipit can open"), "{err}");
     assert_eq!(zipit(dir.path(), &["list", "missing.zipit"]).0, 1);
 }
 

@@ -53,8 +53,12 @@ pub fn explain(error: &Error) -> Message {
             ),
         ),
         Error::NotAnArchive => {
-            ("This isn't a zipit archive", "It may be damaged, or be another type.".to_owned())
+            ("This isn't an archive zipit can open", "It may be damaged.".to_owned())
         }
+        Error::PasswordNeeded => ("This archive needs a password", String::new()),
+        Error::WrongPassword => ("That password is wrong", String::new()),
+        Error::MissingPart(path) => ("A part of this archive is missing", at(path)),
+        Error::NotSupported(_) => ("zipit can't open this kind yet", format!("{error}.")),
         Error::Damaged(what) => ("This archive is damaged", sentence(what)),
         Error::NewerVersion => {
             ("This archive needs a newer zipit", "It was made by a later version.".to_owned())
@@ -129,7 +133,19 @@ mod tests {
             (io(5), "Windows doesn't allow this", r"D:\MyGame.zipit"),
             (io(3), "Something wasn't found", r"D:\MyGame.zipit"),
             (io(1117), "Windows reported a problem", r"D:\MyGame.zipit"),
-            (Error::NotAnArchive, "This isn't a zipit archive", ""),
+            (Error::NotAnArchive, "This isn't an archive zipit can open", ""),
+            (Error::PasswordNeeded, "This archive needs a password", ""),
+            (Error::WrongPassword, "That password is wrong", ""),
+            (
+                Error::MissingPart(r"D:\a.7z.002".into()),
+                "A part of this archive is missing",
+                r"D:\a.7z.002",
+            ),
+            (
+                Error::NotSupported("archives that are split this way".into()),
+                "zipit can't open this kind yet",
+                "zipit can't open archives that are split this way.",
+            ),
             (
                 Error::Damaged("the file is cut short".into()),
                 "This archive is damaged",

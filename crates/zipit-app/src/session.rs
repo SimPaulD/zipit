@@ -971,7 +971,7 @@ mod tests {
         assert_eq!((&*big, &*about), ("4 B", "2 files extracted from 2 archives"));
         assert_eq!(lines, ["Finished, but 1 archive was left out"]);
         assert_eq!((left_out.len(), &*left_out[0].0), (1, "2.zipit"));
-        assert!(left_out[0].1.starts_with("This isn't a zipit archive"), "{left_out:?}");
+        assert!(left_out[0].1.starts_with("This isn't an archive zipit can open"), "{left_out:?}");
         assert_eq!(page.session.result(), Some(page.path("1")));
         assert_eq!(fs::read(page.path("3/a")).unwrap(), b"12");
         assert!(page.session.may_close());
@@ -1092,7 +1092,7 @@ mod tests {
         let page = Page::new();
         page.write("bad.zipit", b"nothing");
         let ToPage::Failed { title, .. } = page.open(&["bad.zipit"]) else { panic!() };
-        assert_eq!(title, "This isn't a zipit archive");
+        assert_eq!(title, "This isn't an archive zipit can open");
         page.session.back();
         assert_eq!(page.next(), ToPage::Start);
         page.write("a.txt", b"x");

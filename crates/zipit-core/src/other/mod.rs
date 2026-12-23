@@ -1,0 +1,538 @@
+//! Archives of other programs.
+//!
+//! Each type has a reader that wraps a library, which only supplies names and data.
+//! Everything is written by the [`Sink`](crate::sink::Sink), like the files of a
+//! `.zipit` archive.
+
+pub(crate) mod parts;
+
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use self::parts::Parts;
+use crate::extract::Piece;
+use crate::format::{self, Entry};
+use crate::{Error, Progress, Result, Skipped, go_on};
+
+/// What an archive is, by its content. A `.tar.gz` is a [`Kind::Gz`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Zipit,
+    Zip,
+    SevenZip,
+    Rar,
+    Tar,
+    Gz,
+    Bz2,
+    Xz,
+    Zst,
+}
+
+impl Kind {
+    /// Looks at how the file starts; its name doesn't matter.
+    pub fn of(path: &Path) -> io::Result<Option<Kind>> {
+        let mut start = Vec::new();
+        File::open(path)?.take(TAR_HEADER as u64).read_to_end(&mut start)?;
+        Ok(Self::of_start(&start))
+    }
+
+    /// Like [`of`](Self::of), and goes back to the start.
+    pub(crate) fn of_parts(parts: &mut Parts) -> io::Result<Option<Kind>> {
+        let mut start = Vec::new();
+        parts.take(TAR_HEADER as u64).read_to_end(&mut start)?;
+        parts.rewind()?;
+        Ok(Self::of_start(&start))
+    }
+
+    fn of_start(start: &[u8]) -> Option<Kind> {
+        Some(match start {
+            _ if start.starts_with(&format::MAGIC) => Kind::Zipit,
+            [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] | [b'P', b'K', 7, 8, ..] => Kind::Zip,
+            [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => Kind::SevenZip,
+            [b'R', b'a', b'r', b'!', 0x1a, 7, ..] => Kind::Rar,
+            [0x1f, 0x8b, ..] => Kind::Gz,
+            [b'B', b'Z', b'h', b'1'..=b'9', ..] => Kind::Bz2,
+            [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => Kind::Xz,
+            [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => Kind::Zst,
+            _ if is_tar(start) => Kind::Tar,
+            _ => return None,
+        })
+    }
+}
+
+const TAR_HEADER: usize = 512;
+
+/// Old versions have no signature, but every header has the sum of its bytes.
+pub(crate) fn is_tar(start: &[u8]) -> bool {
+    let Some(header) = start.get(..TAR_HEADER) else { return false };
+    if header[257..262] == *b"ustar" {
+        return true;
+    }
+    let stored = header[148..156].iter().filter(|byte| byte.is_ascii_digit());
+    let stored = stored.fold(0u32, |sum, digit| sum << 3 | u32::from(digit & 7));
+    // The place of the sum itself counts as spaces.
+    let sum = |bytes: &[u8]| bytes.iter().map(|&byte| u32::from(byte)).sum::<u32>();
+    header[0] != 0 && stored == sum(&header[..148]) + 8 * u32::from(b' ') + sum(&header[156..])
+}
+
+/// Never saved, and never shown in a message.
+#[derive(Clone)]
+pub struct Password(String);
+
+impl Password {
+    pub fn new(password: String) -> Self {
+        Self(password)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Password")
+    }
+}
+
+/// For [`Entry::modified_ns`], if the archive has no date for the entry.
+pub const NO_DATE: i64 = i64::MIN;
+
+/// What a type's `open` returns.
+pub(crate) struct Opened {
+    pub entries: Vec<Entry>,
+    /// What can't be extracted at all, such as a type of link that Windows doesn't have.
+    pub left_out: Vec<Skipped>,
+    /// Whether the content of some files needs a password.
+    pub locked: bool,
+    pub reader: Box<dyn Reader>,
+}
+
+pub(crate) trait Reader: Send + Sync {
+    /// Whether this password opens the locked files. If not, that's [`Error::WrongPassword`].
+    fn check(&self, password: &Password) -> Result<()>;
+
+    /// Hands the data of the wanted files to [`Run::deliver`].
+    ///
+    /// [`Error::Damaged`] means that the files not delivered yet can't be read.
+    fn read(&self, wanted: &[usize], run: &Run) -> Result<()>;
+}
+
+/// Extracting or testing once.
+pub(crate) struct Run<'a> {
+    pub threads: usize,
+    pub memory_limit: u64,
+    pub progress: &'a dyn Progress,
+    pub password: Option<&'a Password>,
+    entries: &'a [Entry],
+    handle: &'a (dyn Fn(Piece) -> Result<()> + Sync),
+    /// By entry, whether nothing more is expected.
+    settled: Vec<AtomicBool>,
+    done: Mutex<u64>,
+    total: u64,
+    /// The size of the archive.
+    packed: u64,
+}
+
+/// Files are handed on in pieces of this size.
+pub(crate) const PIECE: usize = 1 << 20;
+
+const TOO_SHORT: &str = "part of its data is missing";
+const TOO_LONG: &str = "it has more data than its size says";
+
+impl<'a> Run<'a> {
+    pub fn new(
+        entries: &'a [Entry],
+        (threads, memory_limit): (usize, u64),
+        password: Option<&'a Password>,
+        packed: u64,
+        progress: &'a dyn Progress,
+        handle: &'a (dyn Fn(Piece) -> Result<()> + Sync),
+    ) -> Self {
+        Self {
+            threads: threads.max(1),
+            memory_limit,
+            progress,
+            password,
+            entries,
+            handle,
+            settled: entries.iter().map(|_| AtomicBool::new(false)).collect(),
+            done: Mutex::new(0),
+            total: 0,
+            packed,
+        }
+    }
+
+    /// Reads these files. Whatever the reader leaves out is reported as damaged.
+    pub fn read(mut self, reader: &dyn Reader, files: impl Iterator<Item = usize>) -> Result<()> {
+        let files: Vec<_> = files.filter(|&i| self.size_of(i).is_some()).collect();
+        let sizes = files.iter().filter_map(|&i| self.size_of(i));
+        self.total = sizes.fold(0, u64::saturating_add);
+        let reason = match guarded(|| reader.read(&files, &self)) {
+            Ok(()) => TOO_SHORT.to_owned(),
+            Err(Error::Damaged(reason)) => reason,
+            Err(e) => return Err(e),
+        };
+        self.fail(&files, &reason)
+    }
+
+    fn size_of(&self, entry: usize) -> Option<u64> {
+        self.entries.get(entry)?.file_size()
+    }
+
+    /// Hands one file's data to these entries, which all have its size.
+    ///
+    /// Most libraries compare the checksum when they are asked for more than there is.
+    /// A file gets its real name with its last byte, so that has to wait until then.
+    pub fn deliver(&self, to: &[usize], data: &mut dyn Read) -> Result<()> {
+        let Some(size) = to.first().and_then(|&entry| self.size_of(entry)) else { return Ok(()) };
+        let mut buffer = vec![0; size.min(PIECE as u64) as usize];
+        let mut offset = 0;
+        loop {
+            go_on(self.progress)?;
+            let expected = (size - offset).min(PIECE as u64) as usize;
+            let piece = &mut buffer[..expected];
+            match fill(data, piece) {
+                Ok(len) if len < expected => return self.fail(to, TOO_SHORT),
+                Ok(_) => {}
+                Err(e) => return self.damaged(to, e),
+            }
+            let is_last = offset + expected as u64 == size;
+            if is_last {
+                match fill(data, &mut [0]) {
+                    Ok(0) => {}
+                    Ok(_) => return self.fail(to, TOO_LONG),
+                    Err(e) => return self.damaged(to, e),
+                }
+            }
+            if expected > 0 {
+                for &entry in to {
+                    (self.handle)(Piece { entry, offset, data: Ok(piece) })?;
+                }
+                offset += expected as u64;
+                let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+                *done += (expected * to.len()) as u64;
+                self.progress.update(*done, self.total, self.packed);
+            }
+            if is_last {
+                self.settle(to);
+                return Ok(());
+            }
+        }
+    }
+
+    /// Gives up on those of these files that aren't complete yet.
+    pub fn fail(&self, files: &[usize], reason: &str) -> Result<()> {
+        for &entry in files {
+            if !self.is_settled(entry) {
+                (self.handle)(Piece { entry, offset: 0, data: Err(reason) })?;
+            }
+        }
+        self.settle(files);
+        Ok(())
+    }
+
+    fn damaged(&self, files: &[usize], e: io::Error) -> Result<()> {
+        // It may be no damage at all, but cancelled in the middle of a read.
+        match e.downcast::<Error>() {
+            Ok(Error::Damaged(reason)) => self.fail(files, &reason),
+            Ok(e) => Err(e),
+            Err(e) => self.fail(files, &format!("it is damaged: {e}")),
+        }
+    }
+
+    fn settle(&self, files: &[usize]) {
+        for settled in files.iter().filter_map(|&entry| self.settled.get(entry)) {
+            settled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn is_settled(&self, entry: usize) -> bool {
+        self.settled.get(entry).is_none_or(|settled| settled.load(Ordering::Relaxed))
+    }
+}
+
+/// Reads until the buffer is full or there is nothing more, and returns how much there was.
+pub(crate) fn fill(data: &mut dyn Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut len = 0;
+    while len < buffer.len() {
+        match data.read(&mut buffer[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(len)
+}
+
+/// A library that panics has met something it doesn't understand.
+pub(crate) fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(Error::damaged("its data makes no sense")))
+}
+
+/// Opens an archive that isn't a `.zipit`.
+pub(crate) fn open(
+    _parts: Parts,
+    _kind: Kind,
+    _password: Option<&Password>,
+    _progress: &dyn Progress,
+) -> Result<Opened> {
+    Err(Error::NotSupported("this type of archive".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::EntryKind;
+    use crate::testing::CancelAt;
+    use crate::{Archive, Existing, ExtractOptions, extract, test_archive};
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[derive(Clone, Copy)]
+    enum End {
+        Good,
+        Error,
+        Panic,
+    }
+
+    /// Data that ends well, with an error like a wrong checksum, or with a bug.
+    struct Data<'a>(&'a [u8], End);
+
+    impl Read for Data<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match (self.0.is_empty(), self.1) {
+                (true, End::Error) => Err(io::Error::other("wrong checksum")),
+                (true, End::Panic) => panic!("a bug in a library"),
+                _ => self.0.read(buffer),
+            }
+        }
+    }
+
+    /// Delivers these streams, one after the other.
+    struct Fake(Vec<(Vec<usize>, Vec<u8>, End)>);
+
+    impl Reader for Fake {
+        fn check(&self, password: &Password) -> Result<()> {
+            if password.as_str() == "right" { Ok(()) } else { Err(Error::WrongPassword) }
+        }
+        fn read(&self, wanted: &[usize], run: &Run) -> Result<()> {
+            assert!(run.password.is_none_or(|password| password.as_str() == "right"));
+            for (to, data, end) in &self.0 {
+                if to.iter().any(|entry| wanted.contains(entry)) {
+                    run.deliver(to, &mut Data(data, *end))?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn archive(files: &[(&str, u64)], locked: bool, reader: Fake) -> Archive {
+        let entry = |&(path, size): &(&str, u64)| Entry {
+            path: path.to_owned(),
+            kind: EntryKind::File { size, runs: Vec::new() },
+            modified_ns: NO_DATE,
+            readonly: false,
+            hidden: false,
+        };
+        let entries = files.iter().map(entry).collect();
+        let opened = Opened { entries, left_out: Vec::new(), locked, reader: Box::new(reader) };
+        Archive::new_other(Path::new("a.zip"), Kind::Zip, 1000, opened)
+    }
+
+    /// The names and contents in `dir`.
+    fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name().into_string().unwrap(), fs::read(e.path()).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn skipped(items: &[Skipped]) -> Vec<(&str, &str)> {
+        items.iter().map(|s| (s.path.to_str().unwrap(), s.reason.as_str())).collect()
+    }
+
+    #[test]
+    fn a_file_that_fails_at_its_very_end_never_replaces_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for size in [3, 2 * PIECE + 3] {
+            let new = vec![7; size];
+            let streams =
+                vec![(vec![0], new.clone(), End::Error), (vec![1], new.clone(), End::Good)];
+            let archive =
+                archive(&[("bad", size as u64), ("good", size as u64)], false, Fake(streams));
+            fs::write(dir.path().join("bad"), "old").unwrap();
+            let opts = ExtractOptions { existing: Existing::Overwrite, ..Default::default() };
+            let report = extract(&archive, dir.path(), &opts, &()).unwrap();
+            let want = [("bad", "it is damaged: wrong checksum")];
+            assert_eq!(skipped(&report.skipped), want);
+            assert_eq!(files_in(dir.path()), [("bad".into(), b"old".into()), ("good".into(), new)]);
+            assert_eq!(skipped(&test_archive(&archive, &()).unwrap()), want);
+        }
+    }
+
+    #[test]
+    fn only_files_of_the_wrong_size_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = |len| vec![1; len];
+        let streams = [5, 4, 3, 1, 0].into_iter().enumerate();
+        let streams = streams.map(|(i, len)| (vec![i], data(len), End::Good)).collect();
+        let files = [("more", 4), ("right", 4), ("less", 4), ("not empty", 0), ("empty", 0)];
+        let archive = archive(&files, false, Fake(streams));
+        let dest = dir.path().join("out");
+        let report = extract(&archive, &dest, &ExtractOptions::default(), &()).unwrap();
+        let want = [
+            ("less", "part of its data is missing"),
+            ("more", "it has more data than its size says"),
+            ("not empty", "it has more data than its size says"),
+        ];
+        assert_eq!(skipped(&report.skipped), want);
+        assert_eq!((report.files, report.bytes), (2, 4));
+        assert_eq!(files_in(&dest), [("empty".into(), data(0)), ("right".into(), data(4))]);
+    }
+
+    #[test]
+    fn a_bug_in_a_library_is_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = |i, end| (vec![i], b"data".to_vec(), end);
+        let streams = vec![stream(0, End::Good), stream(1, End::Panic), stream(2, End::Good)];
+        let archive = archive(&[("a", 4), ("b", 4), ("c", 4)], false, Fake(streams));
+        let dest = dir.path().join("out");
+        let report = extract(&archive, &dest, &ExtractOptions::default(), &()).unwrap();
+        let want = [("b", "its data makes no sense"), ("c", "its data makes no sense")];
+        assert_eq!(skipped(&report.skipped), want);
+        assert_eq!(files_in(&dest), [("a".into(), b"data".into())]);
+        assert_eq!(skipped(&test_archive(&archive, &()).unwrap()), want);
+    }
+
+    #[test]
+    fn a_file_that_never_came_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive =
+            archive(&[("a", 4), ("b", 4)], false, Fake(vec![(vec![0], vec![0; 4], End::Good)]));
+        let want = [("b", "part of its data is missing")];
+        assert_eq!(skipped(&test_archive(&archive, &()).unwrap()), want);
+        let opts = ExtractOptions::default();
+        let report = extract(&archive, &dir.path().join("out"), &opts, &()).unwrap();
+        assert_eq!(skipped(&report.skipped), want);
+    }
+
+    #[test]
+    fn one_stream_can_fill_several_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = vec![9; PIECE + 1];
+        let size = data.len() as u64;
+        let archive = archive(
+            &[("a", size), ("b", size)],
+            false,
+            Fake(vec![(vec![0, 1], data.clone(), End::Good)]),
+        );
+        let dest = dir.path().join("both");
+        assert_eq!(extract(&archive, &dest, &ExtractOptions::default(), &()).unwrap().files, 2);
+        assert_eq!(files_in(&dest), [("a".into(), data.clone()), ("b".into(), data.clone())]);
+        let dest = dir.path().join("one");
+        let opts = ExtractOptions { only: Some("b".into()), ..Default::default() };
+        assert_eq!(extract(&archive, &dest, &opts, &()).unwrap().files, 1);
+        assert_eq!(files_in(&dest), [("b".into(), data)]);
+    }
+
+    #[test]
+    fn cancelling_stops_in_the_middle_of_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 50 * PIECE;
+        let archive =
+            archive(&[("a", size as u64)], false, Fake(vec![(vec![0], vec![0; size], End::Good)]));
+        let dest = dir.path().join("out");
+        let result = extract(&archive, &dest, &ExtractOptions::default(), &CancelAt::call(20));
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert!(files_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_locked_archive_wants_the_right_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let archive = archive(&[("a", 1)], true, Fake(vec![(vec![0], vec![0], End::Good)]));
+        let extract = || extract(&archive, &dest, &ExtractOptions::default(), &());
+        assert!(archive.locked());
+        assert!(matches!(extract(), Err(Error::PasswordNeeded)));
+        assert!(matches!(test_archive(&archive, &()), Err(Error::PasswordNeeded)));
+        let wrong = archive.unlock(&Password::new("wrong".into()));
+        assert!(matches!(wrong, Err(Error::WrongPassword)) && archive.locked());
+        assert!(!dest.exists());
+        archive.unlock(&Password::new("right".into())).unwrap();
+        assert!(!archive.locked());
+        assert_eq!(extract().unwrap().files, 1);
+    }
+
+    #[test]
+    fn a_password_is_never_shown() {
+        let password = Password::new("secret".into());
+        assert!(!format!("{password:?} {:?}", Some(&password)).contains("secret"));
+    }
+
+    #[test]
+    fn types_are_known_by_their_content() {
+        let dir = tempfile::tempdir().unwrap();
+        // A header with an old date and no signature, as `tar` wrote before 1988.
+        let mut tar = vec![0u8; 512];
+        tar[..5].copy_from_slice(b"a.txt");
+        tar[124..135].copy_from_slice(b"00000000005");
+        tar[148..156].fill(b' ');
+        let sum: u32 = tar.iter().map(|&byte| u32::from(byte)).sum();
+        tar[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        let mut wrong_sum = tar.clone();
+        wrong_sum[0] = b'b';
+        let mut posix = vec![0u8; 512];
+        posix[257..262].copy_from_slice(b"ustar");
+        for (start, want) in [
+            (b"ZIPIT\x1a\r\n".to_vec(), Some(Kind::Zipit)),
+            (b"PK\x03\x04 and more".to_vec(), Some(Kind::Zip)),
+            (b"PK\x05\x06".to_vec(), Some(Kind::Zip)), // empty
+            (b"PK\x07\x08PK\x03\x04".to_vec(), Some(Kind::Zip)), // was meant to be split
+            (b"7z\xbc\xaf\x27\x1c".to_vec(), Some(Kind::SevenZip)),
+            (b"Rar!\x1a\x07\x00".to_vec(), Some(Kind::Rar)),
+            (b"Rar!\x1a\x07\x01\x00".to_vec(), Some(Kind::Rar)),
+            (b"\x1f\x8b\x08".to_vec(), Some(Kind::Gz)),
+            (b"BZh9".to_vec(), Some(Kind::Bz2)),
+            (b"\xfd7zXZ\0".to_vec(), Some(Kind::Xz)),
+            (b"\x28\xb5\x2f\xfd".to_vec(), Some(Kind::Zst)),
+            (b"\x50\x2a\x4d\x18".to_vec(), Some(Kind::Zst)), // starts with a comment
+            (tar, Some(Kind::Tar)),
+            (posix, Some(Kind::Tar)),
+            (wrong_sum, None),
+            (vec![0; 512], None),
+            (b"hello, this is text".to_vec(), None),
+            (b"BZ".to_vec(), None),
+            (Vec::new(), None),
+        ] {
+            let path = dir.path().join("any name.txt");
+            fs::write(&path, &start).unwrap();
+            assert_eq!(Kind::of(&path).unwrap(), want, "{:?}", &start[..start.len().min(8)]);
+        }
+        assert!(Kind::of(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn other_files_are_no_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in [("a.zip", &b"no zip"[..]), ("empty.7z", b""), ("a.001", b"text")] {
+            let path = dir.path().join(name);
+            fs::write(&path, content).unwrap();
+            let result = Archive::open(&path);
+            assert!(matches!(result, Err(Error::NotAnArchive)), "{name}: {:?}", result.err());
+        }
+        let missing: PathBuf = dir.path().join("missing.zip");
+        assert!(matches!(Archive::open(&missing), Err(Error::Io { path, .. }) if path == missing));
+    }
+}
