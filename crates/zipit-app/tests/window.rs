@@ -78,8 +78,11 @@ impl App {
                 .env("WEBVIEW2_USER_DATA_FOLDER", &web)
                 .env(
                     "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-                    "--remote-debugging-port=0 --disable-backgrounding-occluded-windows \
-                 --disable-renderer-backgrounding",
+                    format!(
+                        "--remote-debugging-port=0 --disable-backgrounding-occluded-windows \
+                         --disable-renderer-backgrounding --log-net-log=\"{}\"",
+                        dir.join("network.json").display()
+                    ),
                 )
                 .spawn()
                 .unwrap()
@@ -598,6 +601,38 @@ fn about_shows_the_version_and_the_licences() {
     app.press("Escape");
     app.wait("!document.querySelector('#about').open");
     app.screen("start");
+}
+
+/// By itself, the browser component asks Microsoft for settings, the internet for DNS
+/// servers and the local network for a proxy, all of it in the first moment.
+#[test]
+fn nothing_is_sent_anywhere() {
+    let dir = Folder::new();
+    let mut app = App::start(dir.path(), &[]);
+    app.screen("start");
+    sleep(Duration::from_secs(2));
+    app.click("[data-call=close]");
+    until("the window to close", || app.process.try_wait().unwrap());
+    // The browser component ends a moment later and completes its log.
+    let log: Value = until("the network log", || {
+        serde_json::from_slice(&fs::read(dir.path().join("network.json")).ok()?).ok()
+    });
+    let mut asked = Vec::new();
+    for event in log["events"].as_array().unwrap() {
+        let text = event.to_string();
+        let host = event["params"]["host"].as_str().filter(|host| !host.contains("://"));
+        for address in text.split("://").skip(1).chain(host) {
+            let end = |c: char| !c.is_alphanumeric() && !"-.~".contains(c);
+            let host = address.split(end).next().unwrap();
+            // Names under localhost are answered by the app itself, and "~notfound" is what
+            // every name that is looked up turns into.
+            if !host.is_empty() && !host.ends_with("localhost") && host != "~notfound" {
+                asked.push(format!("{host} in {text}"));
+            }
+        }
+    }
+    assert!(log["events"].to_string().contains("http://tauri.localhost/app.js"));
+    assert_eq!(asked, Vec::<String>::new());
 }
 
 #[test]
