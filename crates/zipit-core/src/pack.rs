@@ -5,15 +5,19 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 use crate::builder::{BlockBuilder, RawBlock, table_memory};
-use crate::codec::{PackedBlock, compress_block, workers_for};
-use crate::format::{BlockInfo, ChunkRef, Entry, EntryKind, Index, write_header, write_index};
+use crate::codec::{PackedBlock, Stop, compress_block, store_block, workers_for};
+use crate::format::{
+    BlockInfo, ChunkRef, Entry, EntryKind, Index, looks_like_archive, write_header, write_index,
+};
 use crate::scan::{ItemKind, Scan, scan};
 use crate::{Error, Mode, Progress, Result, Skipped, winfs};
 
@@ -58,12 +62,17 @@ pub fn pack(
     if inputs.is_empty() {
         return Err(Error::NothingToPack);
     }
-    let blocked = || out.is_dir() || (out.exists() && !opts.overwrite);
-    if blocked() {
+    if out.is_dir() || (out.exists() && !opts.overwrite) {
         return Err(Error::OutputExists(out.to_path_buf()));
     }
     let part_path = part_path(out);
-    let scan = scan(inputs, &[out.to_path_buf(), part_path.clone()])?;
+    let scan = scan(inputs, &[out.to_path_buf(), part_path.clone()], progress)?;
+    // It would be replaced without being packed. An older archive in one of the folders
+    // may be: it is what `overwrite` is for.
+    let is_input = |path: &PathBuf| inputs.contains(path) || !looks_like_archive(path);
+    if out.exists() && scan.excluded.iter().any(is_input) {
+        return Err(Error::OutputIsInput(out.to_path_buf()));
+    }
 
     let (part, file) = PartFile::create(part_path)?;
     let io_error = |source| Error::Io { path: out.to_path_buf(), source };
@@ -81,10 +90,7 @@ pub fn pack(
     let packed_bytes = file.metadata().map_err(io_error)?.len();
     drop(file);
 
-    if blocked() {
-        return Err(Error::OutputExists(out.to_path_buf()));
-    }
-    part.rename_to(out)?;
+    part.rename_to(out, opts.overwrite)?;
     progress.update(total, total, packed_bytes);
 
     let sizes = index.entries.iter().filter_map(|e| match e.kind {
@@ -118,13 +124,24 @@ impl PartFile {
         Ok((Self(Some(path)), file))
     }
 
-    fn rename_to(mut self, out: &Path) -> Result<()> {
-        if let Some(path) = &self.0 {
-            fs::rename(path, out)
-                .map_err(|source| Error::Io { path: out.to_path_buf(), source })?;
-        }
-        self.0 = None;
-        Ok(())
+    /// Gives the finished archive its name. If that fails, it is kept as it is, because
+    /// making it may have taken hours.
+    fn rename_to(mut self, out: &Path, overwrite: bool) -> Result<()> {
+        let Some(part) = self.0.take() else { return Ok(()) };
+        let rename = || {
+            if overwrite && out.exists() {
+                winfs::replace(&part, out)
+            } else {
+                winfs::rename_new(&part, out)
+            }
+        };
+        winfs::patiently(Duration::from_secs(5), rename).map_err(|e| {
+            let problem = format!(
+                "the archive is complete, but could not be renamed to {}: {e}",
+                out.display()
+            );
+            Error::Io { path: part, source: io::Error::new(e.kind(), problem) }
+        })
     }
 }
 
@@ -179,15 +196,20 @@ fn run_pipeline(
 
     thread::scope(|s| {
         for _ in 0..workers {
+            let worker = thread::Builder::new().name("zipit packer".to_owned());
             let (job_rx, done_tx, stop) = (job_rx.clone(), done_tx.clone(), &stop);
-            s.spawn(move || {
+            let work = move || {
                 for Job { block, read } in job_rx {
-                    let packed = compress_block(&block.data, opts.mode, stop);
+                    let compress = || compress_block(&block.data, opts.mode, stop);
+                    // A crash in a compressor must not leave the others waiting forever.
+                    let packed = catch_unwind(AssertUnwindSafe(compress))
+                        .unwrap_or_else(|_| Ok(store_block(&block.data)));
                     if done_tx.send(Done { id: block.id, read, packed }).is_err() {
                         break;
                     }
                 }
-            });
+            };
+            worker.spawn_scoped(s, work)?;
         }
         drop((job_rx, done_tx));
         let failed = &failed;
@@ -212,7 +234,7 @@ fn read_files(
     mode: Mode,
     jobs: Sender<Job>,
     permits: Receiver<()>,
-    stop: &dyn Fn() -> bool,
+    stop: Stop,
 ) -> Result<(Vec<ChunkRef>, Vec<Entry>, Vec<Skipped>)> {
     let read = Cell::new(0);
     let mut emit = |block: RawBlock| {
@@ -239,11 +261,14 @@ fn read_files(
                     builder.end_group(&mut emit)?;
                 }
                 let added = match File::open(&item.source) {
-                    Ok(file) => builder.add_file(Counting { file, read: &read }, &mut emit)?,
+                    Ok(file) => {
+                        builder.add_file(Counting { file, read: &read, stop }, &mut emit)?
+                    }
                     Err(e) => Err(e),
                 };
                 match added {
                     Ok((size, runs)) => EntryKind::File { size, runs },
+                    Err(_) if stop() => return Err(Error::Cancelled),
                     Err(e) => {
                         skipped.push(Skipped { path: item.source, reason: e.to_string() });
                         continue;
@@ -263,14 +288,18 @@ fn read_files(
     Ok((chunks, entries, skipped))
 }
 
-/// Adds up the bytes read from every file.
+/// Adds up the bytes read from every file, and stops reading when asked to.
 struct Counting<'a> {
     file: File,
     read: &'a Cell<u64>,
+    stop: Stop<'a>,
 }
 
 impl Read for Counting<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.stop)() {
+            return Err(io::Error::other("cancelled"));
+        }
         let n = self.file.read(buf)?;
         self.read.set(self.read.get() + n as u64);
         Ok(n)

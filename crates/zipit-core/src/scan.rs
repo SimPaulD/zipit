@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use walkdir::WalkDir;
 
 use crate::safe_path::{NameSet, fold_case, link_stays_inside, safe_join};
-use crate::{Error, Result, Skipped, winfs};
+use crate::{Error, Progress, Result, Skipped, go_on, winfs};
 
 /// Files of one kind are packed together, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,14 +43,16 @@ pub struct ScanItem {
 pub struct Scan {
     pub items: Vec<ScanItem>,
     pub skipped: Vec<Skipped>,
+    pub excluded: Vec<PathBuf>,
     pub total_bytes: u64,
 }
 
-/// Lists everything in `inputs`, except the files in `exclude`.
+/// Lists everything in `inputs`, except the files in `exclude`; those that were found go
+/// into [`Scan::excluded`].
 ///
 /// A single folder is stored without its own name, because extracting creates a folder
 /// named after the archive. Several inputs each keep their name.
-pub fn scan(inputs: &[PathBuf], exclude: &[PathBuf]) -> Result<Scan> {
+pub fn scan(inputs: &[PathBuf], exclude: &[PathBuf], progress: &dyn Progress) -> Result<Scan> {
     if inputs.is_empty() {
         return Err(Error::NothingToPack);
     }
@@ -76,9 +78,9 @@ pub fn scan(inputs: &[PathBuf], exclude: &[PathBuf]) -> Result<Scan> {
                 }
             }
         };
-        scan.walk(input, &prefix, &exclude, &mut names);
+        scan.walk(input, &prefix, &exclude, &mut names, progress)?;
     }
-    scan.finish();
+    scan.finish(progress)?;
     Ok(scan)
 }
 
@@ -145,10 +147,18 @@ impl Scan {
         self.skipped.push(Skipped { path: path.to_path_buf(), reason: reason.to_owned() });
     }
 
-    fn walk(&mut self, root: &Path, prefix: &str, exclude: &[String], names: &mut NameSet) {
+    fn walk(
+        &mut self,
+        root: &Path,
+        prefix: &str,
+        exclude: &[String],
+        names: &mut NameSet,
+        progress: &dyn Progress,
+    ) -> Result<()> {
         let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let mut walker = WalkDir::new(root).into_iter();
         while let Some(entry) = walker.next() {
+            go_on(progress)?;
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
@@ -168,7 +178,11 @@ impl Scan {
             if stored.is_empty() {
                 continue; // the single folder itself
             }
-            if exclude.contains(&fold_path(&real_root.join(relative))) {
+            // Joining nothing would add a backslash.
+            let is_root = relative.as_os_str().is_empty();
+            let real = if is_root { real_root.clone() } else { real_root.join(relative) };
+            if exclude.contains(&fold_path(&real)) {
+                self.excluded.push(entry.into_path());
                 continue;
             }
             let problem = match safe_join(Path::new(""), &stored) {
@@ -188,16 +202,19 @@ impl Scan {
                 Err(reason) => self.skip(entry.path(), &reason),
             }
         }
+        Ok(())
     }
 
     /// Detects file kinds, then sorts: folders, similar files side by side, links.
-    fn finish(&mut self) {
-        self.items.par_iter_mut().for_each(|item| {
+    fn finish(&mut self, progress: &dyn Progress) -> Result<()> {
+        self.items.par_iter_mut().try_for_each(|item| -> Result<()> {
+            go_on(progress)?;
             if let ItemKind::File { kind, .. } = &mut item.kind {
                 // A file that can't be read is reported later, when it is packed.
                 *kind = read_head(&item.source).map_or(FileKind::Other, |head| detect(&head));
             }
-        });
+            Ok(())
+        })?;
         self.items.sort_by_cached_key(|item| {
             let (group, kind) = match item.kind {
                 ItemKind::Dir => (0, None),
@@ -215,6 +232,7 @@ impl Scan {
             .iter()
             .map(|item| if let ItemKind::File { size, .. } = item.kind { size } else { 0 })
             .sum();
+        Ok(())
     }
 }
 
@@ -279,6 +297,7 @@ fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::CancelAt;
     use std::fs;
     use std::os::windows::ffi::OsStringExt;
 
@@ -325,7 +344,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("MyGame/data")).unwrap();
         fs::write(dir.path().join("MyGame/readme.txt"), "hi").unwrap();
-        let scan = scan(&[dir.path().join("MyGame")], &[]).unwrap();
+        let scan = scan(&[dir.path().join("MyGame")], &[], &()).unwrap();
         assert_eq!(names(&scan), ["data", "readme.txt"]);
         assert_eq!(scan.total_bytes, 2);
     }
@@ -336,7 +355,7 @@ mod tests {
         fs::create_dir(dir.path().join("A")).unwrap();
         fs::write(dir.path().join("A/x"), "1").unwrap();
         fs::write(dir.path().join("b.txt"), "2").unwrap();
-        let scan = scan(&[dir.path().join("A"), dir.path().join("b.txt")], &[]).unwrap();
+        let scan = scan(&[dir.path().join("A"), dir.path().join("b.txt")], &[], &()).unwrap();
         assert_eq!(names(&scan), ["A", "A/x", "b.txt"]);
     }
 
@@ -348,7 +367,7 @@ mod tests {
             fs::write(dir.path().join(d).join("same.txt"), d).unwrap();
         }
         let inputs = [dir.path().join("1/same.txt"), dir.path().join("2/same.txt")];
-        let scan = scan(&inputs, &[]).unwrap();
+        let scan = scan(&inputs, &[], &()).unwrap();
         assert_eq!(names(&scan), ["same.txt"]);
         assert_eq!(scan.skipped.len(), 1);
         assert_eq!(scan.skipped[0].path, inputs[1]);
@@ -367,7 +386,7 @@ mod tests {
         ] {
             fs::write(dir.path().join(name), data).unwrap();
         }
-        let scan = scan(&[dir.path().to_path_buf()], &[]).unwrap();
+        let scan = scan(&[dir.path().to_path_buf()], &[], &()).unwrap();
         assert_eq!(names(&scan), ["e.ini", "c.txt", "f.txt", "b.exe", "d.dat", "a.png"]);
     }
 
@@ -376,7 +395,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("keep"), "1").unwrap();
         fs::write(dir.path().join("Öut.zipit"), "2").unwrap();
-        let scan = scan(&[dir.path().to_path_buf()], &[dir.path().join("öut.zipit")]).unwrap();
+        let scan = scan(&[dir.path().to_path_buf()], &[dir.path().join("öut.zipit")], &()).unwrap();
         assert_eq!(names(&scan), ["keep"]);
         assert!(scan.skipped.is_empty());
     }
@@ -389,7 +408,7 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("secret.txt"), "secret").unwrap();
         zipit_testkit::junction(&root.join("jump"), &outside);
-        let scan = scan(std::slice::from_ref(&root), &[]).unwrap();
+        let scan = scan(std::slice::from_ref(&root), &[], &()).unwrap();
         assert_eq!(names(&scan), [""; 0]);
         assert_eq!(scan.skipped.len(), 1);
         assert_eq!(scan.skipped[0].path, root.join("jump"));
@@ -401,16 +420,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let odd = dir.path().join(std::ffi::OsString::from_wide(&[0x61, 0xD800]));
         fs::write(&odd, "x").unwrap();
-        let scan = scan(&[dir.path().to_path_buf()], &[]).unwrap();
+        let scan = scan(&[dir.path().to_path_buf()], &[], &()).unwrap();
         assert!(scan.items.is_empty());
         assert_eq!(scan.skipped[0].path, odd);
+    }
+
+    #[test]
+    fn looking_for_files_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..100 {
+            fs::write(dir.path().join(i.to_string()), "x").unwrap();
+        }
+        // While listing the files, and while reading their first bytes.
+        for call in [20, 150] {
+            let result = scan(&[dir.path().to_path_buf()], &[], &CancelAt::call(call));
+            assert!(matches!(result, Err(crate::Error::Cancelled)), "call {call}");
+        }
     }
 
     #[test]
     fn missing_input_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope");
-        match scan(std::slice::from_ref(&missing), &[]) {
+        match scan(std::slice::from_ref(&missing), &[], &()) {
             Err(crate::Error::Io { path, .. }) => assert_eq!(path, missing),
             other => panic!("{:?}", other.map(|s| s.items.len())),
         }

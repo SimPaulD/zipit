@@ -3,10 +3,12 @@ mod common;
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use common::*;
-use zipit_core::{Error, Mode, PackOptions, Progress, pack};
+use zipit_core::{Archive, Error, Mode, PackOptions, Progress, pack, test_archive};
 use zipit_testkit::noise;
 
 #[test]
@@ -153,4 +155,109 @@ fn an_output_folder_that_does_not_exist_is_an_error_naming_it() {
         Err(Error::Io { path, .. }) => assert!(path.starts_with(dir.path().join("nope"))),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_file_of_nothing_but_duplicates_can_be_cancelled() {
+    /// Is cancelled the 50th time it is asked.
+    #[derive(Default)]
+    struct CancelLate(AtomicU32);
+    impl Progress for CancelLate {
+        fn cancelled(&self) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst) >= 50
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("zeros");
+    fs::write(&src, vec![0; 30_000_000]).unwrap();
+    let out = dir.path().join("a.zipit");
+    let result = pack(&[src], &out, &PackOptions::new(Mode::Fast), &CancelLate::default());
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(listing(dir.path()), ["zeros"]);
+}
+
+#[test]
+fn a_finished_archive_is_kept_if_its_name_is_taken() {
+    /// Another program creates a file with the archive's name meanwhile.
+    struct Rival(PathBuf);
+    impl Progress for Rival {
+        fn update(&self, _: u64, _: u64, _: u64) {
+            fs::write(&self.0, "precious").unwrap();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("src"), dir.path().join("a.zipit"));
+    tiny_tree(&src);
+    let result = pack(&[src], &out, &PackOptions::new(Mode::Fast), &Rival(out.clone()));
+    let Err(Error::Io { path, source }) = result else { panic!("{result:?}") };
+    assert!(source.to_string().contains("a.zipit"), "{source}");
+    assert_eq!(index_of(&path).entries.len(), 5);
+    assert_eq!(fs::read(&out).unwrap(), b"precious");
+}
+
+#[test]
+fn a_read_only_archive_can_be_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("src"), dir.path().join("a.zipit"));
+    tiny_tree(&src);
+    pack_to(&src, &out, Mode::Fast);
+    let mut permissions = fs::metadata(&out).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&out, permissions).unwrap();
+    fs::write(src.join("new.txt"), "new").unwrap();
+    let opts = PackOptions { overwrite: true, ..PackOptions::new(Mode::Fast) };
+    pack(&[src], &out, &opts, &()).unwrap();
+    assert_eq!(index_of(&out).entries.len(), 6);
+}
+
+#[test]
+fn a_crash_in_one_thread_does_not_stop_the_packing() {
+    #[derive(Default)]
+    struct CrashOnce(AtomicU32);
+    impl Progress for CrashOnce {
+        fn cancelled(&self) -> bool {
+            if thread::current().name() == Some("zipit packer") {
+                assert!(self.0.fetch_add(1, Ordering::SeqCst) != 3, "this crash is part of a test");
+            }
+            false
+        }
+    }
+    let (tell, told) = std::sync::mpsc::channel();
+    // In a thread of its own, because without protection it would hang forever.
+    thread::spawn(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, out) = (dir.path().join("half"), dir.path().join("a.zipit"));
+        // Shrinks to half, but never repeats.
+        let data: Vec<u8> = noise("half", 40_000_000).iter().map(|b| b & 15).collect();
+        fs::write(&src, data).unwrap();
+        let opts = PackOptions { threads: 2, ..PackOptions::new(Mode::Fast) };
+        let packed = pack(&[src], &out, &opts, &CrashOnce::default()).map(|_| ());
+        let damaged = Archive::open(&out).and_then(|archive| test_archive(&archive, &()));
+        let _ = tell.send((packed, damaged));
+    });
+    let (packed, damaged) = told.recv_timeout(Duration::from_secs(20)).expect("it hangs");
+    packed.unwrap();
+    assert!(damaged.unwrap().is_empty());
+}
+
+#[test]
+fn a_file_to_pack_is_never_replaced_by_the_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    tiny_tree(&src);
+    let opts = PackOptions { overwrite: true, ..PackOptions::new(Mode::Fast) };
+    let inside = src.join("a.txt");
+    for input in [&src, &inside] {
+        let result = pack(std::slice::from_ref(input), &inside, &opts, &());
+        assert!(matches!(&result, Err(Error::OutputIsInput(p)) if *p == inside), "{result:?}");
+        assert_eq!(fs::read(&inside).unwrap(), b"hello");
+    }
+    // An older archive in the folder isn't something to keep, unless it is what to pack.
+    let old = src.join("old.zipit");
+    pack_to(&src, &old, Mode::Fast);
+    pack(std::slice::from_ref(&src), &old, &opts, &()).unwrap();
+    assert_eq!(index_of(&old).entries.len(), 5);
+    let result = pack(std::slice::from_ref(&old), &old, &opts, &());
+    assert!(matches!(result, Err(Error::OutputIsInput(_))), "{result:?}");
+    assert_eq!(index_of(&old).entries.len(), 5);
 }

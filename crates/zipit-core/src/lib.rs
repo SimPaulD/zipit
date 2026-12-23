@@ -28,6 +28,11 @@ pub trait Progress: Sync {
     }
 }
 
+/// Long loops ask this regularly.
+pub(crate) fn go_on(progress: &dyn Progress) -> Result<()> {
+    if progress.cancelled() { Err(Error::Cancelled) } else { Ok(()) }
+}
+
 /// For callers that don't need progress.
 impl Progress for () {}
 
@@ -61,4 +66,27 @@ impl Mode {
 
 fn all_cores() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+#[cfg(test)]
+mod testing {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Counts how often it is asked, and is cancelled from a certain time on.
+    pub struct CancelAt {
+        call: u32,
+        asked: AtomicU32,
+    }
+
+    impl CancelAt {
+        pub fn call(call: u32) -> Self {
+            Self { call, asked: AtomicU32::new(0) }
+        }
+    }
+
+    impl super::Progress for CancelAt {
+        fn cancelled(&self) -> bool {
+            self.asked.fetch_add(1, Ordering::SeqCst) + 1 >= self.call
+        }
+    }
 }

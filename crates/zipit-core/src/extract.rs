@@ -95,7 +95,7 @@ pub fn extract(
         Some(name) => find(entries, name)?,
     };
     let mark = archive.web_mark.clone();
-    let sink = Sink::prepare(dest, entries, &wanted, opts.existing, mark)?;
+    let sink = Sink::prepare(dest, entries, &wanted, opts.existing, mark, progress)?;
     let files = wanted.into_iter().filter(|&i| sink.wants(i));
     read_files(
         archive,

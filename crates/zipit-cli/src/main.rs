@@ -87,7 +87,12 @@ static CANCELLED: AtomicBool = AtomicBool::new(false);
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // Without the handler Ctrl+C still works, but leaves a partly written file behind.
-    let _ = ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Relaxed));
+    // The second time, the user doesn't want to wait for the cleaning up.
+    let _ = ctrlc::set_handler(|| {
+        if CANCELLED.swap(true, Ordering::Relaxed) {
+            std::process::exit(1);
+        }
+    });
     let outcome = match cli.command {
         Command::Pack { paths, output, mode, overwrite } => {
             run_pack(paths, output, mode, overwrite)
@@ -271,12 +276,18 @@ fn explain(e: Error, path: &Path) -> Failure {
     })
 }
 
-/// Beside the first item and named after it. A drive has no obvious name.
+/// Beside the first item and named after it. A drive has no obvious name, and an archive
+/// can't be packed into itself.
 fn default_archive(paths: &[PathBuf]) -> Option<PathBuf> {
     let path = std::path::absolute(paths.first()?).ok()?;
     let mut name = if path.is_file() { path.file_stem() } else { path.file_name() }?.to_owned();
     name.push(".zipit");
-    Some(path.with_file_name(name))
+    let archive = path.with_file_name(name);
+    let is_archive = |path: &PathBuf| {
+        std::path::absolute(path)
+            .is_ok_and(|path| path.as_os_str().eq_ignore_ascii_case(archive.as_os_str()))
+    };
+    (!paths.iter().any(is_archive)).then_some(archive)
 }
 
 /// The shell turns `"C:\My Games\"` into a path that ends with a quote.

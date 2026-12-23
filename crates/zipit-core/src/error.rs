@@ -15,6 +15,8 @@ pub enum Error {
     NewerVersion,
     #[error("{} already exists", .0.display())]
     OutputExists(PathBuf),
+    #[error("{} is one of the files to pack; choose another name for the archive", .0.display())]
+    OutputIsInput(PathBuf),
     #[error("{} existing files would be overwritten", .0.len())]
     WouldOverwrite(Vec<PathBuf>),
     #[error("not enough free space: {needed} bytes needed, {free} available")]

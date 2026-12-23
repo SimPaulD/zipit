@@ -54,6 +54,19 @@ fn pack_drive_root_asks_for_a_name() {
 }
 
 #[test]
+fn packing_an_archive_asks_for_a_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["backup.zipit", "photo.jpg", "photo.ZIPIT"] {
+        fs::write(dir.path().join(name), "precious").unwrap();
+    }
+    for args in [&["pack", "backup.zipit"][..], &["pack", "photo.jpg", "photo.ZIPIT"]] {
+        let (code, _, err) = zipit(dir.path(), args);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains("-o") && !err.contains("--overwrite"), "{err}");
+    }
+}
+
+#[test]
 fn refuses_to_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     game(dir.path());

@@ -9,7 +9,9 @@
 //!
 //! Numbers are little-endian. Paths use `/` and are relative.
 
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +80,12 @@ pub struct Index {
     pub blocks: Vec<BlockInfo>,
     pub chunks: Vec<ChunkRef>,
     pub entries: Vec<Entry>,
+}
+
+/// Whether the file at `path` starts like an archive.
+pub fn looks_like_archive(path: &Path) -> bool {
+    let mut start = [0; MAGIC.len()];
+    File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start == MAGIC
 }
 
 pub fn write_header(w: &mut impl Write) -> io::Result<()> {

@@ -12,14 +12,13 @@ use std::io;
 use std::os::windows::fs::{FileExt, symlink_dir, symlink_file};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rayon::prelude::*;
 
 use crate::format::{Entry, EntryKind};
 use crate::safe_path::{fold_case, link_stays_inside, safe_join};
-use crate::{Error, Result, Skipped, winfs};
+use crate::{Error, Progress, Result, Skipped, go_on, winfs};
 
 /// What to do with files that are already in the destination.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,6 +46,7 @@ pub struct ExtractReport {
 /// before [`finish`](Self::finish) removes everything unfinished.
 pub struct Sink<'a> {
     entries: &'a [Entry],
+    progress: &'a dyn Progress,
     dest: PathBuf,
     /// Where files are written: `dest`, or a temporary folder beside it.
     root: PathBuf,
@@ -91,6 +91,7 @@ impl<'a> Sink<'a> {
         wanted: &[usize],
         existing: Existing,
         web_mark: Option<Vec<u8>>,
+        progress: &'a dyn Progress,
     ) -> Result<Self> {
         let io_error = |source| Error::Io { path: dest.to_path_buf(), source };
         let dest = &std::path::absolute(dest).map_err(io_error)?;
@@ -113,6 +114,7 @@ impl<'a> Sink<'a> {
         let ordered =
             wanted().filter(|(_, e)| !is_link(e)).chain(wanted().filter(|(_, e)| is_link(e)));
         for (i, entry) in ordered {
+            go_on(progress)?;
             let added = safe_join(dest, &entry.path).and_then(|path| match &entry.kind {
                 EntryKind::Dir => {
                     listed_folders.push((i, tree.add_folder(&entry.path)?));
@@ -141,7 +143,7 @@ impl<'a> Sink<'a> {
         }
 
         if !is_new {
-            let blocked = tree.behind_links(dest);
+            let blocked = tree.behind_links(dest, progress)?;
             let is_blocked = |folder: u32| blocked.get(folder as usize) == Some(&true);
             let mut open_to_all = |i: usize, folder: u32| {
                 if is_blocked(folder) {
@@ -158,8 +160,11 @@ impl<'a> Sink<'a> {
         if !is_new {
             found = items
                 .par_iter()
-                .map(|(_, _, path, _)| path.symlink_metadata().ok().map(|m| (m.is_dir(), m.len())))
-                .collect();
+                .map(|(_, _, path, _)| {
+                    go_on(progress)?;
+                    Ok(path.symlink_metadata().ok().map(|m| (m.is_dir(), m.len())))
+                })
+                .collect::<Result<_>>()?;
         }
         if !is_new && existing == Existing::Stop {
             let folders = (0..tree.folders.len()).map(|at| tree.path(dest, at));
@@ -208,6 +213,7 @@ impl<'a> Sink<'a> {
 
         let mut sink = Sink {
             entries,
+            progress,
             dest: dest.clone(),
             root: dest.clone(),
             run: RandomState::new().build_hasher().finish(),
@@ -225,7 +231,7 @@ impl<'a> Sink<'a> {
         if is_new {
             sink.create_new_root().map_err(io_error)?;
         }
-        let changeable = sink.create_folders(existing);
+        let changeable = sink.create_folders(existing)?;
         listed_folders.retain(|&(_, folder)| changeable.get(folder as usize) == Some(&true));
         sink.dated_folders = listed_folders.into_iter().map(|(i, _)| i).collect();
         sink.tree.names = HashMap::new(); // only the folders are needed from here on
@@ -315,6 +321,7 @@ impl<'a> Sink<'a> {
     pub fn finish(mut self) -> Result<ExtractReport> {
         let mut report = ExtractReport { kept_existing: self.kept_existing, ..Default::default() };
         for (i, target) in self.targets.iter().enumerate() {
+            go_on(self.progress)?;
             let Some(target) = target else { continue };
             if target.size == 0 {
                 let created = self.create_file(i, target, 0).and_then(|file| {
@@ -334,11 +341,13 @@ impl<'a> Sink<'a> {
             }
         }
         for (i, target) in &self.links {
+            go_on(self.progress)?;
             if let Err(e) = self.create_link(*i, target) {
                 self.skip(&self.entries[*i].path, &link_problem(&e));
             }
         }
         for &i in &self.dated_folders {
+            go_on(self.progress)?;
             let folder = &self.entries[i];
             if let Ok(path) = safe_join(&self.root, &folder.path) {
                 // FAT drives can't store every date. That's no reason to fail.
@@ -354,7 +363,7 @@ impl<'a> Sink<'a> {
         self.finished = true;
         if self.root != self.dest {
             let rename = || winfs::rename_new(&self.root, &self.dest);
-            patiently(Duration::from_secs(5), rename).map_err(|e| Error::Io {
+            winfs::patiently(Duration::from_secs(5), rename).map_err(|e| Error::Io {
                 path: self.root.clone(),
                 source: io::Error::new(
                     e.kind(),
@@ -416,9 +425,10 @@ impl<'a> Sink<'a> {
 
     /// Returns, by folder number, whose dates may be changed: new folders, and with
     /// [`Existing::Overwrite`] also those that were there.
-    fn create_folders(&mut self, existing: Existing) -> Vec<bool> {
+    fn create_folders(&mut self, existing: Existing) -> Result<Vec<bool>> {
         let mut changeable = vec![false; self.made.len()];
         for at in 0..self.tree.folders.len() {
+            go_on(self.progress)?;
             let path = self.tree.path(&self.root, at);
             let problem = match fs::create_dir(&path) {
                 Ok(()) => {
@@ -439,7 +449,7 @@ impl<'a> Sink<'a> {
             let name = self.tree.path(Path::new(""), at);
             lock(&self.skipped).push(Skipped { path: name, reason: problem });
         }
-        changeable
+        Ok(changeable)
     }
 
     /// The name a file has until it is complete.
@@ -484,9 +494,9 @@ impl<'a> Sink<'a> {
         if self.root != self.dest {
             Ok(())
         } else if target.replaces {
-            patiently(PATIENCE, || replace(temp, &target.path))
+            winfs::patiently(PATIENCE, || winfs::replace(temp, &target.path))
         } else {
-            patiently(PATIENCE, || winfs::rename_new(temp, &target.path))
+            winfs::patiently(PATIENCE, || winfs::rename_new(temp, &target.path))
         }
     }
 
@@ -522,7 +532,7 @@ impl Drop for Sink<'_> {
             }
         }
         if self.root != self.dest {
-            let _ = patiently(Duration::from_secs(1), || fs::remove_dir_all(&self.root));
+            let _ = winfs::patiently(Duration::from_secs(1), || fs::remove_dir_all(&self.root));
         } else {
             for at in (0..self.tree.folders.len()).rev().filter(|&at| self.made[at + 1]) {
                 let _ = fs::remove_dir(self.tree.path(&self.root, at)); // only if it is empty
@@ -585,12 +595,13 @@ impl Tree {
 
     /// Finds, by folder number, the folders that are links in `root`, or behind one.
     /// They could lead anywhere, so nothing may be written there.
-    fn behind_links(&self, root: &Path) -> Vec<bool> {
+    fn behind_links(&self, root: &Path, progress: &dyn Progress) -> Result<Vec<bool>> {
         let mut blocked = vec![false; self.folders.len() + 1];
         for (at, (parent, _)) in self.folders.iter().enumerate() {
+            go_on(progress)?;
             blocked[at + 1] = blocked[*parent as usize] || self.path(root, at).is_symlink();
         }
-        blocked
+        Ok(blocked)
     }
 
     /// The path of the folder at `index` in `folders`.
@@ -623,42 +634,6 @@ fn write_all_at(file: &File, mut data: &[u8], mut offset: u64) -> io::Result<()>
     Ok(())
 }
 
-/// Replaces `to`, even if it is read-only.
-#[allow(clippy::permissions_set_readonly_false)] // that lint is about Unix
-fn replace(from: &Path, to: &Path) -> io::Result<()> {
-    let old = to.symlink_metadata()?.permissions();
-    if old.readonly() {
-        let mut writable = old.clone();
-        writable.set_readonly(false);
-        fs::set_permissions(to, writable)?;
-    }
-    fs::rename(from, to).inspect_err(|_| {
-        if old.readonly() {
-            let _ = fs::set_permissions(to, old.clone());
-        }
-    })
-}
-
-/// Tries again for a while if something, usually a virus scanner, has the file open.
-fn patiently(limit: Duration, mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    const ACCESS_DENIED: i32 = 5;
-    const SHARING_VIOLATION: i32 = 32;
-    let start = Instant::now();
-    let mut pause = Duration::from_millis(5);
-    loop {
-        match action() {
-            Err(e)
-                if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION))
-                    && start.elapsed() + pause < limit =>
-            {
-                thread::sleep(pause);
-                pause *= 2;
-            }
-            result => return result,
-        }
-    }
-}
-
 fn link_problem(e: &io::Error) -> String {
     const PRIVILEGE_NOT_HELD: i32 = 1314;
     if e.raw_os_error() == Some(PRIVILEGE_NOT_HELD) {
@@ -673,6 +648,7 @@ mod tests {
     use super::*;
     use crate::Error;
     use crate::format::{Entry, EntryKind};
+    use crate::testing::CancelAt;
     use crate::winfs;
     use std::fs;
     use std::os::windows::fs::MetadataExt;
@@ -711,9 +687,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let entries =
             [file("../x", 1), file("CON", 1), file("A.txt", 1), file("a.txt", 1), file("ok/b", 1)];
-        let sink =
-            Sink::prepare(&dir.path().join("out"), &entries, &all(&entries), Existing::Stop, None)
-                .unwrap();
+        let sink = Sink::prepare(
+            &dir.path().join("out"),
+            &entries,
+            &all(&entries),
+            Existing::Stop,
+            None,
+            &(),
+        )
+        .unwrap();
         let wanted: Vec<_> = (0..5).filter(|&i| sink.wants(i)).collect();
         assert_eq!(wanted, [2, 4]);
         for i in wanted {
@@ -728,9 +710,15 @@ mod tests {
     fn a_file_used_as_a_folder_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         let entries = [file("a", 1), file("a/b", 1)];
-        let sink =
-            Sink::prepare(&dir.path().join("out"), &entries, &all(&entries), Existing::Stop, None)
-                .unwrap();
+        let sink = Sink::prepare(
+            &dir.path().join("out"),
+            &entries,
+            &all(&entries),
+            Existing::Stop,
+            None,
+            &(),
+        )
+        .unwrap();
         for i in (0..2).filter(|&i| sink.wants(i)) {
             sink.write_at(i, 0, b"1").unwrap();
         }
@@ -749,6 +737,7 @@ mod tests {
                 &all(&entries),
                 Existing::Stop,
                 None,
+                &(),
             );
             assert!(matches!(sink.err(), Some(Error::NotEnoughSpace { .. })));
             assert!(listing(dir.path()).is_empty());
@@ -761,7 +750,7 @@ mod tests {
         let entries = [file("a", 10)];
         for (offset, len) in [(0, 11), (8, 3), (u64::MAX, 2)] {
             let out = dir.path().join("out");
-            let sink = Sink::prepare(&out, &entries, &[0], Existing::Stop, None).unwrap();
+            let sink = Sink::prepare(&out, &entries, &[0], Existing::Stop, None, &()).unwrap();
             assert!(matches!(sink.write_at(0, offset, &vec![1; len]), Err(Error::Damaged(_))));
             drop(sink);
             assert!(listing(dir.path()).is_empty());
@@ -773,7 +762,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let entries = [file("whole", 4), file("part", 4), file("empty", 0), file("failed", 4)];
         let out = dir.path().join("out");
-        let sink = Sink::prepare(&out, &entries, &all(&entries), Existing::Stop, None).unwrap();
+        let sink =
+            Sink::prepare(&out, &entries, &all(&entries), Existing::Stop, None, &()).unwrap();
         sink.write_at(0, 0, b"1234").unwrap();
         sink.write_at(1, 0, b"12").unwrap();
         sink.write_at(3, 0, b"12").unwrap();
@@ -790,7 +780,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let entries = [file("empty", 0)];
         let sink =
-            Sink::prepare(&dir.path().join("out"), &entries, &[0], Existing::Stop, None).unwrap();
+            Sink::prepare(&dir.path().join("out"), &entries, &[0], Existing::Stop, None, &())
+                .unwrap();
         // Two names can mean the same file, for example a short name like LONGNA~1.TXT.
         fs::write(sink.root.join("empty"), "another file").unwrap();
         let report = sink.finish().unwrap();
@@ -812,7 +803,8 @@ mod tests {
         let mut entries = ["folder", "note", "new"].map(|name| entry(name, EntryKind::Dir));
         entries.iter_mut().for_each(|e| e.hidden = true);
         for (existing, kept) in [(Existing::Skip, true), (Existing::Overwrite, false)] {
-            let sink = Sink::prepare(dir.path(), &entries, &[0, 1, 2], existing, None).unwrap();
+            let sink =
+                Sink::prepare(dir.path(), &entries, &[0, 1, 2], existing, None, &()).unwrap();
             sink.finish().unwrap();
             assert_eq!(state(&folder) == before.0, kept, "{existing:?}");
             assert_eq!(state(&note), before.1, "{existing:?}");
@@ -838,7 +830,7 @@ mod tests {
                 file("jump/empty", 0),
                 file("c", 1),
             ];
-            let sink = Sink::prepare(&out, &entries, &all(&entries), existing, None).unwrap();
+            let sink = Sink::prepare(&out, &entries, &all(&entries), existing, None, &()).unwrap();
             for i in [1, 2, 4].into_iter().filter(|&i| sink.wants(i)) {
                 sink.write_at(i, 0, b"1").unwrap();
             }
@@ -850,11 +842,34 @@ mod tests {
     }
 
     #[test]
+    fn every_step_can_be_cancelled() {
+        let folders: Vec<_> =
+            (0..100).map(|i| entry(&format!("folder {i}"), EntryKind::Dir)).collect();
+        let files: Vec<_> = (0..100).map(|i| file(&format!("empty {i}"), 0)).collect();
+        // Checking names, creating folders or files, and setting the dates of folders.
+        for (entries, call) in [(&folders, 20), (&folders, 150), (&files, 150), (&folders, 250)] {
+            let dir = tempfile::tempdir().unwrap();
+            let progress = CancelAt::call(call);
+            let result = Sink::prepare(
+                &dir.path().join("out"),
+                entries,
+                &all(entries),
+                Existing::Stop,
+                None,
+                &progress,
+            )
+            .and_then(Sink::finish);
+            assert!(matches!(result, Err(Error::Cancelled)), "call {call}");
+            assert!(listing(dir.path()).is_empty(), "call {call}");
+        }
+    }
+
+    #[test]
     fn many_threads_can_fill_one_file() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
         let entries = [file("big", 64_000)];
-        let sink = Sink::prepare(&out, &entries, &[0], Existing::Stop, None).unwrap();
+        let sink = Sink::prepare(&out, &entries, &[0], Existing::Stop, None, &()).unwrap();
         std::thread::scope(|s| {
             for part in 0..64u64 {
                 let sink = &sink;
@@ -875,7 +890,7 @@ mod tests {
         let mut entries = [file("done", 1), file("half", 2), file("new folder/half", 2)];
         entries[0].readonly = true;
         for out in [&old, &new] {
-            let sink = Sink::prepare(out, &entries, &[0, 1, 2], Existing::Stop, None).unwrap();
+            let sink = Sink::prepare(out, &entries, &[0, 1, 2], Existing::Stop, None, &()).unwrap();
             for i in 0..3 {
                 sink.write_at(i, 0, b"1").unwrap();
             }
@@ -891,7 +906,7 @@ mod tests {
         for existing in [Existing::Stop, Existing::Skip, Existing::Overwrite] {
             let out = dir.path().join(format!("{existing:?}"));
             fs::create_dir(&out).unwrap();
-            let sink = Sink::prepare(&out, &entries, &[0], existing, None).unwrap();
+            let sink = Sink::prepare(&out, &entries, &[0], existing, None, &()).unwrap();
             fs::write(out.join("a"), "mine").unwrap();
             sink.write_at(0, 0, b"1").unwrap();
             let report = sink.finish().unwrap();
@@ -906,7 +921,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
         let entries = [file("a", 1)];
-        let sink = Sink::prepare(&out, &entries, &[0], Existing::Stop, None).unwrap();
+        let sink = Sink::prepare(&out, &entries, &[0], Existing::Stop, None, &()).unwrap();
         fs::create_dir(&out).unwrap();
         sink.write_at(0, 0, b"1").unwrap();
         // Finished work isn't thrown away: the error names the folder that has it.
@@ -921,10 +936,11 @@ mod tests {
         let entries = [file("folder", 1), entry("file", EntryKind::Dir), file("file/x", 1)];
         fs::create_dir(dir.path().join("folder")).unwrap();
         fs::write(dir.path().join("file"), "mine").unwrap();
-        let stop = Sink::prepare(dir.path(), &entries, &all(&entries), Existing::Stop, None);
+        let stop = Sink::prepare(dir.path(), &entries, &all(&entries), Existing::Stop, None, &());
         assert!(matches!(stop.err(), Some(Error::WouldOverwrite(p)) if p.len() == 2));
         let sink =
-            Sink::prepare(dir.path(), &entries, &all(&entries), Existing::Overwrite, None).unwrap();
+            Sink::prepare(dir.path(), &entries, &all(&entries), Existing::Overwrite, None, &())
+                .unwrap();
         for i in (0..3).filter(|&i| sink.wants(i)) {
             sink.write_at(i, 0, b"1").unwrap();
         }
@@ -939,7 +955,7 @@ mod tests {
         let out = dir.path().join("out");
         fs::write(&out, "mine").unwrap();
         let entries = [file("a", 1)];
-        let sink = Sink::prepare(&out, &entries, &[0], Existing::Overwrite, None);
+        let sink = Sink::prepare(&out, &entries, &[0], Existing::Overwrite, None, &());
         assert!(matches!(sink.err(), Some(Error::OutputExists(p)) if p == out));
     }
 
@@ -951,7 +967,7 @@ mod tests {
         for (name, mark) in [("marked", Some(mark)), ("plain", None)] {
             let out = dir.path().join(name);
             let sink =
-                Sink::prepare(&out, &entries, &[0, 1], Existing::Stop, mark.clone()).unwrap();
+                Sink::prepare(&out, &entries, &[0, 1], Existing::Stop, mark.clone(), &()).unwrap();
             sink.write_at(0, 0, b"1").unwrap();
             sink.finish().unwrap();
             assert_eq!(winfs::read_web_mark(&out.join("a.exe")), mark);
@@ -972,7 +988,8 @@ mod tests {
             link("real", "other"),
             file("real/x", 1),
         ];
-        let sink = Sink::prepare(&out, &entries, &all(&entries), Existing::Stop, None).unwrap();
+        let sink =
+            Sink::prepare(&out, &entries, &all(&entries), Existing::Stop, None, &()).unwrap();
         sink.write_at(3, 0, b"1").unwrap();
         let skipped = sink.finish().unwrap().skipped;
         assert_eq!(skipped.len(), 3);
@@ -988,7 +1005,7 @@ mod tests {
             entry("link", EntryKind::Link { target: "a.txt".into(), is_dir: false }),
             file("a.txt", 1),
         ];
-        let sink = Sink::prepare(&out, &entries, &[0, 1], Existing::Stop, None).unwrap();
+        let sink = Sink::prepare(&out, &entries, &[0, 1], Existing::Stop, None, &()).unwrap();
         sink.write_at(1, 0, b"1").unwrap();
         let skipped = sink.finish().unwrap().skipped;
         if skipped.is_empty() {

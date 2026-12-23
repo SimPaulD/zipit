@@ -8,6 +8,8 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -50,6 +52,42 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     let (from, to) = (wide(from)?, wide(to)?);
     // SAFETY: both names end with a zero and outlive the call.
     succeeded(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) })
+}
+
+/// Replaces `to`, even if it is read-only.
+#[allow(clippy::permissions_set_readonly_false)] // that lint is about Unix
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    let old = to.symlink_metadata()?.permissions();
+    if old.readonly() {
+        let mut writable = old.clone();
+        writable.set_readonly(false);
+        fs::set_permissions(to, writable)?;
+    }
+    fs::rename(from, to).inspect_err(|_| {
+        if old.readonly() {
+            let _ = fs::set_permissions(to, old.clone());
+        }
+    })
+}
+
+/// Tries again for a while if something, usually a virus scanner, has the file open.
+pub fn patiently(limit: Duration, mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let start = Instant::now();
+    let mut pause = Duration::from_millis(5);
+    loop {
+        match action() {
+            Err(e)
+                if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION))
+                    && start.elapsed() + pause < limit =>
+            {
+                thread::sleep(pause);
+                pause *= 2;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Sets the modified date in nanoseconds since 1970, and adds the flags that are true.
@@ -133,7 +171,7 @@ mod tests {
     use super::*;
     use std::fs::{self, File};
     use std::os::windows::fs::MetadataExt;
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
 
     #[test]
     fn free_space_is_known_even_for_long_folder_names() {

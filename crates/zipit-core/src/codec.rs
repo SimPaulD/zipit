@@ -31,7 +31,7 @@ pub type Stop<'a> = &'a dyn Fn() -> bool;
 /// Compresses `raw` with the best method for `mode`, checked by decompressing it again.
 pub fn compress_block(raw: &[u8], mode: Mode, stop: Stop) -> Result<PackedBlock> {
     if !shrinks(raw)? {
-        return Ok(choose(raw, vec![]));
+        return Ok(store_block(raw));
     }
     let packed = match mode {
         Mode::Fast => zstd_compress(raw, 3, 22, stop),
@@ -47,6 +47,11 @@ pub fn compress_block(raw: &[u8], mode: Mode, stop: Stop) -> Result<PackedBlock>
         }
     }
     Ok(choose(raw, candidates))
+}
+
+/// For a block that couldn't be compressed.
+pub fn store_block(raw: &[u8]) -> PackedBlock {
+    choose(raw, vec![])
 }
 
 /// Restores a block and confirms that it matches the original data.
