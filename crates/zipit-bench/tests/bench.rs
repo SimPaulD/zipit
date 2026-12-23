@@ -46,6 +46,29 @@ fn measures_a_small_folder() {
 }
 
 #[test]
+fn measures_opening_other_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, work) = (dir.path().join("sample"), dir.path().join("work"));
+    for i in 0..30 {
+        let file = src.join(format!("{}/{i}.txt", i % 4));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, format!("{i} ").repeat(40_000)).unwrap();
+    }
+    std::fs::create_dir(&work).unwrap();
+    let types = ["zip", "7z", "tar.zst"];
+    let (src, work_name) = (src.to_str().unwrap(), work.to_str().unwrap());
+    let (ok, out, err) =
+        bench(&[src, "--work", work_name, "--runs", "2", "--open", &types.join(",")]);
+    assert!(ok, "{err}");
+    for kind in types {
+        let row = out.lines().find(|l| l.starts_with(&format!("| .{kind} |"))).expect(kind);
+        // Type, size, and the times of both programs for extracting and testing.
+        assert_eq!(row.split('|').count(), 8, "{row}");
+    }
+    assert_eq!(std::fs::read_dir(work).unwrap().count(), 0, "work files were left behind");
+}
+
+#[test]
 fn a_missing_folder_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("nope");

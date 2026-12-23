@@ -11,6 +11,9 @@ accepted = [
     "CC0-1.0",
     "Unicode-3.0",
     "MPL-2.0",
+    # bzip2's own licence, which the Rust version of bzip2 keeps: use and change it freely,
+    # don't claim to have written it, mark changed versions.
+    "bzip2-1.0.6",
 ]
 targets = ["x86_64-pc-windows-msvc"]
 # Our own parts aren't listed.

@@ -4,6 +4,7 @@
 //! benchmark: a fast tool that loses data has no speed.
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -13,7 +14,7 @@ use std::{fs, io};
 use clap::Parser;
 use walkdir::WalkDir;
 use zipit_core::winfs::free_space;
-use zipit_testkit::compare_trees;
+use zipit_testkit::{clear_readonly, compare_trees};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -35,6 +36,9 @@ struct Args {
     /// Only the tools whose name contains this, like "balanced" or "NanaZip 5"
     #[arg(long)]
     only: Vec<String>,
+    /// Only measure how fast both open archives of these types, like zip,7z,tar.zst
+    #[arg(long, value_delimiter = ',')]
+    open: Vec<String>,
 }
 
 enum Tool {
@@ -73,12 +77,71 @@ fn run(args: &Args) -> Result<()> {
         .filter(|t| args.only.is_empty() || args.only.iter().any(|only| t.name().contains(only)))
         .collect();
     for folder in &args.folders {
-        println!("{}", bench_folder(folder, args, &zipit, &tools)?);
+        let table = match &args.open[..] {
+            [] => bench_folder(folder, args, &zipit, &tools)?,
+            types => bench_opening(folder, args, &zipit, types)?,
+        };
+        println!("{table}");
     }
     Ok(())
 }
 
-fn bench_folder(folder: &Path, args: &Args, zipit: &Path, tools: &[Tool]) -> Result<String> {
+/// NanaZip packs the folder, and both programs open it.
+fn bench_opening(folder: &Path, args: &Args, zipit: &Path, types: &[String]) -> Result<String> {
+    let (folder, name, files, bytes) = prepare(folder, args)?;
+    let mut table = format!("### {}: {}, {files} files\n\n", name.display(), size(bytes));
+    table += "| Type | Size | zipit extracts | NanaZip extracts | zipit tests | NanaZip tests |\n";
+    table += "|---|---|---|---|---|---|\n";
+    let tools = [Tool::Zipit { mode: "" }, Tool::NanaZip { level: 5 }];
+    for kind in types {
+        let work = tempfile::Builder::new().prefix("zipit-bench-").tempdir_in(&args.work)?;
+        let archive = work.path().join(format!("a.{kind}"));
+        if let Some(outer) = kind.strip_prefix("tar.") {
+            let tar = work.path().join("a.tar");
+            time(tools[1].pack(args, zipit, &folder, &tar))?;
+            // NanaZip knows this type by another name.
+            let outer = if outer == "zst" { "zstd" } else { outer };
+            let mut pack = tools[1].pack(args, zipit, &tar, &archive);
+            pack.arg(format!("-t{outer}"));
+            time(pack)?;
+            fs::remove_file(tar)?;
+        } else {
+            time(tools[1].pack(args, zipit, &folder, &archive))?;
+        }
+        let extract = |tool: &Tool, out: &Path| {
+            let command = tool.extract(args, zipit, &archive, out);
+            // By itself, NanaZip would only unpack the .tar file.
+            let two = kind.starts_with("tar.") && !tool.is_zipit();
+            if two { time_two(command, args, out) } else { time(command) }
+        };
+        // Not compared with the folder, because some types can't keep exact dates.
+        let expected = work.path().join("expected");
+        extract(&tools[1], &expected)?;
+        let mut times = [Times::default(), Times::default()];
+        for run in 0..args.runs as usize {
+            for at in [run % 2, (run + 1) % 2] {
+                eprintln!("{}, {kind}: run {} of {}", name.display(), run + 1, args.runs);
+                let (tool, out) = (&tools[at], work.path().join("out"));
+                times[at].test.push(time(tool.test(args, zipit, &archive))?);
+                times[at].extract.push(extract(tool, &out)?);
+                compare_trees(&expected, &out)
+                    .map_err(|e| format!("{kind}, {}: {e}", tool.name()))?;
+                clear_readonly(&out);
+                fs::remove_dir_all(out)?;
+            }
+        }
+        clear_readonly(&expected);
+        let [ours, theirs] = times;
+        let size = size(fs::metadata(&archive)?.len());
+        let columns = [ours.extract, theirs.extract, ours.test, theirs.test];
+        writeln!(table, "| .{kind} | {size} | {} |", columns.map(|t| speed(t, bytes)).join(" | "))?;
+        work.close()?;
+    }
+    Ok(table)
+}
+
+/// Checks and reads the folder: its path, name, and number of files and bytes.
+fn prepare(folder: &Path, args: &Args) -> Result<(PathBuf, OsString, u64, u64)> {
     let folder = fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     // Without the `\\?\` that some versions of 7z don't understand.
     let folder = PathBuf::from(folder.to_str().ok_or("not Unicode")?.trim_start_matches(r"\\?\"));
@@ -91,6 +154,11 @@ fn bench_folder(folder: &Path, args: &Args, zipit: &Path, tools: &[Tool]) -> Res
         );
     }
 
+    Ok((folder, name, files, bytes))
+}
+
+fn bench_folder(folder: &Path, args: &Args, zipit: &Path, tools: &[Tool]) -> Result<String> {
+    let (folder, name, files, bytes) = prepare(folder, args)?;
     let mut times: Vec<_> = tools.iter().map(|_| Times::default()).collect();
     for run in 0..args.runs as usize {
         for i in 0..tools.len() {
@@ -116,11 +184,7 @@ fn bench_folder(folder: &Path, args: &Args, zipit: &Path, tools: &[Tool]) -> Res
     table += "| Tool | Size | Of original | Pack | Extract | Test |\n|---|---|---|---|---|---|\n";
     for (tool, times) in tools.iter().zip(times) {
         let share = times.size as f64 / bytes.max(1) as f64 * 100.0;
-        let speed = |mut times: Vec<Duration>| {
-            times.sort();
-            let median = times[times.len() / 2].as_secs_f64();
-            format!("{median:.2} s, {:.0} MB/s", bytes as f64 / 1_048_576.0 / median)
-        };
+        let speed = |times| speed(times, bytes);
         writeln!(
             table,
             "| {} | {} | {share:.1}% | {} | {} | {} |",
@@ -167,7 +231,7 @@ impl Tool {
             command = Command::new(zipit);
             command.arg("extract").arg(archive).arg("-o").arg(out);
         } else {
-            let mut to = std::ffi::OsString::from("-o");
+            let mut to = OsString::from("-o");
             to.push(out);
             command = Command::new(&args.seven_zip);
             command.arg("x").arg(archive).arg(to);
@@ -187,6 +251,31 @@ impl Tool {
         command.arg(archive);
         command
     }
+}
+
+/// The median.
+fn speed(mut times: Vec<Duration>, bytes: u64) -> String {
+    times.sort();
+    let median = times[times.len() / 2].as_secs_f64();
+    format!("{median:.2} s, {:.0} MB/s", bytes as f64 / 1_048_576.0 / median)
+}
+
+/// NanaZip takes the .tar file out with `extract`, and what is in it at the same time.
+fn time_two(mut extract: Command, args: &Args, out: &Path) -> Result<Duration> {
+    let start = Instant::now();
+    let mut first = extract.arg("-so").stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut to = OsString::from("-o");
+    to.push(out);
+    let second = Command::new(&args.seven_zip)
+        .args(["x", "-ttar", "-si"])
+        .arg(to)
+        .stdin(first.stdout.take().ok_or("no output")?)
+        .stdout(Stdio::null())
+        .status()?;
+    if !first.wait()?.success() || !second.success() {
+        return Err("NanaZip failed".into());
+    }
+    Ok(start.elapsed())
 }
 
 /// Runs the command, which must succeed without skipping anything.

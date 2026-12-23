@@ -36,6 +36,8 @@ These are starting goals, not promises. The first benchmark may show that the SS
 
 First results: [benchmark after stage 1](../../benchmarks/2026-12-stage-1.md). Packing is far beyond its target. Extraction to disk is limited by Windows, not by zipit, so its target is proposed to become: at least 3x faster when testing an archive, and at least as fast as NanaZip when writing files, once signed.
 
+Opening other types: [benchmark after stage 2b](../../benchmarks/2026-12-stage-2b.md). A `.zip` with larger files extracts 2.3x faster than in NanaZip, but thousands of small files take almost twice as long, most likely because zipit isn't signed yet.
+
 ### What would make this a failure
 
 - One corrupted or lost file, however fast the app is.
@@ -130,7 +132,7 @@ If a file can't be read while packing, zipit continues, lists what it skipped, a
 
 ## The window
 
-Five screens, all in the mockup: **Start** (drop files), **Pack** (choose a mode), **Working**, **Done** and **Open archive**.
+Five screens, all in the mockup: **Start** (drop files), **Pack** (choose a mode), **Working**, **Done** and **Open archive**. Testing an archive ends on a sixth, which says whether everything in it is fine.
 
 Rules:
 
@@ -138,6 +140,7 @@ Rules:
 - Three modes in plain words. Technical settings exist only on the command line.
 - The one distinctive element is the **squeeze bar**. Its full width is the original size, and the solid part is how small the data has become. It shows progress while packing and the saving when done.
 - Extraction uses the same Working and Done screens with a plain progress bar.
+- On the Open screen, each file and folder has a box to pick it. The main button always says what it will do: "Extract all" or "Extract 3 files". A double click on a file opens a read-only copy in its usual app. Programs and scripts must be extracted first.
 - Dropping an archive opens it. Dropping anything else starts packing.
 - Closing the window during work asks first.
 - Everything works by keyboard and has names for screen readers.
@@ -181,14 +184,14 @@ Asked for while stage 2b was being built: "add all the features NanaZip has but 
 
 ```
 zipit pack <files or folders> [-o out.zipit] [--mode fast|balanced|max] [--overwrite]
-zipit extract <archive> [-o folder] [--only <path>] [--overwrite | --skip-existing]
+zipit extract <archive> [-o folder] [--only <path>]... [--overwrite | --skip-existing]
 zipit list <archive>
 zipit test <archive>
 ```
 
 **Default names (call):** an archive is saved next to the first item packed and named after it. An archive extracts into a new folder next to it with the same name. If that name is taken, the rule about never overwriting silently applies.
 
-It returns a non-zero code if anything failed or was skipped.
+It returns a non-zero code if anything failed or was skipped. If an archive needs a password, it asks for it and doesn't show what is typed.
 
 ## Windows integration
 
@@ -201,7 +204,7 @@ It returns a non-zero code if anything failed or was skipped.
 
 ## Icon, installer, terms and signing
 
-**Icon.** Three ideas, shown at real sizes in [2026-12-23-zipit-icons.html](2026-12-23-zipit-icons.html). Idea 1, a bold white Z on blue **(call)**, because it stays readable at 16 pixels. Archive files get a page with the same Z. One drawing (SVG) is the source of every size. The icon doesn't change with the theme.
+**Icon.** Three ideas, shown at real sizes in [2026-12-23-zipit-icons.html](2026-12-23-zipit-icons.html). Idea 1, a bold white Z on blue **(call)**, because it stays readable at 16 pixels. Archive files get a page with the same Z. One drawing (SVG) is the source of every size. The icon doesn't change with the theme. In the window's corner it is the first letter of the name, followed by "ipit" (asked for during stage 2b).
 
 **Installer.** One `zipit-setup.exe`, made with NSIS through Tauri. Its pages are Welcome, Terms, Folder, Installing and Done, where "Start zipit" and "Desktop shortcut" can be ticked.
 
