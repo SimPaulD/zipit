@@ -7,11 +7,13 @@ use std::sync::Arc;
 use serde::{Serialize, Serializer};
 use zipit_core::format::{Entry, EntryKind, looks_like_archive};
 use zipit_core::names::{another_name, default_archive, default_folder, has_archive_name};
+use zipit_core::other::is_part_of_archive;
 use zipit_core::safe_path::fold_case;
 use zipit_core::scan::{self, ItemKind, ScanItem};
 use zipit_core::words::{count, size};
 use zipit_core::{Archive, Error, Password, Progress};
 
+use crate::looks::origin;
 use crate::picks::{Picked, Picks};
 use crate::words::{Message, explain};
 
@@ -105,7 +107,8 @@ pub fn title(paths: &[PathBuf]) -> String {
 
 /// Something that is only named like one is opened too, to say what is wrong with it.
 fn is_archive(path: &Path) -> bool {
-    looks_like_archive(path) || (has_archive_name(path) && path.is_file())
+    looks_like_archive(path)
+        || (path.is_file() && (has_archive_name(path) || is_part_of_archive(path)))
 }
 
 impl LockedView {
@@ -122,7 +125,11 @@ impl LockedView {
             bytes: archive.total_size(),
             dest: match self.path.parent() {
                 Some(folder) if self.here => folder.to_path_buf(),
-                _ => default_folder(&self.path),
+                // Nobody would find the folder of a file that is only looked at.
+                _ => default_folder(&match origin(&self.path) {
+                    Some(folder) => folder.join(self.path.file_name().unwrap_or_default()),
+                    None => self.path.clone(),
+                }),
             },
             here: self.here,
             picks: Picks::default(),
@@ -360,6 +367,26 @@ mod tests {
         let start = Instant::now();
         assert_eq!(describe(path, &Cancelled).err().unwrap().title, "Cancelled");
         assert!(start.elapsed() < needed / 5, "{:?} of {needed:?}", start.elapsed());
+    }
+
+    /// `.2024` could be a part of something, but usually it's a year.
+    #[test]
+    fn a_number_at_the_end_does_not_make_an_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["invoices.2024", "notes.001", "report.v2.123"] {
+            let path = dir.path().join(name);
+            fs::write(&path, "hello").unwrap();
+            assert_eq!(pack_view(&[&path]).title, name);
+        }
+        // With an archive as the first part, it is one.
+        for part in 1..=3 {
+            let from = sample(&format!("7z/nanazip-parts.7z.00{part}"));
+            fs::copy(from, dir.path().join(format!("x.00{part}"))).unwrap();
+        }
+        let third = dir.path().join("x.003");
+        assert!(matches!(describe(vec![third.clone()], &()), Ok(Screen::Open(_))));
+        fs::remove_file(dir.path().join("x.002")).unwrap();
+        assert!(problem(&third).detail.contains("x.002"));
     }
 
     #[test]

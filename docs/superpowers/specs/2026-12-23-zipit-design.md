@@ -140,7 +140,7 @@ Rules:
 - Three modes in plain words. Technical settings exist only on the command line.
 - The one distinctive element is the **squeeze bar**. Its full width is the original size, and the solid part is how small the data has become. It shows progress while packing and the saving when done.
 - Extraction uses the same Working and Done screens with a plain progress bar.
-- On the Open screen, each file and folder has a box to pick it. The main button always says what it will do: "Extract all" or "Extract 3 files". A double click on a file opens a read-only copy in its usual app. Programs and scripts must be extracted first.
+- On the Open screen, each file and folder has a box to pick it. The main button always says what it will do: "Extract all" or "Extract 3 files". A double click on a file opens a read-only copy in its usual app. Only types that can't start a program, such as pictures, videos and documents, are opened this way. Everything else must be extracted first.
 - Dropping an archive opens it. Dropping anything else starts packing.
 - Closing the window during work asks first.
 - Everything works by keyboard and has names for screen readers.

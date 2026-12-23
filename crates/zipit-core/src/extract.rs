@@ -128,6 +128,11 @@ impl Archive {
         Ok(())
     }
 
+    /// The file that was opened. If there are several parts, this is any of them.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn entries(&self) -> &[Entry] {
         &self.index.entries
     }
@@ -175,6 +180,9 @@ impl Archive {
 pub struct ExtractOptions {
     /// Extract only the files and folders with these names in the archive, if there are any.
     pub only: Vec<String>,
+    /// Leave out the top folder of every name, for archives with a
+    /// [double folder](crate::names::has_double_folder).
+    pub without_top: bool,
     pub existing: Existing,
     pub threads: usize,
     pub memory_limit: u64,
@@ -185,6 +193,7 @@ impl Default for ExtractOptions {
     fn default() -> Self {
         Self {
             only: Vec::new(),
+            without_top: false,
             existing: Existing::Stop,
             threads: crate::all_cores(),
             memory_limit: winfs::total_ram() / 2,
@@ -208,7 +217,8 @@ pub fn extract(
     let only = Only::new(&opts.only);
     let wanted = only.find(entries)?;
     let mark = archive.web_mark.clone();
-    let sink = Sink::prepare(dest, entries, &wanted, opts.existing, mark, progress)?;
+    let sink =
+        Sink::prepare(dest, entries, &wanted, opts.without_top, opts.existing, mark, progress)?;
     let files = wanted.into_iter().filter(|&i| sink.wants(i));
     let limits = (opts.threads, opts.memory_limit);
     archive.read_files(files, limits, progress, &|piece| match piece.data {

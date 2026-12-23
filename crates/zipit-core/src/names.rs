@@ -19,25 +19,23 @@ pub fn has_archive_name(path: &Path) -> bool {
     let number = ending.strip_prefix('r').unwrap_or(ending);
     let is_number = |len| number.len() >= len && number.bytes().all(|b| b.is_ascii_digit());
     match number.len() == ending.len() {
-        // `a.7z.001`, or `a.001`, which can be anything that was cut into pieces.
-        true if is_number(3) => !before.contains('.') || has_archive_name(Path::new(before)),
+        // `a.7z.001`
+        true if is_number(3) => has_archive_name(Path::new(before)),
         // `a.r00` belongs to `a.rar`.
         false if is_number(2) => true,
         _ => ENDINGS.contains(&ending),
     }
 }
 
-/// Where to extract to, so that `MyGame.zip` with nothing but the folder `MyGame` in it
-/// doesn't become `MyGame\MyGame`. `dest` is a folder just for this archive.
-pub fn without_double_folder(entries: &[Entry], dest: PathBuf) -> PathBuf {
-    let name = dest.file_name().unwrap_or_default().to_string_lossy();
-    let (Some(parent), name) = (dest.parent(), fold_case(&name)) else { return dest };
+/// Whether everything is in one folder with the name of `dest`, so that `MyGame.zip` would
+/// become `MyGame\MyGame`. `dest` is a folder just for this archive.
+pub fn has_double_folder(entries: &[Entry], dest: &Path) -> bool {
+    let name = fold_case(&dest.file_name().unwrap_or_default().to_string_lossy());
     let is_inside = |entry: &Entry| match entry.path.split_once('/') {
         Some((top, _)) => fold_case(top) == name,
         None => fold_case(&entry.path) == name && matches!(entry.kind, EntryKind::Dir),
     };
-    let is_double = !entries.is_empty() && entries.iter().all(is_inside);
-    if is_double { parent.to_path_buf() } else { dest }
+    !name.is_empty() && !entries.is_empty() && entries.iter().all(is_inside)
 }
 
 /// Beside the first item and named after it. A drive has no obvious name, and an archive
@@ -194,7 +192,6 @@ mod tests {
             "a.R15",
             "a.7z.001",
             "a.zip.012",
-            "a.001",
             "1.2.7z.0001",
         ] {
             assert!(has_archive_name(&Path::new(r"D:\x.y").join(name)), "{name}");
@@ -207,6 +204,7 @@ mod tests {
             "photo.jpg",
             "a.zip.bak",
             "a.txt.001",
+            "a.001",
             "a.12",
             "a.r1",
             "a.r",
@@ -229,21 +227,21 @@ mod tests {
             readonly: false,
             hidden: false,
         };
-        for (paths, dest) in [
-            (&["MyGame/", "MyGame/data/a", "MyGame/b"][..], r"D:\"),
-            (&["MyGame/data/a"], r"D:\"),
-            (&["mygame/data/a", "MYGAME/b"], r"D:\"),
-            (&["MyGame/data/a", "readme.txt"], r"D:\MyGame"),
-            (&["MyGame 2/data/a"], r"D:\MyGame"),
+        for (paths, is_double) in [
+            (&["MyGame/", "MyGame/data/a", "MyGame/b"][..], true),
+            (&["MyGame/data/a"], true),
+            (&["mygame/data/a", "MYGAME/b"], true),
+            (&["MyGame/data/a", "readme.txt"], false),
+            (&["MyGame 2/data/a"], false),
             // This one is a file.
-            (&["MyGame"], r"D:\MyGame"),
-            (&[], r"D:\MyGame"),
+            (&["MyGame"], false),
+            (&[], false),
         ] {
             let entries: Vec<_> = paths.iter().map(|path| entry(path)).collect();
-            let found = without_double_folder(&entries, r"D:\MyGame".into());
-            assert_eq!(found, Path::new(dest), "{paths:?}");
+            let found = has_double_folder(&entries, Path::new(r"D:\MyGame"));
+            assert_eq!(found, is_double, "{paths:?}");
         }
-        assert_eq!(without_double_folder(&[entry("a/b")], r"D:\".into()), Path::new(r"D:\"));
+        assert!(!has_double_folder(&[entry("a/b")], Path::new(r"D:\")));
     }
 
     #[test]

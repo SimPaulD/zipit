@@ -594,7 +594,11 @@ fn files_that_were_looked_at_are_deleted() {
     let archive = dir.archive();
     let looks = dir.path().join("settings/zipit-looks");
     // Left by a window that crashed.
-    dir.write("settings/zipit-looks/1/1/old.txt", b"old");
+    let old = dir.write("settings/zipit-looks/1/1/old.txt", b"old");
+    let mut permissions = fs::metadata(&old).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&old, permissions).unwrap();
+    dir.write("settings/zipit-looks/1/1.note", br#"{"file":"a/old.txt","from":"D:\\"}"#);
     dir.write("settings/zipit-looks/1/in-use", b"");
     make_old(&looks.join("1/1"));
     make_old(&looks.join("1"));
@@ -969,6 +973,21 @@ fn being_the_default_app_is_offered_once() {
         app.click("#default-app");
         until("Windows' settings", || (fs::read_to_string(&shown).ok()? == page).then_some(()));
         app.wait("document.querySelector('#menu-note').innerText === 'Pick zipit for each type you want.'");
+    }
+}
+
+#[test]
+fn if_windows_settings_dont_open_the_question_comes_again() {
+    let dir = Folder::new();
+    dir.write("settings/installed", b"");
+    // What would be opened can't be noted here.
+    dir.write("settings/shown/in-the-way", b"");
+    for _ in 0..2 {
+        let app = App::start(dir.path(), &[]);
+        app.screen("start");
+        assert!(app.seen().contains("other archives with zipit?"), "{}", app.seen());
+        app.click("#choose-default");
+        app.wait("document.querySelector('#ask-text').textContent.includes('denied')");
     }
 }
 

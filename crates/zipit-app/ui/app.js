@@ -281,7 +281,7 @@ function pickTheme(name) {
 
 // The default app: only Windows' own settings can change it.
 async function defaultApp(choose, note) {
-  // Whatever the answer is, the question isn't asked again.
+  // After an answer the question isn't asked again, unless Windows' settings didn't open.
   $("ask-text").textContent = "";
   if ($("ask").contains(document.activeElement)) document.querySelector(".drop").focus();
   for (const button of all("#ask button")) button.hidden = true;

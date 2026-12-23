@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use zipit_core::format::{Entry, EntryKind};
-use zipit_core::names::without_double_folder;
+use zipit_core::names::has_double_folder;
 use zipit_core::{
     Archive, Error, Existing, ExtractOptions, Mode, PackOptions, Progress, Skipped, extract, pack,
     test_archive, winfs,
@@ -119,12 +119,10 @@ impl Job {
             }
             Job::Extract { archive, picks, dest, own_folder, existing } => {
                 let only = picks.names(archive.entries());
-                let options = ExtractOptions { only, existing, ..ExtractOptions::default() };
-                let into = match own_folder {
-                    true => without_double_folder(archive.entries(), dest.clone()),
-                    false => dest.clone(),
-                };
-                match extract(&archive, &into, &options, progress) {
+                let without_top = own_folder && has_double_folder(archive.entries(), &dest);
+                let options =
+                    ExtractOptions { only, without_top, existing, ..ExtractOptions::default() };
+                match extract(&archive, &dest, &options, progress) {
                     Ok(report) => Event::Finished(Summary {
                         path: dest,
                         archives: 1,
@@ -363,6 +361,48 @@ mod tests {
         let archive = Arc::new(Archive::open(archive).unwrap());
         let picks = Picks::default();
         Job::Extract { archive, picks, dest: dest.into(), own_folder: true, existing }
+    }
+
+    /// Whatever is stopped, a new folder has its name only when everything is in it.
+    #[test]
+    fn a_folder_like_the_archive_is_complete_or_not_there() {
+        /// Counts down to the moment when the user cancels.
+        struct Stop(std::sync::atomic::AtomicU32);
+        impl Progress for Stop {
+            fn cancelled(&self) -> bool {
+                let count = |n: u32| n.checked_sub(1);
+                self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, count).is_err()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("MyGame");
+        fs::create_dir(&game).unwrap();
+        for i in 0..20 {
+            fs::write(game.join(format!("{i}.txt")), noise(&i.to_string(), 2000)).unwrap();
+        }
+        let archive = dir.path().join("MyGame.zip");
+        let tar = std::process::Command::new(r"C:\Windows\System32\tar.exe")
+            .args(["-a", "-cf", "MyGame.zip", "MyGame"])
+            .current_dir(dir.path())
+            .status();
+        assert!(tar.unwrap().success());
+        fs::remove_dir_all(&game).unwrap();
+        for steps in (0..).step_by(5) {
+            let job = extract_job(&archive, &game, Existing::Stop);
+            match job.run(&Stop(steps.into())) {
+                Event::Cancelled => {
+                    let left = fs::read_dir(dir.path()).unwrap().count();
+                    assert_eq!(left, 1, "after {steps} steps");
+                }
+                Event::Finished(summary) => {
+                    assert_eq!((summary.files, summary.path), (20, game.clone()));
+                    assert_eq!(fs::read_dir(&game).unwrap().count(), 20);
+                    assert!(steps > 20);
+                    return;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// Runs a job and returns its progress and its last event.

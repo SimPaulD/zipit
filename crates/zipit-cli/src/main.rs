@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use zipit_core::format::EntryKind;
-use zipit_core::names::{default_archive, default_folder, from_shell, without_double_folder};
+use zipit_core::names::{default_archive, default_folder, from_shell, has_double_folder};
 use zipit_core::winfs::read_hidden_line;
 use zipit_core::words::{count, saving, size};
 use zipit_core::{
@@ -216,26 +216,20 @@ fn run_extract(
 ) -> Outcome {
     let archive = open(path, true)?;
     let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let (full, dest) = match output {
-        Some(folder) => {
-            let folder = from_shell(folder);
-            (absolute(&folder), folder)
-        }
-        None => {
-            let folder = absolute(&default_folder(path));
-            (folder.clone(), without_double_folder(archive.entries(), folder))
-        }
-    };
+    // Into a folder that was named, everything goes as it is.
+    let is_named = output.is_some();
+    let dest = output.map_or_else(|| absolute(&default_folder(path)), from_shell);
+    let without_top = !is_named && has_double_folder(archive.entries(), &dest);
     let what = if only.is_empty() { contents(&archive) } else { only.join(", ") };
-    println!("Extracting {what} to {}", shown(&full));
+    println!("Extracting {what} to {}", shown(&absolute(&dest)));
     let without_dot = |name: String| {
         let name = name.replace('\\', "/");
         name.strip_prefix("./").unwrap_or(&name).to_owned()
     };
     let only = only.into_iter().map(without_dot).collect();
     let bar = Bar::new();
-    let report =
-        extract(&archive, &dest, &ExtractOptions { only, existing, ..Default::default() }, &bar);
+    let options = ExtractOptions { only, without_top, existing, ..Default::default() };
+    let report = extract(&archive, &dest, &options, &bar);
     bar.0.finish_and_clear();
     let report = report.map_err(|e| match e {
         Error::WouldOverwrite(files) => {

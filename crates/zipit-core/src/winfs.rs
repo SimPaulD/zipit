@@ -28,20 +28,10 @@ use windows_sys::Win32::System::Power::{
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTimeEx};
 
-use windows_sys::Win32::UI::Shell::AssocIsDangerous;
-
 use crate::other::NO_DATE;
 
 pub const READONLY: u32 = 0x1;
 pub const HIDDEN: u32 = 0x2;
-
-/// Whether Windows has files with this ending, given without the dot, on its list of those
-/// that can run something.
-pub fn is_dangerous(ending: &str) -> bool {
-    let ending: Vec<u16> = format!(".{ending}\0").encode_utf16().collect();
-    // SAFETY: the text ends with a zero.
-    unsafe { AssocIsDangerous(ending.as_ptr()) != 0 }
-}
 
 /// The capital letter that Windows compares names by. Differs from Unicode for a few
 /// hundred letters.

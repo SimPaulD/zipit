@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use super::Kind;
 use crate::{Error, Result};
 
 const BUFFER: usize = 64 << 10;
@@ -111,6 +112,14 @@ fn split_name(path: &Path) -> Option<(String, usize, u64)> {
     let number = digits.parse().ok().filter(|&number| is_number && number > 0)?;
     let name = path.file_name()?.to_str()?;
     Some((name[..name.len() - digits.len()].to_owned(), digits.len(), number))
+}
+
+/// Whether this is a numbered file, like `a.002`, whose first part starts like an archive.
+pub fn is_part_of_archive(path: &Path) -> bool {
+    split_name(path).is_some_and(|(name, digits, _)| {
+        let first = path.with_file_name(format!("{name}{:0digits$}", 1));
+        Kind::of(&first).is_ok_and(|kind| kind.is_some())
+    })
 }
 
 fn has_later_part(path: &Path, name: &str, after: u64) -> bool {

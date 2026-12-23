@@ -41,7 +41,6 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Time",
-    "Win32_UI_Shell",
 ] }
 zip = { workspace = true, features = [
     "aes-crypto",

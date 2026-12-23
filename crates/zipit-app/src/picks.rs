@@ -45,7 +45,12 @@ impl Picks {
 
     /// What to extract. Nothing stands for everything.
     pub fn names(&self, entries: &[Entry]) -> Vec<String> {
-        if self.is_empty() || entries.iter().all(|entry| self.has(&entry.path)) {
+        self.picked(entries).into_iter().map(|entry| entry.path.clone()).collect()
+    }
+
+    /// Empty if everything is picked, or nothing.
+    fn picked<'a>(&self, entries: &'a [Entry]) -> Vec<&'a Entry> {
+        if self.is_empty() {
             return Vec::new();
         }
         // The name of a folder would bring back what was taken out of it.
@@ -54,14 +59,14 @@ impl Picks {
             !self.0.iter().any(|(name, on)| !on && name.starts_with(&inside))
         };
         let picked = entries.iter().filter(|entry| self.has(&entry.path));
-        let names = picked.filter(|entry| !is_folder(entry) || is_whole(entry));
-        names.map(|entry| entry.path.clone()).collect()
+        let picked: Vec<_> = picked.filter(|entry| !is_folder(entry) || is_whole(entry)).collect();
+        if picked.len() == entries.len() { Vec::new() } else { picked }
     }
 
     /// For the button that extracts it.
     pub fn label(&self, entries: &[Entry]) -> String {
-        let picked: Vec<_> = entries.iter().filter(|entry| self.has(&entry.path)).collect();
-        if picked.is_empty() || picked.len() == entries.len() {
+        let picked = self.picked(entries);
+        if picked.is_empty() {
             return "Extract all".to_owned();
         }
         let folders = picked.iter().filter(|entry| is_folder(entry)).count();
@@ -114,6 +119,29 @@ mod tests {
         assert_eq!(picks.names(&all), ["a/1", "a/2", "a/b/3", "a/empty"]);
         picks.set("a", false);
         assert!(picks.is_empty());
+    }
+
+    /// The folder itself is still picked then, but nothing of it is left.
+    #[test]
+    fn a_folder_without_any_of_its_files_is_not_picked() {
+        let all = entries();
+        let mut picks = Picks::default();
+        picks.set("ab", true);
+        picks.set("ab/4", false);
+        assert_eq!((picks.names(&all), &*picks.label(&all)), (vec![], "Extract all"));
+        // What is left is an empty folder.
+        picks.set("a", true);
+        for file in ["a/1", "a/2", "a/b/3"] {
+            picks.set(file, false);
+        }
+        assert_eq!(
+            (picks.names(&all), &*picks.label(&all)),
+            (vec!["a/empty".into()], "Extract 1 folder")
+        );
+        // With something else picked, the button and the names agree too.
+        picks.set("5", true);
+        assert_eq!(picks.names(&all), ["a/empty", "5"]);
+        assert_eq!(picks.label(&all), "Extract 1 file");
     }
 
     #[test]

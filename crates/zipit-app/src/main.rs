@@ -180,10 +180,14 @@ fn set_theme(app: State<App>, window: WebviewWindow, theme: Theme) -> Result<(),
 /// The user wants to choose zipit as the default app, or doesn't want to be asked again.
 #[tauri::command]
 fn default_app(app: State<App>, choose: bool) -> Result<(), String> {
+    if choose {
+        // If this fails, nothing was chosen, and the question has to come again.
+        open_in_windows(defaults::PAGE)?;
+    }
     app.session.asked();
-    // If this can't be saved, the question comes once more. That is no reason to stop here.
+    // If this can't be saved, the question comes once more. That is no reason to complain.
     let _ = Settings::change(&app.settings_folder, |settings| settings.asked = true);
-    if choose { open_in_windows(defaults::PAGE) } else { Ok(()) }
+    Ok(())
 }
 
 #[tauri::command]
@@ -291,7 +295,8 @@ fn open_in_windows(what: &str) -> Result<(), String> {
     if let Some(folder) = test_settings() {
         return std::fs::write(folder.join("shown"), what).map_err(|e| e.to_string());
     }
-    tauri_plugin_opener::open_path(what, None::<&str>).map_err(|e| e.to_string())
+    // `open_path` would first look for a file with the name of the address.
+    tauri_plugin_opener::open_url(what, None::<&str>).map_err(|e| e.to_string())
 }
 
 /// Tests must not change the user's settings or cover their screen.

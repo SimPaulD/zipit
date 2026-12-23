@@ -13,7 +13,7 @@ use zipit_core::words::{count, saving, size};
 use zipit_core::{Error, Existing, Mode, Password, Progress};
 
 use crate::jobs::{Event, Job, Position, Runner, Summary};
-use crate::looks::{Looks, is_program};
+use crate::looks::{Looks, is_harmless, origin};
 use crate::several::Several;
 use crate::start::Start;
 use crate::view::{self, ArchiveView, Row, Screen, describe, rows, title, to_pack};
@@ -643,13 +643,18 @@ impl Session {
                     Task::Test => (Job::Test { archive }, format!("Testing {title}"), false),
                     Task::View(path) => {
                         let name = path.rsplit('/').next().unwrap_or(path);
-                        if is_program(name) {
+                        if !is_harmless(name) {
                             return self.failed(Message {
-                                title: "Extract it first to run it".to_owned(),
-                                detail: format!("{name} is a program or can start one."),
+                                title: "Extract it first to open it".to_owned(),
+                                detail: format!(
+                                    "{name} could start a program. From here, zipit only opens \
+                                     pictures, videos, documents and other types that can't."
+                                ),
                             });
                         }
-                        let folder = match state.looks.folder() {
+                        let place = archive.path();
+                        let from = origin(place).or_else(|| Some(place.parent()?.to_path_buf()));
+                        let folder = match state.looks.folder(path, &from.unwrap_or_default()) {
                             Ok(folder) => folder,
                             Err(source) => {
                                 let path = std::env::temp_dir();
@@ -975,7 +980,7 @@ mod tests {
             let send = move |message| drop(tx.send(message));
             let show = move |path: &Path| {
                 drop(show.send(path.to_path_buf()));
-                let is_known = path.extension().is_some_and(|ending| ending != "unknown");
+                let is_known = path.extension().is_some_and(|ending| ending != "psd");
                 is_known.then_some(()).ok_or("no app (os error 1155)".to_owned())
             };
             let session = Session::new(send, show, Looks::new(looks.path().into()), false);
@@ -1702,7 +1707,7 @@ mod tests {
         let page = Page::new();
         page.write("src/data/deep/ü.txt", b"look");
         page.write("src/setup.exe", b"MZ");
-        page.write("src/x.unknown", b"1");
+        page.write("src/x.psd", b"1");
         page.archive("src", "x.zipit");
         let mark = "[ZoneTransfer]\r\nZoneId=3\r\n";
         fs::write(page.path("x.zipit:Zone.Identifier"), mark).unwrap();
@@ -1723,13 +1728,13 @@ mod tests {
         // Programs aren't started.
         page.session.view("setup.exe".into(), None);
         let ToPage::Failed { title, detail } = page.next() else { panic!() };
-        assert_eq!(title, "Extract it first to run it");
-        assert_eq!(detail, "setup.exe is a program or can start one.");
+        assert_eq!(title, "Extract it first to open it");
+        assert!(detail.starts_with("setup.exe could start a program."), "{detail}");
         assert!(page.shown.try_recv().is_err());
         page.session.back();
         assert!(matches!(page.next(), ToPage::Open { fresh: false, .. }));
         // Nothing on this PC can open this one.
-        page.session.view("x.unknown".into(), None);
+        page.session.view("x.psd".into(), None);
         page.next();
         page.next();
         let ToPage::Failed { title, detail } = page.next() else { panic!() };
@@ -1737,6 +1742,61 @@ mod tests {
         page.session.back();
         page.next();
         assert!(matches!(page.go(Packing::Balanced), ToPage::Done { .. }));
+        zipit_testkit::clear_readonly(page.looks.path());
+    }
+
+    #[test]
+    fn only_harmless_types_are_opened_from_an_archive() {
+        let page = Page::new();
+        let refused =
+            ["build.sh", "tool.application", "x.pyz", "x.PY", "x.docm", "x.blend", ".bat"];
+        let opened = ["LICENSE", "a.TXT", "b.jpg", "c.zip"];
+        for name in refused.iter().chain(&opened) {
+            page.write(&format!("src/{name}"), b"1");
+        }
+        page.archive("src", "x.zipit");
+        page.open(&["x.zipit"]);
+        for name in refused {
+            page.session.view(name.into(), None);
+            let ToPage::Failed { title, detail } = page.next() else { panic!("{name}") };
+            assert_eq!(title, "Extract it first to open it");
+            assert!(detail.starts_with(name), "{detail}");
+            assert!(page.shown.try_recv().is_err(), "{name}");
+            page.session.back();
+            page.next();
+        }
+        for name in opened {
+            page.session.view(name.into(), None);
+            page.next();
+            page.next();
+            assert!(page.shown.recv_timeout(Duration::from_secs(5)).unwrap().ends_with(name));
+        }
+        zipit_testkit::clear_readonly(page.looks.path());
+    }
+
+    /// Its copy lies in a folder that nobody would find again.
+    #[test]
+    fn an_archive_in_an_archive_is_extracted_beside_the_outer_one() {
+        let page = Page::new();
+        page.write("deepest/a.txt", b"1");
+        page.archive("deepest", "deepest.zipit");
+        fs::create_dir(page.path("inner")).unwrap();
+        fs::rename(page.path("deepest.zipit"), page.path("inner/deepest.zipit")).unwrap();
+        page.archive("inner", "inner.zipit");
+        fs::create_dir(page.path("outer")).unwrap();
+        fs::rename(page.path("inner.zipit"), page.path("outer/inner.zipit")).unwrap();
+        page.archive("outer", "outer.zipit");
+        page.open(&["outer.zipit"]);
+        for name in ["inner.zipit", "deepest.zipit"] {
+            page.session.view(name.into(), None);
+            page.next();
+            page.next();
+            let shown = page.shown.recv_timeout(Duration::from_secs(5)).unwrap();
+            page.session.open(vec![shown]);
+            assert!(matches!(page.next(), ToPage::Reading { .. }));
+            let ToPage::Open { dest, .. } = page.next() else { panic!() };
+            assert_eq!(Path::new(&dest), page.path(name.strip_suffix(".zipit").unwrap()));
+        }
         zipit_testkit::clear_readonly(page.looks.path());
     }
 

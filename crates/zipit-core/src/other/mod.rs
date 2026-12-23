@@ -10,7 +10,6 @@ mod seven;
 mod tar;
 mod zip;
 
-use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -21,6 +20,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 
 use self::parts::Parts;
+pub use self::parts::is_part_of_archive;
 use crate::extract::Piece;
 use crate::format::{self, Entry, EntryKind};
 use crate::safe_path::fold_case;
@@ -424,16 +424,19 @@ impl List {
         if !self.entries.iter().any(|entry| matches!(entry.kind, EntryKind::Link { .. })) {
             return;
         }
-        let mut folders = HashSet::new();
-        for entry in &self.entries {
-            let mut path = Some(entry.path.as_str());
-            if !matches!(entry.kind, EntryKind::Dir) {
-                path = path.and_then(parent);
-            }
-            while let Some(folder) = path.filter(|folder| folders.insert(fold_case(folder))) {
-                path = parent(folder);
-            }
-        }
+        // In a sorted list, a folder's contents come right where its own name with a "/" would
+        // be. A set of all folders would grow with the square of their depth.
+        let in_list = |entry: &Entry| match entry.kind {
+            EntryKind::Dir => fold_case(&entry.path) + "/",
+            _ => fold_case(&entry.path),
+        };
+        let mut names: Vec<_> = self.entries.iter().map(in_list).collect();
+        names.sort_unstable();
+        let is_folder = |path: &str| {
+            let path = fold_case(path) + "/";
+            let at = names.partition_point(|name| *name < path);
+            names.get(at).is_some_and(|name| name.starts_with(&path))
+        };
         for entry in &mut self.entries {
             let EntryKind::Link { target, is_dir } = &mut entry.kind else { continue };
             let mut at: Vec<_> =
@@ -445,7 +448,7 @@ impl List {
                     name => at.push(name),
                 }
             }
-            *is_dir = at.is_empty() || folders.contains(&fold_case(&at.join("/")));
+            *is_dir = at.is_empty() || is_folder(&at.join("/"));
         }
     }
 }
@@ -486,6 +489,54 @@ mod tests {
         Good,
         Error,
         Panic,
+    }
+
+    fn list(entries: &[(&str, EntryKind)]) -> List {
+        let mut list = List::new();
+        for (path, kind) in entries {
+            let (path, kind) = (path.to_string(), kind.clone());
+            let entry = Entry { path, kind, modified_ns: 0, readonly: false, hidden: false };
+            list.add(entry).unwrap();
+        }
+        list
+    }
+
+    fn link(target: &str) -> EntryKind {
+        EntryKind::Link { target: target.into(), is_dir: false }
+    }
+
+    #[test]
+    fn links_to_folders_are_known() {
+        let file = || EntryKind::File { size: 0, runs: vec![] };
+        let mut list = list(&[
+            ("a/b/file", file()),
+            ("empty", EntryKind::Dir),
+            ("a-file", file()),
+            ("1", link("a")),
+            ("2", link("A/B/")),
+            ("a/3", link("../empty")),
+            ("a/4", link(".")),
+            ("a/b/5", link("../..")),
+            ("no-6", link("a/b/file")),
+            ("no-7", link("a-")),
+            ("no-8", link("a/b/fil")),
+            ("no-9", link("missing")),
+        ]);
+        list.find_link_types();
+        for entry in &list.entries {
+            let EntryKind::Link { is_dir, .. } = entry.kind else { continue };
+            assert_eq!(is_dir, !entry.path.starts_with("no-"), "{}", entry.path);
+        }
+    }
+
+    /// A few hundred bytes in an archive are enough for such a name.
+    #[test]
+    fn a_link_and_a_name_with_many_folders_need_little_memory() {
+        let deep = "a/".repeat(20_000) + "b";
+        let mut list = list(&[("1", link("2")), (&deep, EntryKind::Dir)]);
+        let start = std::time::Instant::now();
+        list.find_link_types();
+        assert!(start.elapsed().as_millis() < 100, "{:?}", start.elapsed());
     }
 
     /// Data that ends well, with an error like a wrong checksum, or with a bug.

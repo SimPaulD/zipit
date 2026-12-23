@@ -17,8 +17,10 @@ What was decided while teaching zipit to open every archive type, beyond the [de
 | One of several selected archives that needs a password is listed: "It needs a password. Open it on its own." | A question for each would stop the others | One more double click |
 | Typed passwords are forgotten as soon as another screen appears | They are never needed twice | They must be typed again |
 | The main button counts files, not ticks: "Extract 4 files" | A folder without one of its files is no whole item | None |
-| Files that were looked at are deleted when the window closes, but only if they are older than a minute. The next start deletes the rest | The other app may still be starting | They stay in the temporary folder a little longer |
-| Which files count as programs is Windows' own list, plus 14 types it lacks | They must not start with a double click in an archive | Some harmless types, like `.cer` and `.chm`, must be extracted first |
+| Files that were looked at are deleted when the window closes, but only if they are older than a minute. The next start deletes the rest. zipit deletes only its own copy, and only while it is still read-only | The other app may still be starting, and what it saves beside the copy belongs to you | They stay in the temporary folder a little longer |
+| Only types that can't start a program open with a double click in an archive, such as text, pictures, sound, video, PDF, newer Office files and other archives. The list has 84 types and all archives | A list of dangerous types always has gaps: Windows' own lacks `.sh` | Everything else must be extracted first, also harmless files of rare types and old Office files like `.doc` |
+| An archive opened from inside another one is extracted beside the outer one | Its copy lies in a temporary folder that nobody would find | None |
+| A file whose name only ends with a number, like `invoices.2024`, is packed unless its first part is an archive | Usually it is a year or a version | The last parts of a split archive without its first part are packed instead of asking for that part, if the name doesn't say `.7z` or `.zip` |
 | "Test" and "Default app" in the menu say what they do in one word each | Explorer's menu shows zipit's icon beside them | None |
 | Choosing "Default app" in the menu also answers the question on the Start screen | Who has been there knows about it | The question doesn't come back |
 | The logo in the window's corner keeps its blue in every theme | It is the same as in the taskbar | Two colours in one file |
@@ -42,6 +44,11 @@ What was decided while teaching zipit to open every archive type, beyond the [de
 - `.zip` methods from before 1993 are untested, because no program at hand makes them. Such files may be reported as damaged.
 - A wrong password for a classic `.zip` that has only empty files goes unnoticed.
 - Read-only marks from Linux archives aren't kept. Other Windows programs do the same.
+- If zipit is uninstalled within a minute after a file was looked at, its copy stays in the temporary folder.
+- Folders without a `/` at the end of their name, which a few Linux programs write into a `.zip`, become empty files, and what is in them is left out and listed.
+- An uncompressed `.tar` whose last file is an old-style sparse file is reported as damaged.
+- If an archive holds both `Makefile` and `makefile`, picking one picks both.
+- A `.7z` with a password and thousands of separately packed files opens slowly, because the key is made again for each.
 - Self-extracting `.exe` files and `.Z` files can't be opened yet. That is planned for stage 2d.
 - Thousands of small files take about twice as long to extract as in NanaZip, whatever the archive's type. Windows seems to check the files of unsigned programs more strictly. See the [benchmark](benchmarks/2026-12-stage-2b.md).
 - `.7z` files unpack more slowly than in NanaZip, and compressed `.tar` files are read twice, once for the list and once for the data.

@@ -104,6 +104,22 @@ function Get-Parts($process) {
 function Find-Part($process, $name) {
     foreach ($part in Get-Parts $process) { if ($part.Current.Name -like $name) { return $part } }
 }
+function Get-SettingsWindows {
+    $class = New-Object Windows.Automation.PropertyCondition(
+        [Windows.Automation.AutomationElement]::ClassNameProperty, 'ApplicationFrameWindow')
+    $windows = [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $class)
+    # Other apps have such windows too, but not with this program in them.
+    $settings = @(Get-Process SystemSettings -ErrorAction SilentlyContinue | ForEach-Object Id)
+    $windows | Where-Object {
+        $_.FindAll('Children', [Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $settings -contains $_.Current.ProcessId }
+    }
+}
+function Find-Inside($window, $name) {
+    $named = New-Object Windows.Automation.PropertyCondition(
+        [Windows.Automation.AutomationElement]::NameProperty, $name)
+    $window.FindFirst('Descendants', $named)
+}
 function Invoke-Part($part) { $part.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
 # Next, I Agree and Finish are the same button. A click would need the window in front.
 function Step-Wizard($wizard) { [void][Zipit.Native]::PostMessage($wizard.MainWindowHandle, 0x111, 1, 0) }
@@ -138,6 +154,11 @@ function Invoke-Menu($folder, $filter, $verb) {
 function Get-Menu($path) {
     $folder = (New-Object -ComObject Shell.Application).Namespace((Split-Path $path))
     @($folder.ParseName((Split-Path $path -Leaf)).Verbs() | ForEach-Object { $_.Name -replace '&' })
+}
+# The extracted file, once its folder has its final name.
+function Find-Extracted($folder) {
+    Get-ChildItem $folder -Recurse -Filter a.txt -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notlike '*.zipit-part*' }
 }
 # Which app opens .zipit files by default.
 function Get-Handler { (Get-Item 'HKCU:\Software\Classes\.zipit' -ErrorAction SilentlyContinue).GetValue('') }
@@ -181,10 +202,19 @@ try {
     Test-That 'starts from the Start menu' $window
     $question = 'Open .zip, .7z, .rar*'
     Test-That 'it asks about other archives' (Find-Part $window $question)
-    $button = Find-Part $window 'No thanks'
+    $button = Find-Part $window 'Choose in Windows'
     if ($button) {
+        $already = @(Get-SettingsWindows).Count
         Invoke-Part $button
         [void](Wait-For 'the question to go' { -not (Find-Part $window $question) })
+        $page = Wait-For "zipit's page in Windows' settings" {
+            foreach ($one in Get-SettingsWindows) { if (Find-Inside $one 'zipit') { return $one } }
+        }
+        Test-That "Windows' settings open on zipit's own page" $page
+        # Not a window that was there before.
+        if ($page -and -not $already) {
+            $page.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+        }
         Close-Windows
         Start-Process $link
         $window = Wait-Window 'Drop files or a folder*'
@@ -219,7 +249,7 @@ try {
     Close-Windows
     Remove-Item "$work\My Game" -Recurse
     Invoke-Menu $work '*.zipit' 'zipit.here'
-    Test-That 'Extract here works' (Wait-For 'the file' { Get-ChildItem $work -Recurse -Filter a.txt })
+    Test-That 'Extract here works' (Wait-For 'the file' { Find-Extracted $work })
     Close-Windows
 
     $kinds = "$work\kinds"
@@ -238,7 +268,7 @@ try {
         if ($missing) { continue }
         foreach ($entry in 'zipit.folder', 'zipit.here') {
             Invoke-Menu $kinds "*.$kind" $entry
-            $found = Wait-For 'the file' { Get-ChildItem $kinds -Recurse -Filter a.txt }
+            $found = Wait-For 'the file' { Find-Extracted $kinds }
             $where = $(if ($found) { $found.FullName.Substring($kinds.Length) })
             $right = $(if ($entry -eq 'zipit.folder') { $where -like '\one\*' } else { $where -notlike '\one\*' })
             Test-That "$entry works for .$kind" ($where -and $right) $where
