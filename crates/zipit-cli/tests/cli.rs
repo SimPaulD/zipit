@@ -1,9 +1,10 @@
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::Duration;
 
 use assert_cmd::Command;
-use zipit_testkit::{compare_trees, noise};
+use zipit_testkit::{check_small_tree, compare_trees, noise};
 
 fn game(parent: &Path) -> std::path::PathBuf {
     let game = parent.join("MyGame");
@@ -15,7 +16,13 @@ fn game(parent: &Path) -> std::path::PathBuf {
 
 /// Runs zipit in `cwd`; returns exit code, stdout and stderr.
 fn zipit(cwd: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::cargo_bin("zipit").unwrap().current_dir(cwd).args(args).output().unwrap();
+    zipit_with(cwd, args, "")
+}
+
+/// Also types something.
+fn zipit_with(cwd: &Path, args: &[&str], typed: &str) -> (i32, String, String) {
+    let mut command = Command::cargo_bin("zipit").unwrap();
+    let out = command.current_dir(cwd).args(args).write_stdin(typed).output().unwrap();
     let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
     (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
 }
@@ -189,4 +196,100 @@ fn a_single_file_loses_its_extension() {
     assert_eq!(zipit(dir.path(), &["pack", "notes.txt"]).0, 0);
     assert_eq!(zipit(dir.path(), &["extract", "notes.zipit"]).0, 0);
     assert!(dir.path().join("notes/notes.txt").is_file());
+}
+
+fn sample(name: &str) -> String {
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zipit-core/tests/fixtures");
+    samples.canonicalize().unwrap().join(name).to_str().unwrap().replace(r"\\?\", "")
+}
+
+#[test]
+fn every_type_can_be_listed_tested_and_extracted() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, name) in [
+        r"tar\nanazip.tar",
+        r"tar\windows.tar.gz",
+        r"tar\windows.tar.bz2",
+        r"tar\windows.tar.xz",
+        r"tar\windows.tar.zst",
+        r"zip\nanazip-deflate.zip",
+        r"zip\nanazip-parts.zip.002",
+        r"7z\nanazip-lzma2.7z",
+        r"7z\nanazip-parts.7z.003",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let archive = sample(name);
+        let (code, out, err) = zipit(dir.path(), &["list", &archive]);
+        assert_eq!((code, &*err), (0, ""), "{name}");
+        assert!(out.contains("日本語.txt"), "{name}: {out}");
+        let (code, out, err) = zipit(dir.path(), &["test", &archive]);
+        assert_eq!((code, &*err), (0, ""), "{name}");
+        assert!(out.starts_with("OK: "), "{name}: {out}");
+        let dest = format!("{i}");
+        let (code, _, err) = zipit(dir.path(), &["extract", &archive, "-o", &dest]);
+        assert_eq!((code, &*err), (0, ""), "{name}");
+        check_small_tree(&dir.path().join(dest), Duration::from_secs(2)).unwrap();
+    }
+    let archive = sample(r"rar\rar5_multiarchive_solid.part02.rar");
+    let (code, _, err) = zipit(dir.path(), &["extract", &archive, "-o", "rar"]);
+    assert_eq!((code, &*err), (0, ""));
+    assert_eq!(fs::read_dir(dir.path().join("rar")).unwrap().count(), 9);
+}
+
+#[test]
+fn a_document_is_an_archive_if_the_user_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::copy(sample(r"zip\nanazip-deflate.zip"), dir.path().join("report.docx")).unwrap();
+    assert_eq!(zipit(dir.path(), &["extract", "report.docx"]).0, 0);
+    check_small_tree(&dir.path().join("report"), Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn a_password_is_asked_for_and_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, password) in [
+        (r"zip\nanazip-password-aes.zip", "correct horse"),
+        (r"7z\nanazip-password-solid.7z", "correct horse"),
+        (r"7z\nanazip-password-hidden.7z", "correct horse"),
+        (r"rar\rar4_solid_encrypted.rar", "password"),
+        (r"rar\rar5_encrypted_filenames.rar", "password"),
+    ] {
+        let archive = sample(name);
+        let hides_names = name.contains("hidden") || name.contains("filenames");
+        for command in ["test", "extract", "list"] {
+            let args = [command, &archive, "-o", "out", "--overwrite"];
+            let args = if command == "extract" { &args[..] } else { &args[..2] };
+            let is_asked = command != "list" || hides_names;
+            let (code, out, err) = zipit_with(dir.path(), args, &format!("{password}\r\n"));
+            assert_eq!(code, 0, "{command} {name}: {err}");
+            assert_eq!(err.contains("Password: "), is_asked, "{command} {name}: {err}");
+            assert!(!out.contains("correct horse") && !err.contains("correct horse"), "{out}{err}");
+            if !is_asked {
+                continue;
+            }
+            let (code, out, err) = zipit_with(dir.path(), args, "wrong one\n");
+            assert_eq!((code, &*out), (1, ""), "{command} {name}: {err}");
+            assert!(err.contains("That password is wrong"), "{name}: {err}");
+            assert!(!err.contains("wrong one"), "{name}: {err}");
+            for nothing in ["", "\n"] {
+                let (code, _, err) = zipit_with(dir.path(), args, nothing);
+                assert_eq!(code, 1, "{command} {name}: {err}");
+                assert!(err.contains("This archive needs a password"), "{name}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_an_archive_lacks_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = fs::read(sample(r"tar\nanazip.tar")).unwrap();
+    fs::write(dir.path().join("cut.tar"), &whole[..whole.len() / 2]).unwrap();
+    for args in [&["list", "cut.tar"][..], &["test", "cut.tar"], &["extract", "cut.tar"]] {
+        let (code, _, err) = zipit(dir.path(), args);
+        assert_eq!(code, 3, "{args:?} {err}");
+        assert!(err.contains("the archive is cut short or damaged"), "{args:?} {err}");
+    }
 }

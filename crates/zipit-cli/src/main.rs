@@ -13,13 +13,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use zipit_core::format::EntryKind;
 use zipit_core::names::{default_archive, default_folder, from_shell};
+use zipit_core::winfs::read_hidden_line;
 use zipit_core::words::{count, saving, size};
 use zipit_core::{
-    Archive, Error, Existing, ExtractOptions, Mode, PackOptions, Progress, Skipped, extract, pack,
-    test_archive,
+    Archive, Error, Existing, ExtractOptions, Mode, PackOptions, Password, Progress, Skipped,
+    extract, pack, test_archive,
 };
 
-/// Packs files and folders into small archives, and extracts them.
+/// Packs files and folders into small archives, and extracts archives of many types.
 #[derive(Parser)]
 #[command(version, about, max_term_width = 90)]
 struct Cli {
@@ -42,7 +43,7 @@ enum Command {
         #[arg(long)]
         overwrite: bool,
     },
-    /// Extract an archive into a folder
+    /// Extract an archive into a folder: .zipit, .zip, .7z, .rar, .tar, .tar.gz and more
     Extract {
         archive: PathBuf,
         /// The folder to extract into [default: named after the archive, and beside it]
@@ -175,13 +176,45 @@ fn run_pack(
     Ok(report.skipped)
 }
 
+/// Asks for the password if the names need one, or the content and that is what `for_content` says.
+fn open(path: &Path, for_content: bool) -> Result<Archive, Failure> {
+    let open = |password: Option<&Password>| {
+        let bar = Bar::new();
+        let archive = Archive::open_with(path, password, &bar);
+        bar.0.finish_and_clear();
+        archive
+    };
+    let archive = match open(None) {
+        Err(Error::PasswordNeeded) => ask_password().and_then(|password| open(Some(&password))),
+        Ok(archive) if for_content && archive.locked() => {
+            ask_password().and_then(|password| archive.unlock(&password)).map(|()| archive)
+        }
+        archive => archive,
+    };
+    archive.map_err(|e| explain(e, path))
+}
+
+fn ask_password() -> zipit_core::Result<Password> {
+    eprint!("Password: ");
+    let password = read_hidden_line();
+    // Nobody saw the end of the line either.
+    eprintln!();
+    if CANCELLED.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    match password? {
+        password if password.is_empty() => Err(Error::PasswordNeeded),
+        password => Ok(Password::new(password)),
+    }
+}
+
 fn run_extract(
     path: &Path,
     output: Option<PathBuf>,
     only: Option<String>,
     existing: Existing,
 ) -> Outcome {
-    let archive = Archive::open(path).map_err(|e| explain(e, path))?;
+    let archive = open(path, true)?;
     let dest = match output {
         Some(folder) => from_shell(folder),
         None => default_folder(path),
@@ -227,7 +260,7 @@ fn run_extract(
 }
 
 fn run_list(path: &Path) -> Outcome {
-    let archive = Archive::open(path).map_err(|e| explain(e, path))?;
+    let archive = open(path, false)?;
     let list = || -> io::Result<()> {
         let mut out = BufWriter::new(io::stdout().lock());
         for entry in archive.entries() {
@@ -249,12 +282,12 @@ fn run_list(path: &Path) -> Outcome {
         // The reader, for example `more`, has seen enough.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(Vec::new()),
         Err(e) => Err(Failure::Failed(e.to_string())),
-        Ok(()) => Ok(Vec::new()),
+        Ok(()) => Ok(archive.left_out().to_vec()),
     }
 }
 
 fn run_test(path: &Path) -> Outcome {
-    let archive = Archive::open(path).map_err(|e| explain(e, path))?;
+    let archive = open(path, true)?;
     let bar = Bar::new();
     let damaged = test_archive(&archive, &bar);
     bar.0.finish_and_clear();
@@ -270,10 +303,12 @@ fn explain(e: Error, path: &Path) -> Failure {
     let path = shown(path);
     Failure::Failed(match e {
         Error::NotAnArchive => format!("{path} is not an archive zipit can open"),
-        Error::Damaged(_) | Error::NewerVersion => format!("{path}: {e}"),
+        Error::Damaged(_) | Error::NewerVersion | Error::NotEnoughMemory => format!("{path}: {e}"),
         Error::NotEnoughSpace { needed, free } => {
             format!("not enough free space: {} needed, {} available", size(needed), size(free))
         }
+        Error::PasswordNeeded => "This archive needs a password.".to_owned(),
+        Error::WrongPassword => "That password is wrong.".to_owned(),
         Error::Cancelled => "Cancelled.".to_owned(),
         other => other.to_string(),
     })

@@ -79,7 +79,7 @@ pub fn explain(error: &Error) -> Message {
         }
         Error::NotEnoughMemory => (
             "This archive is too large for this PC",
-            "Its list of files needs more memory than this PC can spare.".to_owned(),
+            "It needs more memory than this PC can spare.".to_owned(),
         ),
         Error::NoSuchEntry(name) => ("This isn't in the archive", name.clone()),
         Error::NothingToPack => ("There is nothing to pack", String::new()),

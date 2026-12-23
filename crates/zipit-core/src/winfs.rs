@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -21,6 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
     GetDiskFreeSpaceExW, MoveFileExW, SetFileInformationByHandle,
 };
+use windows_sys::Win32::System::Console::{ENABLE_ECHO_INPUT, GetConsoleMode, SetConsoleMode};
 use windows_sys::Win32::System::Power::{
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
@@ -109,6 +110,35 @@ pub fn file_time_to_ns(ticks: u64) -> Option<i64> {
 }
 
 /// Physical memory in bytes, or 4 GB if Windows won't say.
+/// Reads a line from standard input. If a person types it, it isn't shown.
+pub fn read_hidden_line() -> io::Result<String> {
+    struct Echo(io::Stdin, u32);
+    impl Drop for Echo {
+        fn drop(&mut self) {
+            // SAFETY: the handle belongs to `self.0`.
+            unsafe { SetConsoleMode(self.0.as_raw_handle(), self.1) };
+        }
+    }
+    let input = io::stdin();
+    let mut mode = 0;
+    // SAFETY: the handle belongs to `input`, and `mode` may be written to. Fails if this
+    // isn't a console, which is fine.
+    let is_console = unsafe { GetConsoleMode(input.as_raw_handle(), &mut mode) } != 0;
+    let _echo = is_console.then(|| Echo(io::stdin(), mode));
+    // SAFETY: as above.
+    if is_console
+        && unsafe { SetConsoleMode(input.as_raw_handle(), mode & !ENABLE_ECHO_INPUT) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut line = Vec::new();
+    input.lock().read_until(b'\n', &mut line)?;
+    let end = line.iter().rposition(|byte| !matches!(byte, b'\r' | b'\n')).map_or(0, |at| at + 1);
+    line.truncate(end);
+    // Older programs write to a pipe like to a console.
+    Ok(String::from_utf8(line).unwrap_or_else(|e| from_oem(e.as_bytes())))
+}
+
 pub fn total_ram() -> u64 {
     let mut status =
         MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
