@@ -11,7 +11,7 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use crate::builder::{BlockBuilder, RawBlock};
+use crate::builder::{BlockBuilder, RawBlock, table_memory};
 use crate::codec::{PackedBlock, compress_block, workers_for};
 use crate::format::{BlockInfo, ChunkRef, Entry, EntryKind, Index, write_header, write_index};
 use crate::scan::{ItemKind, Scan, scan};
@@ -162,8 +162,9 @@ fn run_pipeline(
     opts: &PackOptions,
     progress: &dyn Progress,
 ) -> Result<Packed> {
-    let workers = workers_for(opts.mode, opts.threads, opts.memory_limit);
     let total = scan.total_bytes;
+    let for_blocks = opts.memory_limit.saturating_sub(table_memory(total));
+    let workers = workers_for(opts.mode, opts.threads, for_blocks);
     let failed = AtomicBool::new(false);
     let stop = || failed.load(Ordering::Relaxed) || progress.cancelled();
 
@@ -222,7 +223,7 @@ fn read_files(
         }
         jobs.send(Job { block, read: read.get() }).map_err(|_| Error::Cancelled)
     };
-    let mut builder = BlockBuilder::new(mode.block_size());
+    let mut builder = BlockBuilder::new(mode.block_size(), scan.total_bytes);
     let mut entries = Vec::with_capacity(scan.items.len());
     let mut skipped = scan.skipped;
     let mut group = None;

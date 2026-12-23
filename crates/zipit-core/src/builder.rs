@@ -8,9 +8,28 @@ use fastcdc::v2020::StreamCDC;
 use crate::Result;
 use crate::format::{ChunkRef, Run};
 
-const MIN_CHUNK: usize = 16 << 10;
-const AVERAGE_CHUNK: usize = 64 << 10;
-const MAX_CHUNK: usize = 256 << 10;
+/// More distinct chunks than this are only cut from data that doesn't fit into
+/// [`LARGEST_AVERAGE`] sized ones.
+const MANY_CHUNKS: u64 = 4 << 20;
+const SMALLEST_AVERAGE: usize = 8 << 10;
+const LARGEST_AVERAGE: usize = 1 << 20;
+
+/// Small chunks find more duplicates, but each one takes memory and space in the index,
+/// so they grow with the amount of data.
+fn average_chunk(total_bytes: u64) -> usize {
+    let mut average = SMALLEST_AVERAGE;
+    while average < LARGEST_AVERAGE && total_bytes > MANY_CHUNKS * average as u64 {
+        average *= 2;
+    }
+    average
+}
+
+/// Roughly what a [`BlockBuilder`] needs to remember the chunks of this much data.
+pub fn table_memory(total_bytes: u64) -> u64 {
+    // A hash, a number and a position, in tables that double their size when full.
+    const PER_CHUNK: u64 = 110;
+    total_bytes / average_chunk(total_bytes) as u64 * PER_CHUNK
+}
 
 /// A full block of original data, ready to compress. Ids count up from 0.
 pub struct RawBlock {
@@ -23,6 +42,7 @@ pub type Emit<'a> = &'a mut dyn FnMut(RawBlock) -> Result<()>;
 
 pub struct BlockBuilder {
     block_size: usize,
+    average_chunk: usize,
     current: Vec<u8>,
     next_block: u32,
     seen: HashMap<[u8; 32], u32>,
@@ -30,11 +50,13 @@ pub struct BlockBuilder {
 }
 
 impl BlockBuilder {
-    /// `block_size` must be at least the largest chunk, 256 KB.
-    pub fn new(block_size: usize) -> Self {
-        assert!(block_size >= MAX_CHUNK);
+    /// `total_bytes` is the size of all files together, as far as it is known.
+    pub fn new(block_size: usize, total_bytes: u64) -> Self {
+        let average_chunk = average_chunk(total_bytes);
+        assert!(block_size >= 4 * average_chunk, "a chunk must fit into a block");
         Self {
             block_size,
+            average_chunk,
             current: Vec::new(),
             next_block: 0,
             seen: HashMap::new(),
@@ -51,21 +73,22 @@ impl BlockBuilder {
         mut r: impl Read,
         emit: Emit,
     ) -> Result<io::Result<(u64, Vec<Run>)>> {
-        // Small files are one chunk, and skipping the chunker saves its 256 KB buffer.
+        let (min, max) = (self.average_chunk / 4, self.average_chunk * 4);
+        // Small files are one chunk, and skipping the chunker saves its buffer.
         let mut head = Vec::new();
-        if let Err(e) = r.by_ref().take(MIN_CHUNK as u64 + 1).read_to_end(&mut head) {
+        if let Err(e) = r.by_ref().take(min as u64 + 1).read_to_end(&mut head) {
             return Ok(Err(e));
         }
         let mut size = 0;
         let mut runs = Vec::new();
-        if head.len() <= MIN_CHUNK {
+        if head.len() <= min {
             if !head.is_empty() {
                 size = head.len() as u64;
                 push_id(&mut runs, self.add_chunk(&head, emit)?);
             }
             return Ok(Ok((size, runs)));
         }
-        for chunk in StreamCDC::new((&head[..]).chain(r), MIN_CHUNK, AVERAGE_CHUNK, MAX_CHUNK) {
+        for chunk in StreamCDC::new((&head[..]).chain(r), min, self.average_chunk, max) {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(e) => return Ok(Err(e.into())),
@@ -143,7 +166,7 @@ mod tests {
             blocks.push(b.data);
             Ok(())
         };
-        let mut builder = BlockBuilder::new(block_size);
+        let mut builder = BlockBuilder::new(block_size, 0);
         let files =
             inputs.iter().map(|i| builder.add_file(*i, &mut emit).unwrap().unwrap()).collect();
         let chunks = builder.finish(&mut emit).unwrap();
@@ -187,6 +210,36 @@ mod tests {
     }
 
     #[test]
+    fn small_changes_cost_little() {
+        let data = noise("a", 5_000_000);
+        let mut edited = data.clone();
+        for at in (0..5_000_000).step_by(250_000) {
+            edited[at] ^= 1;
+        }
+        let built = build(4 * MIB, &[&data, &edited]);
+        assert!(built.stored() < 5_500_000, "stored {}", built.stored());
+        assert!(built.rebuild(1) == edited);
+    }
+
+    #[test]
+    fn pieces_grow_with_the_amount_of_data() {
+        const GIB: u64 = 1 << 30;
+        let cases = [
+            (0, 8),
+            (32 * GIB, 8),
+            (32 * GIB + 1, 16),
+            (100 * GIB, 32),
+            (1024 * GIB, 256),
+            (u64::MAX, 1024),
+        ];
+        for (total, kib) in cases {
+            assert_eq!(average_chunk(total), kib << 10, "{total}");
+        }
+        // The largest pieces must still fit into the smallest blocks.
+        assert!(4 * average_chunk(u64::MAX) <= crate::Mode::Fast.block_size());
+    }
+
+    #[test]
     fn blocks_never_exceed_the_limit_and_chunks_never_cross_them() {
         let built = build(MIB, &[&noise("a", 3_000_000), &noise("b", 700_000), b"tiny"]);
         assert!(built.blocks.len() >= 4);
@@ -221,7 +274,7 @@ mod tests {
             blocks.push(b.data);
             Ok(())
         };
-        let mut builder = BlockBuilder::new(MIB);
+        let mut builder = BlockBuilder::new(MIB, 0);
         let broken = builder.add_file((&data[..]).chain(Broken), &mut emit).unwrap();
         assert_eq!(broken.unwrap_err().to_string(), "bad sector");
         let (size, runs) = builder.add_file(&data[..], &mut emit).unwrap().unwrap();
@@ -237,7 +290,7 @@ mod tests {
             blocks.push(b.data);
             Ok(())
         };
-        let mut builder = BlockBuilder::new(MIB);
+        let mut builder = BlockBuilder::new(MIB, 0);
         builder.add_file(&b"first"[..], &mut emit).unwrap().unwrap();
         builder.end_group(&mut emit).unwrap();
         builder.end_group(&mut emit).unwrap();

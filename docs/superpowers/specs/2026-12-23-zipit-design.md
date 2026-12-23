@@ -66,7 +66,7 @@ These are starting goals, not promises. The first benchmark may show that the SS
 
 1. **Scan** the folder and list files, sizes and dates.
 2. **Recognise** each file by its contents, not its extension.
-3. **Find duplicates.** Files are cut into chunks averaging 64 KB, at points decided by the content (FastCDC). Each chunk is identified by a BLAKE3 hash, and repeated chunks are stored once.
+3. **Find duplicates.** Files are cut into chunks averaging 8 KB (more above 32 GB of data), at points decided by the content (FastCDC). Each chunk is identified by a BLAKE3 hash, and repeated chunks are stored once.
 4. **Group** similar data together into independent blocks.
 5. **Choose a method** per block. A quick sample detects data that won't shrink, and that is stored as is.
 6. **Compress** blocks on all cores.
