@@ -2,17 +2,21 @@
 
 pub mod builder;
 pub mod codec;
-pub mod format;
 mod error;
+mod extract;
+pub mod format;
 mod pack;
 pub mod safe_path;
 pub mod scan;
+pub mod sink;
 pub mod winfs;
 
 use std::path::PathBuf;
 
 pub use error::{Error, Result};
+pub use extract::{Archive, ExtractOptions, extract, test_archive};
 pub use pack::{PackOptions, PackReport, pack};
+pub use sink::{Existing, ExtractReport};
 
 /// Lets a window or terminal follow long work and cancel it.
 pub trait Progress: Sync {

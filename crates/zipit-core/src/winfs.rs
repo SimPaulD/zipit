@@ -1,5 +1,18 @@
 //! Every direct Windows API call in the engine lives here.
 
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+    GetDiskFreeSpaceExW, MoveFileExW, SetFileInformationByHandle,
+};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 pub const READONLY: u32 = 0x1;
@@ -14,4 +27,141 @@ pub fn total_ram() -> u64 {
     // SAFETY: `status` is a valid, writable MEMORYSTATUSEX with its length set.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
     if ok != 0 { status.ullTotalPhys } else { 4 << 30 }
+}
+
+/// Bytes this user may still write to the drive that holds `folder`.
+pub fn free_space(folder: &Path) -> io::Result<u64> {
+    let name = wide(&folder.join(""))?; // network folders need the final backslash
+    let mut free = 0;
+    // SAFETY: `name` ends with a zero and `free` is writable; both outlive the call.
+    // The two other results are optional.
+    succeeded(unsafe { GetDiskFreeSpaceExW(name.as_ptr(), &mut free, null_mut(), null_mut()) })?;
+    Ok(free)
+}
+
+/// Renames a file or folder, and fails if the new name is taken.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: both names end with a zero and outlive the call.
+    succeeded(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) })
+}
+
+/// Sets the modified date in nanoseconds since 1970, and adds the flags that are true.
+pub fn set_date_and_flags(
+    file: &File,
+    modified_ns: i64,
+    readonly: bool,
+    hidden: bool,
+) -> io::Result<()> {
+    /// From 1601, where Windows starts counting, to 1970, in steps of 100 ns.
+    const TO_1970: i64 = 116_444_736_000_000_000;
+    let flags = if readonly { READONLY } else { 0 } | if hidden { HIDDEN } else { 0 };
+    let info = FILE_BASIC_INFO {
+        LastWriteTime: modified_ns.div_euclid(100) + TO_1970,
+        // Windows leaves everything that is 0 as it was.
+        FileAttributes: if flags == 0 { 0 } else { file.metadata()?.file_attributes() | flags },
+        ..Default::default()
+    };
+    // SAFETY: the handle is open, and `info` is what FileBasicInfo calls for, with its size.
+    succeeded(unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    })
+}
+
+pub fn set_folder_date_and_flags(
+    folder: &Path,
+    modified_ns: i64,
+    readonly: bool,
+    hidden: bool,
+) -> io::Result<()> {
+    let folder = OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(folder)?;
+    set_date_and_flags(&folder, modified_ns, readonly, hidden)
+}
+
+/// The note Windows attaches to downloaded files, which triggers its safety warnings.
+pub fn read_web_mark(path: &Path) -> Option<Vec<u8>> {
+    let mut mark = Vec::new();
+    File::open(web_mark_path(path).ok()?).ok()?.take(64 << 10).read_to_end(&mut mark).ok()?;
+    Some(mark)
+}
+
+pub fn write_web_mark(path: &Path, mark: &[u8]) -> io::Result<()> {
+    fs::write(web_mark_path(path)?, mark)
+}
+
+fn web_mark_path(path: &Path) -> io::Result<PathBuf> {
+    // Made absolute, because `a:Zone.Identifier` would mean drive A.
+    let mut name = OsString::from(std::path::absolute(path)?);
+    name.push(":Zone.Identifier");
+    Ok(name.into())
+}
+
+/// Zero-ended, and in the `\\?\` form, which has no 260-character limit.
+fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    const SLASH: u16 = b'\\' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    let full: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+    let (prefix, rest) = match &full[..] {
+        [SLASH, SLASH, QUESTION | DOT, SLASH, ..] => ("", &full[..]),
+        [SLASH, SLASH, rest @ ..] => (r"\\?\UNC\", rest),
+        all => (r"\\?\", all),
+    };
+    Ok(prefix.encode_utf16().chain(rest.iter().copied()).chain([0]).collect())
+}
+
+fn succeeded(result: i32) -> io::Result<()> {
+    if result != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::os::windows::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn free_space_is_known_even_for_long_folder_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("a rather long folder name to go past the limit".repeat(4)).join("b".repeat(200));
+        fs::create_dir_all(&long).unwrap();
+        for folder in [dir.path(), &long] {
+            let free = free_space(folder).unwrap();
+            assert!(free > 1 << 20 && free < 1 << 60, "{free}");
+        }
+        assert!(free_space(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn dates_and_flags_are_set_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let date = SystemTime::UNIX_EPOCH - Duration::from_secs(86_400); // before 1970
+        set_date_and_flags(&File::create(&path).unwrap(), -86_400_000_000_000, true, true).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.modified().unwrap(), date);
+        assert_eq!(meta.file_attributes() & (READONLY | HIDDEN), READONLY | HIDDEN);
+        zipit_testkit::clear_readonly(dir.path());
+    }
+
+    #[test]
+    fn renaming_to_a_taken_name_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        assert!(rename_new(&a, &b).is_err());
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        rename_new(&a, &c).unwrap();
+        assert_eq!(fs::read(&c).unwrap(), b"a");
+    }
 }

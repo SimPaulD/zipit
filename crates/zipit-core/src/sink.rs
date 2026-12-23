@@ -1,0 +1,867 @@
+//! The only code that creates files in a destination folder.
+//!
+//! Every archive type hands its data to a [`Sink`], which checks names, never
+//! overwrites silently, and cleans up whatever it could not finish.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry as Slot;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io;
+use std::os::windows::fs::{FileExt, symlink_dir, symlink_file};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
+
+use crate::format::{Entry, EntryKind};
+use crate::safe_path::{fold_case, link_stays_inside, safe_join};
+use crate::{Error, Result, Skipped, winfs};
+
+/// What to do with files that are already in the destination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Existing {
+    /// Change nothing and return [`Error::WouldOverwrite`].
+    #[default]
+    Stop,
+    Overwrite,
+    Skip,
+}
+
+#[derive(Debug, Default)]
+pub struct ExtractReport {
+    pub files: u64,
+    pub bytes: u64,
+    /// Files left alone because of [`Existing::Skip`].
+    pub kept_existing: u64,
+    pub skipped: Vec<Skipped>,
+}
+
+/// Writes the files of one archive into one folder.
+///
+/// A new destination is filled under a temporary name and renamed at the end. In an
+/// existing one, each file gets its real name once it is complete. Dropping the sink
+/// before [`finish`](Self::finish) removes everything unfinished.
+pub struct Sink<'a> {
+    entries: &'a [Entry],
+    dest: PathBuf,
+    /// Where files are written: `dest`, or a temporary folder beside it.
+    root: PathBuf,
+    /// Tells this run's temporary files apart from any others.
+    run: u64,
+    web_mark: Option<Vec<u8>>,
+    /// The files to write, by entry number.
+    targets: Vec<Option<Target>>,
+    links: Vec<(usize, Target)>,
+    /// Folders the archive lists itself, so they have a date.
+    dated_folders: Vec<usize>,
+    /// Folders made here, parents first.
+    created: Vec<PathBuf>,
+    kept_existing: u64,
+    skipped: Mutex<Vec<Skipped>>,
+    finished: bool,
+}
+
+struct Target {
+    path: PathBuf,
+    size: u64,
+    /// The user agreed to replace the file that has this name now.
+    replaces: bool,
+    state: Mutex<State>,
+}
+
+enum State {
+    Waiting,
+    Open { file: Arc<File>, left: u64 },
+    Done,
+    Failed,
+}
+
+impl<'a> Sink<'a> {
+    /// Checks names, conflicts and free space, and only then creates the folders.
+    pub fn prepare(
+        dest: &Path,
+        entries: &'a [Entry],
+        wanted: &[usize],
+        existing: Existing,
+        web_mark: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        let io_error = |source| Error::Io { path: dest.to_path_buf(), source };
+        let dest = &std::path::absolute(dest).map_err(io_error)?;
+        let is_new = !dest.is_dir();
+        if is_new && dest.symlink_metadata().is_ok() {
+            return Err(Error::OutputExists(dest.clone()));
+        }
+
+        let mut skipped = Vec::new();
+        let mut skip = |path: &str, reason: &str| {
+            skipped.push(Skipped { path: path.into(), reason: reason.to_owned() });
+        };
+        let mut tree = Tree::default();
+        let mut items = Vec::new();
+        let mut dated_folders = Vec::new();
+        // Links come last, so that nothing is ever written through one.
+        let wanted = || wanted.iter().filter_map(|&i| Some((i, entries.get(i)?)));
+        let is_link = |entry: &Entry| matches!(entry.kind, EntryKind::Link { .. });
+        let ordered =
+            wanted().filter(|(_, e)| !is_link(e)).chain(wanted().filter(|(_, e)| is_link(e)));
+        for (i, entry) in ordered {
+            let added = safe_join(dest, &entry.path).and_then(|path| match &entry.kind {
+                EntryKind::Dir => {
+                    tree.add_folder(&entry.path)?;
+                    dated_folders.push(i);
+                    Ok(())
+                }
+                EntryKind::Link { target, .. } if !link_stays_inside(&entry.path, target) => {
+                    Err("the link points outside the folder")
+                }
+                EntryKind::Link { .. } => {
+                    tree.add_item(&entry.path)?;
+                    items.push((i, path, 0));
+                    Ok(())
+                }
+                EntryKind::File { size, .. } => {
+                    tree.add_item(&entry.path)?;
+                    items.push((i, path, *size));
+                    Ok(())
+                }
+            });
+            if let Err(reason) = added {
+                skip(&entry.path, reason);
+            }
+            if tree.folders.len() > MAX_FOLDERS {
+                return Err(Error::damaged("it has too many folders"));
+            }
+        }
+
+        // (is a folder, size) of whatever is at each path now.
+        let mut found: Vec<Option<(bool, u64)>> = vec![None; items.len()];
+        if !is_new {
+            found = items
+                .par_iter()
+                .map(|(_, path, _)| path.symlink_metadata().ok().map(|m| (m.is_dir(), m.len())))
+                .collect();
+        }
+        if !is_new && existing == Existing::Stop {
+            let folders = (0..tree.folders.len()).map(|at| tree.path(dest, at));
+            let blocked = folders.filter(|path| path.exists() && !path.is_dir());
+            let taken = items.iter().zip(&found).filter(|(_, found)| found.is_some());
+            let mut conflicts: Vec<_> =
+                taken.map(|((_, path, _), _)| path.clone()).chain(blocked).collect();
+            if !conflicts.is_empty() {
+                conflicts.sort();
+                return Err(Error::WouldOverwrite(conflicts));
+            }
+        }
+
+        let mut targets: Vec<_> = std::iter::repeat_with(|| None).take(entries.len()).collect();
+        let mut links = Vec::new();
+        let mut kept_existing = 0;
+        let (mut needed, mut freed) = (0u64, 0u64);
+        for ((i, path, size), found) in items.into_iter().zip(found) {
+            match found {
+                Some(_) if existing == Existing::Skip => {
+                    kept_existing += 1;
+                    continue;
+                }
+                Some((true, _)) => {
+                    skip(&entries[i].path, "a folder with this name is in the way");
+                    continue;
+                }
+                Some((false, old_size)) => freed = freed.saturating_add(old_size),
+                None => {}
+            }
+            needed = needed.saturating_add(size);
+            let state = Mutex::new(State::Waiting);
+            let target = Target { path, size, replaces: found.is_some(), state };
+            if is_link(&entries[i]) {
+                links.push((i, target));
+            } else {
+                targets[i] = Some(target);
+            }
+        }
+        let needed = needed.saturating_sub(freed);
+        let nearest = dest.ancestors().find(|folder| folder.is_dir()).unwrap_or(dest);
+        let free = winfs::free_space(nearest).map_err(io_error)?;
+        if needed > free {
+            return Err(Error::NotEnoughSpace { needed, free });
+        }
+
+        let mut sink = Sink {
+            entries,
+            dest: dest.clone(),
+            root: dest.clone(),
+            run: RandomState::new().build_hasher().finish(),
+            web_mark,
+            targets,
+            links,
+            dated_folders,
+            created: Vec::new(),
+            kept_existing,
+            skipped: Mutex::new(skipped),
+            finished: false,
+        };
+        if is_new {
+            sink.create_new_root().map_err(io_error)?;
+        }
+        sink.create_folders(&tree);
+        Ok(sink)
+    }
+
+    /// Whether this entry's data should be written.
+    pub fn wants(&self, entry: usize) -> bool {
+        self.target(entry).is_some()
+    }
+
+    /// Writes one part of a file. Parts may come from many threads and in any order,
+    /// but must not overlap.
+    ///
+    /// A problem with this file alone is noted for the report. An error means that
+    /// going on is pointless, for example because the drive is full.
+    pub fn write_at(&self, entry: usize, offset: u64, data: &[u8]) -> Result<()> {
+        let Some(target) = self.target(entry) else { return Ok(()) };
+        let len = data.len() as u64;
+        if offset.checked_add(len).is_none_or(|end| end > target.size) {
+            return Err(self.too_much_data(entry));
+        }
+        let file = {
+            let mut state = lock(&target.state);
+            match &*state {
+                State::Done | State::Failed => return Ok(()),
+                State::Open { file, .. } => Arc::clone(file),
+                State::Waiting => match self.create_file(entry, target, len) {
+                    Ok(file) => {
+                        let file = Arc::new(file);
+                        *state = State::Open { file: Arc::clone(&file), left: target.size };
+                        file
+                    }
+                    Err(e) => {
+                        drop(state);
+                        return self.failed(entry, e);
+                    }
+                },
+            }
+        };
+        let written = write_all_at(&file, data, offset);
+        // Closed before the part is counted, so that whoever completes the file holds
+        // the only handle. A later close could change the file's date.
+        drop(file);
+        if let Err(e) = written {
+            return self.failed(entry, e);
+        }
+
+        let mut state = lock(&target.state);
+        let State::Open { left, .. } = &mut *state else { return Ok(()) };
+        match left.checked_sub(len) {
+            None => {
+                drop(state);
+                return Err(self.too_much_data(entry));
+            }
+            Some(0) => {}
+            Some(rest) => {
+                *left = rest;
+                return Ok(());
+            }
+        }
+        let State::Open { file, .. } = std::mem::replace(&mut *state, State::Done) else {
+            return Ok(());
+        };
+        drop(state);
+        match self.complete(entry, target, &file) {
+            Ok(()) => Ok(()),
+            Err(e) => self.failed(entry, e),
+        }
+    }
+
+    /// Gives up on one file and removes what was written of it.
+    pub fn fail(&self, entry: usize, reason: &str) {
+        let Some(target) = self.target(entry) else { return };
+        let before = std::mem::replace(&mut *lock(&target.state), State::Failed);
+        if !matches!(before, State::Failed) {
+            if !matches!(before, State::Waiting) {
+                // If this fails too, the temporary name shows that it is unfinished.
+                let _ = fs::remove_file(self.temp_path(entry, target));
+            }
+            self.skip(&self.entries[entry].path, reason);
+        }
+    }
+
+    /// Creates empty files and links, sets folder dates, and gives a new destination
+    /// its name.
+    pub fn finish(mut self) -> Result<ExtractReport> {
+        let mut report = ExtractReport { kept_existing: self.kept_existing, ..Default::default() };
+        for (i, target) in self.targets.iter().enumerate() {
+            let Some(target) = target else { continue };
+            if target.size == 0 {
+                let created = self
+                    .create_file(i, target, 0)
+                    .and_then(|file| self.complete(i, target, &Arc::new(file)));
+                *lock(&target.state) = State::Done;
+                if let Err(e) = created {
+                    self.failed(i, e)?;
+                }
+            }
+            if matches!(*lock(&target.state), State::Done) {
+                report.files += 1;
+                report.bytes += target.size;
+            } else {
+                self.fail(i, "part of its data is missing");
+            }
+        }
+        for (i, target) in &self.links {
+            if let Err(e) = self.create_link(*i, target) {
+                self.skip(&self.entries[*i].path, &link_problem(&e));
+            }
+        }
+        for &i in &self.dated_folders {
+            let folder = &self.entries[i];
+            if let Ok(path) = safe_join(&self.root, &folder.path) {
+                // FAT drives can't store every date. That's no reason to fail.
+                let _ = winfs::set_folder_date_and_flags(
+                    &path,
+                    folder.modified_ns,
+                    folder.readonly,
+                    folder.hidden,
+                );
+            }
+        }
+        // From here on nothing is unfinished, whatever happens to the name.
+        self.finished = true;
+        if self.root != self.dest {
+            let rename = || winfs::rename_new(&self.root, &self.dest);
+            patiently(Duration::from_secs(5), rename).map_err(|e| Error::Io {
+                path: self.root.clone(),
+                source: io::Error::new(
+                    e.kind(),
+                    format!(
+                        "everything was extracted here, but the folder could not be renamed to {}: {e}",
+                        self.dest.display()
+                    ),
+                ),
+            })?;
+        }
+        report.skipped = std::mem::take(&mut *lock(&self.skipped));
+        report.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(report)
+    }
+
+    fn target(&self, entry: usize) -> Option<&Target> {
+        self.targets.get(entry)?.as_ref()
+    }
+
+    fn skip(&self, path: &str, reason: &str) {
+        lock(&self.skipped).push(Skipped { path: path.into(), reason: reason.to_owned() });
+    }
+
+    fn too_much_data(&self, entry: usize) -> Error {
+        self.fail(entry, "it has more data than its size says");
+        Error::damaged(format!("{} has more data than its size says", self.entries[entry].path))
+    }
+
+    /// A full drive stops everything; other problems only concern this file.
+    fn failed(&self, entry: usize, e: io::Error) -> Result<()> {
+        self.fail(entry, &e.to_string());
+        if e.kind() == io::ErrorKind::StorageFull {
+            return Err(Error::Io { path: self.dest.clone(), source: e });
+        }
+        Ok(())
+    }
+
+    fn create_new_root(&mut self) -> io::Result<()> {
+        let missing = self.dest.ancestors().skip(1).take_while(|folder| !folder.exists());
+        let missing: Vec<_> = missing.map(Path::to_path_buf).collect();
+        for folder in missing.into_iter().rev() {
+            fs::create_dir(&folder)?;
+            self.created.push(folder);
+        }
+        for n in 1.. {
+            let mut name = OsString::from(&self.dest);
+            name.push(if n == 1 { ".zipit-part".to_owned() } else { format!("-{n}.zipit-part") });
+            match fs::create_dir(&name) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+                Ok(()) => {
+                    self.root = name.into();
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create_folders(&mut self, tree: &Tree) {
+        for at in 0..tree.folders.len() {
+            let path = tree.path(&self.root, at);
+            let problem = match fs::create_dir(&path) {
+                Ok(()) => {
+                    self.created.push(path);
+                    continue;
+                }
+                Err(_) if path.is_dir() => continue,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    "a file with this name is in the way".to_owned()
+                }
+                Err(e) => e.to_string(),
+            };
+            let name = tree.path(Path::new(""), at);
+            lock(&self.skipped).push(Skipped { path: name, reason: problem });
+        }
+    }
+
+    /// The name a file has until it is complete.
+    fn temp_path(&self, entry: usize, target: &Target) -> PathBuf {
+        if self.root == self.dest {
+            // Short, so that it fits wherever the real name fits.
+            target.path.with_file_name(format!(".{:016x}-{entry}.zipit-part", self.run))
+        } else {
+            // The whole folder is temporary, so the file can have its own name.
+            self.root.join(target.path.strip_prefix(&self.dest).unwrap_or(&target.path))
+        }
+    }
+
+    fn create_file(&self, entry: usize, target: &Target, first_part: u64) -> io::Result<File> {
+        let path = self.temp_path(entry, target);
+        let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+        if first_part < target.size
+            && let Err(e) = file.set_len(target.size)
+        {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(file)
+    }
+
+    /// Adds the date, flags and web mark, and moves the file to its real name.
+    fn complete(&self, entry: usize, target: &Target, file: &Arc<File>) -> io::Result<()> {
+        let temp = self.temp_path(entry, target);
+        // Neither step may cost the user the file: FAT drives, for example, can't store
+        // web marks or every date.
+        if let Some(mark) = &self.web_mark {
+            let _ = winfs::write_web_mark(&temp, mark);
+        }
+        let entry = &self.entries[entry];
+        let _ = winfs::set_date_and_flags(file, entry.modified_ns, entry.readonly, entry.hidden);
+        self.move_into_place(&temp, target)
+    }
+
+    fn move_into_place(&self, temp: &Path, target: &Target) -> io::Result<()> {
+        const PATIENCE: Duration = Duration::from_millis(200);
+        if self.root != self.dest {
+            Ok(())
+        } else if target.replaces {
+            patiently(PATIENCE, || replace(temp, &target.path))
+        } else {
+            patiently(PATIENCE, || winfs::rename_new(temp, &target.path))
+        }
+    }
+
+    fn create_link(&self, entry: usize, target: &Target) -> io::Result<()> {
+        let EntryKind::Link { target: to, is_dir } = &self.entries[entry].kind else {
+            return Ok(());
+        };
+        let to = to.replace('/', r"\");
+        let temp = self.temp_path(entry, target);
+        if *is_dir { symlink_dir(to, &temp)? } else { symlink_file(to, &temp)? }
+        self.move_into_place(&temp, target).inspect_err(|_| {
+            let _ = if *is_dir { fs::remove_dir(&temp) } else { fs::remove_file(&temp) };
+        })
+    }
+}
+
+impl Drop for Sink<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // Nothing more can be done if a step fails; the names show what is unfinished.
+        for (i, target) in self.targets.iter().enumerate() {
+            let Some(target) = target else { continue };
+            let state = std::mem::replace(&mut *lock(&target.state), State::Failed);
+            if matches!(state, State::Open { .. }) {
+                drop(state);
+                let _ = fs::remove_file(self.temp_path(i, target));
+            }
+        }
+        if self.root != self.dest {
+            let _ = patiently(Duration::from_secs(1), || fs::remove_dir_all(&self.root));
+        }
+        for folder in self.created.iter().rev() {
+            let _ = fs::remove_dir(folder); // only works if it is empty
+        }
+    }
+}
+
+const MAX_FOLDERS: usize = 20_000_000;
+/// The number of the destination itself in a [`Tree`]; its first folder is 1.
+const TOP: u32 = 0;
+
+/// The names to create, compared the way Windows does.
+///
+/// Folders are stored by parent instead of by path, because the paths of a deeply
+/// nested hostile archive would fill the memory.
+#[derive(Default)]
+struct Tree {
+    /// Folder numbers, or `None` for files and links.
+    names: HashMap<(u32, String), Option<u32>>,
+    /// The parent and name of each folder, parents first.
+    folders: Vec<(u32, String)>,
+}
+
+impl Tree {
+    fn add_folder(&mut self, path: &str) -> std::result::Result<u32, &'static str> {
+        let mut at = TOP;
+        for part in path.split('/') {
+            at = match self.names.entry((at, fold_case(part))) {
+                Slot::Occupied(slot) => slot.get().ok_or("a file has the name of its folder")?,
+                Slot::Vacant(slot) => {
+                    self.folders.push((at, part.to_owned()));
+                    let number = self.folders.len() as u32;
+                    slot.insert(Some(number));
+                    number
+                }
+            };
+        }
+        Ok(at)
+    }
+
+    fn add_item(&mut self, path: &str) -> std::result::Result<(), &'static str> {
+        let (at, name) = match path.rsplit_once('/') {
+            Some((folder, name)) => (self.add_folder(folder)?, name),
+            None => (TOP, path),
+        };
+        match self.names.entry((at, fold_case(name))) {
+            Slot::Occupied(_) => Err("another item already has this name"),
+            Slot::Vacant(slot) => {
+                slot.insert(None);
+                Ok(())
+            }
+        }
+    }
+
+    /// The path of the folder at `index` in `folders`.
+    fn path(&self, root: &Path, index: usize) -> PathBuf {
+        let mut parts = Vec::new();
+        let mut next = self.folders.get(index);
+        while let Some((parent, name)) = next {
+            parts.push(name);
+            next = (*parent != TOP).then(|| self.folders.get(*parent as usize - 1)).flatten();
+        }
+        let mut path = root.to_path_buf();
+        path.extend(parts.into_iter().rev());
+        path
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_all_at(file: &File, mut data: &[u8], mut offset: u64) -> io::Result<()> {
+    while !data.is_empty() {
+        let n = file.seek_write(data, offset)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        data = data.get(n..).unwrap_or_default();
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+/// Replaces `to`, even if it is read-only.
+#[allow(clippy::permissions_set_readonly_false)] // that lint is about Unix
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    let old = to.symlink_metadata()?.permissions();
+    if old.readonly() {
+        let mut writable = old.clone();
+        writable.set_readonly(false);
+        fs::set_permissions(to, writable)?;
+    }
+    fs::rename(from, to).inspect_err(|_| {
+        if old.readonly() {
+            let _ = fs::set_permissions(to, old.clone());
+        }
+    })
+}
+
+/// Tries again for a while if something, usually a virus scanner, has the file open.
+fn patiently(limit: Duration, mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let start = Instant::now();
+    let mut pause = Duration::from_millis(5);
+    loop {
+        match action() {
+            Err(e)
+                if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION))
+                    && start.elapsed() + pause < limit =>
+            {
+                thread::sleep(pause);
+                pause *= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn link_problem(e: &io::Error) -> String {
+    const PRIVILEGE_NOT_HELD: i32 = 1314;
+    if e.raw_os_error() == Some(PRIVILEGE_NOT_HELD) {
+        "Windows only allows links in Developer Mode or for administrators".to_owned()
+    } else {
+        e.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+    use crate::format::{Entry, EntryKind};
+    use crate::winfs;
+    use std::fs;
+    use std::path::Path;
+
+    fn entry(path: &str, kind: EntryKind) -> Entry {
+        Entry { path: path.into(), kind, modified_ns: 1_000_000_000_000_000_000, readonly: false, hidden: false }
+    }
+
+    fn file(path: &str, size: u64) -> Entry {
+        entry(path, EntryKind::File { size, runs: vec![] })
+    }
+
+    fn all(entries: &[Entry]) -> Vec<usize> {
+        (0..entries.len()).collect()
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = walkdir::WalkDir::new(dir)
+            .min_depth(1)
+            .into_iter()
+            .map(|e| e.unwrap().path().strip_prefix(dir).unwrap().display().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn unsafe_entries_are_listed_and_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries =
+            [file("../x", 1), file("CON", 1), file("A.txt", 1), file("a.txt", 1), file("ok/b", 1)];
+        let sink =
+            Sink::prepare(&dir.path().join("out"), &entries, &all(&entries), Existing::Stop, None).unwrap();
+        let wanted: Vec<_> = (0..5).filter(|&i| sink.wants(i)).collect();
+        assert_eq!(wanted, [2, 4]);
+        for i in wanted {
+            sink.write_at(i, 0, b"1").unwrap();
+        }
+        let skipped = sink.finish().unwrap().skipped;
+        assert_eq!(skipped.len(), 3);
+        assert_eq!(listing(dir.path()), ["out", r"out\A.txt", r"out\ok", r"out\ok\b"]);
+    }
+
+    #[test]
+    fn a_file_used_as_a_folder_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = [file("a", 1), file("a/b", 1)];
+        let sink =
+            Sink::prepare(&dir.path().join("out"), &entries, &all(&entries), Existing::Stop, None).unwrap();
+        for i in (0..2).filter(|&i| sink.wants(i)) {
+            sink.write_at(i, 0, b"1").unwrap();
+        }
+        assert_eq!(sink.finish().unwrap().skipped.len(), 1);
+    }
+
+    #[test]
+    fn too_little_space_is_reported_first() {
+        let dir = tempfile::tempdir().unwrap();
+        for sizes in [vec![u64::MAX / 4], vec![u64::MAX, u64::MAX]] {
+            let entries: Vec<_> =
+                sizes.iter().enumerate().map(|(i, &s)| file(&format!("f{i}"), s)).collect();
+            let sink =
+                Sink::prepare(&dir.path().join("out"), &entries, &all(&entries), Existing::Stop, None);
+            assert!(matches!(sink.err(), Some(Error::NotEnoughSpace { .. })));
+            assert!(listing(dir.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn writing_past_the_declared_size_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = [file("a", 10)];
+        for (offset, len) in [(0, 11), (8, 3), (u64::MAX, 2)] {
+            let out = dir.path().join("out");
+            let sink = Sink::prepare(&out, &entries, &[0], Existing::Stop, None).unwrap();
+            assert!(matches!(sink.write_at(0, offset, &vec![1; len]), Err(Error::Damaged(_))));
+            drop(sink);
+            assert!(listing(dir.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_file_with_missing_data_is_reported_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = [file("whole", 4), file("part", 4), file("empty", 0), file("failed", 4)];
+        let out = dir.path().join("out");
+        let sink = Sink::prepare(&out, &entries, &all(&entries), Existing::Stop, None).unwrap();
+        sink.write_at(0, 0, b"1234").unwrap();
+        sink.write_at(1, 0, b"12").unwrap();
+        sink.write_at(3, 0, b"12").unwrap();
+        sink.fail(3, "block is damaged");
+        let skipped = sink.finish().unwrap().skipped;
+        let mut names: Vec<_> = skipped.iter().map(|s| s.path.display().to_string()).collect();
+        names.sort();
+        assert_eq!(names, ["failed", "part"]);
+        assert_eq!(listing(&out), ["empty", "whole"]);
+    }
+
+    #[test]
+    fn many_threads_can_fill_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let entries = [file("big", 64_000)];
+        let sink = Sink::prepare(&out, &entries, &[0], Existing::Stop, None).unwrap();
+        std::thread::scope(|s| {
+            for part in 0..64u64 {
+                let sink = &sink;
+                s.spawn(move || sink.write_at(0, part * 1000, &[part as u8; 1000]).unwrap());
+            }
+        });
+        assert!(sink.finish().unwrap().skipped.is_empty());
+        let want: Vec<u8> = (0..64u8).flat_map(|p| [p; 1000]).collect();
+        assert!(fs::read(out.join("big")).unwrap() == want);
+    }
+
+    #[test]
+    fn dropping_keeps_finished_files_in_an_existing_folder_and_nothing_in_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("mine"), "mine").unwrap();
+        let mut entries = [file("done", 1), file("half", 2), file("new folder/half", 2)];
+        entries[0].readonly = true;
+        for out in [&old, &new] {
+            let sink = Sink::prepare(out, &entries, &[0, 1, 2], Existing::Stop, None).unwrap();
+            for i in 0..3 {
+                sink.write_at(i, 0, b"1").unwrap();
+            }
+        }
+        assert_eq!(listing(dir.path()), ["old", r"old\done", r"old\mine"]);
+        zipit_testkit::clear_readonly(dir.path());
+    }
+
+    #[test]
+    fn a_file_that_appears_meanwhile_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = [file("a", 1)];
+        for existing in [Existing::Stop, Existing::Skip, Existing::Overwrite] {
+            let out = dir.path().join(format!("{existing:?}"));
+            fs::create_dir(&out).unwrap();
+            let sink = Sink::prepare(&out, &entries, &[0], existing, None).unwrap();
+            fs::write(out.join("a"), "mine").unwrap();
+            sink.write_at(0, 0, b"1").unwrap();
+            let report = sink.finish().unwrap();
+            assert_eq!((report.files, report.skipped.len()), (0, 1));
+            assert_eq!(listing(&out), ["a"]);
+            assert_eq!(fs::read(out.join("a")).unwrap(), b"mine");
+        }
+    }
+
+    #[test]
+    fn a_destination_that_appears_meanwhile_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let entries = [file("a", 1)];
+        let sink = Sink::prepare(&out, &entries, &[0], Existing::Stop, None).unwrap();
+        fs::create_dir(&out).unwrap();
+        sink.write_at(0, 0, b"1").unwrap();
+        // Finished work isn't thrown away: the error names the folder that has it.
+        let Err(Error::Io { path, .. }) = sink.finish() else { panic!("expected an error") };
+        assert_eq!(fs::read(path.join("a")).unwrap(), b"1");
+        assert!(listing(&out).is_empty());
+    }
+
+    #[test]
+    fn items_in_the_way_are_reported_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = [file("folder", 1), entry("file", EntryKind::Dir), file("file/x", 1)];
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        fs::write(dir.path().join("file"), "mine").unwrap();
+        let stop = Sink::prepare(dir.path(), &entries, &all(&entries), Existing::Stop, None);
+        assert!(matches!(stop.err(), Some(Error::WouldOverwrite(p)) if p.len() == 2));
+        let sink =
+            Sink::prepare(dir.path(), &entries, &all(&entries), Existing::Overwrite, None).unwrap();
+        for i in (0..3).filter(|&i| sink.wants(i)) {
+            sink.write_at(i, 0, b"1").unwrap();
+        }
+        assert_eq!(sink.finish().unwrap().skipped.len(), 3);
+        assert_eq!(listing(dir.path()), ["file", "folder"]);
+        assert_eq!(fs::read(dir.path().join("file")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn a_destination_that_is_a_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        fs::write(&out, "mine").unwrap();
+        let entries = [file("a", 1)];
+        let sink = Sink::prepare(&out, &entries, &[0], Existing::Overwrite, None);
+        assert!(matches!(sink.err(), Some(Error::OutputExists(p)) if p == out));
+    }
+
+    #[test]
+    fn downloaded_mark_is_passed_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n".to_vec();
+        let entries = [file("a.exe", 1), file("empty", 0)];
+        for (name, mark) in [("marked", Some(mark)), ("plain", None)] {
+            let out = dir.path().join(name);
+            let sink = Sink::prepare(&out, &entries, &[0, 1], Existing::Stop, mark.clone()).unwrap();
+            sink.write_at(0, 0, b"1").unwrap();
+            sink.finish().unwrap();
+            assert_eq!(winfs::read_web_mark(&out.join("a.exe")), mark);
+            assert_eq!(winfs::read_web_mark(&out.join("empty")), mark);
+        }
+    }
+
+    #[test]
+    fn links_are_created_last_and_only_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let link = |path: &str, target: &str| {
+            entry(path, EntryKind::Link { target: target.into(), is_dir: true })
+        };
+        let entries =
+            [link("evil", r"C:\Windows"), link("up", ".."), link("real", "other"), file("real/x", 1)];
+        let sink = Sink::prepare(&out, &entries, &all(&entries), Existing::Stop, None).unwrap();
+        sink.write_at(3, 0, b"1").unwrap();
+        let skipped = sink.finish().unwrap().skipped;
+        assert_eq!(skipped.len(), 3);
+        assert_eq!(listing(&out), ["real", r"real\x"]);
+        assert!(!out.join("real").is_symlink());
+    }
+
+    #[test]
+    fn a_good_link_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let entries = [
+            entry("link", EntryKind::Link { target: "a.txt".into(), is_dir: false }),
+            file("a.txt", 1),
+        ];
+        let sink = Sink::prepare(&out, &entries, &[0, 1], Existing::Stop, None).unwrap();
+        sink.write_at(1, 0, b"1").unwrap();
+        let skipped = sink.finish().unwrap().skipped;
+        if skipped.is_empty() {
+            assert_eq!(fs::read(out.join("link")).unwrap(), b"1");
+        } else {
+            println!("Windows does not allow creating links here: {}", skipped[0].reason);
+            assert_eq!(skipped[0].path, Path::new("link"));
+        }
+    }
+}

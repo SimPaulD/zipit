@@ -1,0 +1,300 @@
+//! Reading archives: extracting files and checking for damage.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
+use std::ops::Range;
+use std::os::windows::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+
+use crate::codec::decompress_block;
+use crate::format::{Entry, EntryKind, Index, read_index};
+use crate::safe_path::fold_case;
+use crate::sink::{Existing, ExtractReport, Sink};
+use crate::{Error, Progress, Result, Skipped, winfs};
+
+/// An opened `.zipit` file whose list of contents has been checked.
+pub struct Archive {
+    path: PathBuf,
+    file: File,
+    size: u64,
+    index: Index,
+    web_mark: Option<Vec<u8>>,
+}
+
+impl Archive {
+    pub fn open(path: &Path) -> Result<Self> {
+        let io_error = |source| Error::Io { path: path.to_path_buf(), source };
+        let mut file = File::open(path).map_err(io_error)?;
+        let size = file.metadata().map_err(io_error)?.len();
+        let index = read_index(&mut file).map_err(|e| e.at(path))?;
+        let web_mark = winfs::read_web_mark(path);
+        Ok(Self { path: path.to_path_buf(), file, size, index, web_mark })
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.index.entries
+    }
+
+    /// The size of all files once extracted.
+    pub fn total_size(&self) -> u64 {
+        self.entries().iter().map(file_size).fold(0, u64::saturating_add)
+    }
+
+    fn read_block(&self, block: u32) -> Result<Vec<u8>> {
+        let missing = || Error::damaged("a block is missing");
+        let block = self.index.blocks.get(block as usize).ok_or_else(missing)?;
+        let mut packed = vec![0; block.packed_len as usize];
+        read_exact_at(&self.file, &mut packed, block.offset)
+            .map_err(|source| Error::Io { path: self.path.clone(), source })?;
+        decompress_block(block.method, &packed, block.raw_len, &block.hash)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractOptions {
+    /// Extract only the file or folder with this name in the archive.
+    pub only: Option<String>,
+    pub existing: Existing,
+    pub threads: usize,
+    pub memory_limit: u64,
+}
+
+impl Default for ExtractOptions {
+    /// Everything, on every core, with at most half of the memory, and no overwriting.
+    fn default() -> Self {
+        Self {
+            only: None,
+            existing: Existing::Stop,
+            threads: crate::all_cores(),
+            memory_limit: winfs::total_ram() / 2,
+        }
+    }
+}
+
+/// Extracts into the folder `dest`, which is created if needed.
+///
+/// Files that are damaged or can't be written are left out and listed in the report.
+pub fn extract(
+    archive: &Archive,
+    dest: &Path,
+    opts: &ExtractOptions,
+    progress: &dyn Progress,
+) -> Result<ExtractReport> {
+    let entries = archive.entries();
+    let wanted = match &opts.only {
+        None => (0..entries.len()).collect(),
+        Some(name) => find(entries, name)?,
+    };
+    let mark = archive.web_mark.clone();
+    let sink = Sink::prepare(dest, entries, &wanted, opts.existing, mark)?;
+    let files = wanted.into_iter().filter(|&i| sink.wants(i));
+    read_files(archive, files, opts.threads, opts.memory_limit, progress, &|piece| {
+        match piece.data {
+            Ok(data) => sink.write_at(piece.entry, piece.offset, data),
+            Err(reason) => {
+                sink.fail(piece.entry, reason);
+                Ok(())
+            }
+        }
+    })?;
+    sink.finish()
+}
+
+/// Decompresses everything without writing it, and returns the files that are damaged.
+pub fn test_archive(archive: &Archive, progress: &dyn Progress) -> Result<Vec<Skipped>> {
+    let ExtractOptions { threads, memory_limit, .. } = ExtractOptions::default();
+    let damaged = Mutex::new(BTreeMap::new());
+    let files = 0..archive.entries().len();
+    read_files(archive, files, threads, memory_limit, progress, &|piece| {
+        if let Err(reason) = piece.data {
+            let mut damaged = damaged.lock().unwrap_or_else(PoisonError::into_inner);
+            damaged.entry(piece.entry).or_insert_with(|| reason.to_owned());
+        }
+        Ok(())
+    })?;
+    let damaged = damaged.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let name = |i: usize| archive.entries().get(i).map(|e| PathBuf::from(&e.path));
+    Ok(damaged
+        .into_iter()
+        .filter_map(|(i, reason)| Some(Skipped { path: name(i)?, reason }))
+        .collect())
+}
+
+fn file_size(entry: &Entry) -> u64 {
+    match entry.kind {
+        EntryKind::File { size, .. } => size,
+        _ => 0,
+    }
+}
+
+/// The entry with this name, and everything inside it if it is a folder.
+fn find(entries: &[Entry], name: &str) -> Result<Vec<usize>> {
+    let wanted = fold_case(&name.replace('\\', "/"));
+    let wanted = wanted.trim_matches('/');
+    let is_match = |entry: &Entry| {
+        let path = fold_case(&entry.path);
+        path.strip_prefix(wanted).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let found: Vec<_> =
+        entries.iter().enumerate().filter(|(_, e)| is_match(e)).map(|(i, _)| i).collect();
+    if found.is_empty() { Err(Error::NoSuchEntry(name.to_owned())) } else { Ok(found) }
+}
+
+/// Part of a file's data, or why it could not be read.
+struct Piece<'a> {
+    entry: usize,
+    offset: u64,
+    data: std::result::Result<&'a [u8], &'a str>,
+}
+
+/// Decompresses each needed block once and hands its data to every file that uses it.
+fn read_files(
+    archive: &Archive,
+    files: impl Iterator<Item = usize>,
+    threads: usize,
+    memory_limit: u64,
+    progress: &dyn Progress,
+    handle: &(dyn Fn(Piece) -> Result<()> + Sync),
+) -> Result<()> {
+    let index = &archive.index;
+    // starts[n] is the total length of the first n chunks.
+    let mut starts = vec![0u64];
+    starts.extend(index.chunks.iter().scan(0, |sum, chunk| {
+        *sum += u64::from(chunk.len);
+        Some(*sum)
+    }));
+    let start_of = |chunk: usize| starts.get(chunk).copied().unwrap_or(0);
+
+    let mut parts = Vec::new();
+    let mut total = 0u64;
+    for entry in files {
+        let Some(EntryKind::File { size, runs }) = index.entries.get(entry).map(|e| &e.kind) else {
+            continue;
+        };
+        total = total.saturating_add(*size);
+        let mut offset = 0;
+        for run in runs.iter().filter(|run| run.count > 0) {
+            let (first, end) = (run.first as usize, run.first as usize + run.count as usize);
+            parts.push(Part { entry, chunks: first..end, offset });
+            offset += start_of(end) - start_of(first);
+        }
+    }
+
+    // One worker holds a packed block, its data, and the decompressor's own window.
+    let largest = index.blocks.iter().map(|b| u64::from(b.raw_len)).max().unwrap_or(1).max(1);
+    let workers = (memory_limit / (3 * largest)).clamp(1, threads.max(1) as u64);
+    let jobs = Mutex::new(Jobs::new(index, parts));
+    let done = Mutex::new(0u64);
+    let failed = AtomicBool::new(false);
+    let work = || -> Result<()> {
+        while !failed.load(Ordering::Relaxed) {
+            if progress.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some(job) = job else { break };
+            let block = archive.read_block(job.block).map_err(|e| e.to_string());
+            let mut handled = 0;
+            for part in &job.parts {
+                let chunks = part.chunks.start.max(job.chunks.start)..part.chunks.end.min(job.chunks.end);
+                let mut offset = part.offset + (start_of(chunks.start) - start_of(part.chunks.start));
+                let chunks = index.chunks.get(chunks).unwrap_or_default();
+                // Neighbours in the block are written in one go.
+                for group in chunks.chunk_by(|a, b| a.offset + a.len == b.offset) {
+                    let start = group.first().map_or(0, |c| c.offset as usize);
+                    let len: usize = group.iter().map(|c| c.len as usize).sum();
+                    let data = match &block {
+                        Ok(block) => block.get(start..start + len).ok_or("a block is too short"),
+                        Err(reason) => Err(reason.as_str()),
+                    };
+                    handle(Piece { entry: part.entry, offset, data })?;
+                    offset += len as u64;
+                    handled += len as u64;
+                }
+            }
+            let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
+            *done += handled;
+            progress.update(*done, total, archive.size);
+        }
+        Ok(())
+    };
+    thread::scope(|s| {
+        let work = || work().inspect_err(|_| failed.store(true, Ordering::Relaxed));
+        let workers: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+        let results = workers.into_iter().map(|worker| {
+            worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        // Collected first, so that every worker is waited for.
+        results.collect::<Vec<_>>().into_iter().collect()
+    })
+}
+
+/// Consecutive chunks of one file, starting at `offset` in it.
+#[derive(Clone)]
+struct Part {
+    entry: usize,
+    chunks: Range<usize>,
+    offset: u64,
+}
+
+/// A block to decompress, and every part that overlaps its chunks.
+struct Job {
+    block: u32,
+    chunks: Range<usize>,
+    parts: Vec<Part>,
+}
+
+/// Goes through the chunks once, in order, and yields the blocks somebody needs.
+struct Jobs<'a> {
+    index: &'a Index,
+    /// Not reached yet; the next one is at the end.
+    waiting: Vec<Part>,
+    /// Reached, and going on in the next block.
+    active: Vec<Part>,
+    chunk: usize,
+}
+
+impl<'a> Jobs<'a> {
+    fn new(index: &'a Index, mut parts: Vec<Part>) -> Self {
+        parts.sort_by_key(|part| std::cmp::Reverse(part.chunks.start));
+        Self { index, waiting: parts, active: Vec::new(), chunk: 0 }
+    }
+}
+
+impl Iterator for Jobs<'_> {
+    type Item = Job;
+
+    fn next(&mut self) -> Option<Job> {
+        while !(self.waiting.is_empty() && self.active.is_empty()) {
+            let rest = self.index.chunks.get(self.chunk..)?;
+            let block = rest.first()?.block;
+            let chunks = self.chunk..self.chunk + rest.iter().take_while(|c| c.block == block).count();
+            self.chunk = chunks.end;
+            while let Some(part) = self.waiting.pop_if(|part| part.chunks.start < chunks.end) {
+                self.active.push(part);
+            }
+            if !self.active.is_empty() {
+                let parts = self.active.clone();
+                self.active.retain(|part| part.chunks.end > chunks.end);
+                return Some(Job { block, chunks, parts });
+            }
+        }
+        None
+    }
+}
+
+fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buffer.is_empty() {
+        let n = file.seek_read(buffer, offset)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buffer = buffer.get_mut(n..).unwrap_or_default();
+        offset += n as u64;
+    }
+    Ok(())
+}

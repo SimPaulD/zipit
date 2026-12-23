@@ -203,6 +203,7 @@ impl Index {
         // ends[n] is the total length of the first n chunks.
         let mut ends = Vec::with_capacity(self.chunks.len() + 1);
         let mut total = 0u64;
+        let mut last_block = 0;
         ends.push(total);
         for c in &self.chunks {
             let block = self.blocks.get(c.block as usize);
@@ -210,6 +211,11 @@ impl Index {
             if !block.zip(end).is_some_and(|(block, end)| end <= block.raw_len) {
                 return Err(Error::damaged("a piece of a file is outside its block"));
             }
+            // Extraction walks through pieces and blocks side by side.
+            if c.len == 0 || c.block < last_block {
+                return Err(Error::damaged("the pieces are not in order"));
+            }
+            last_block = c.block;
             total += u64::from(c.len);
             ends.push(total);
         }
@@ -289,6 +295,17 @@ mod tests {
 
     fn read(bytes: &[u8]) -> crate::Result<Index> {
         read_index(&mut Cursor::new(bytes))
+    }
+
+    #[test]
+    fn pieces_out_of_order_or_empty_are_damaged() {
+        let mut swapped = sample();
+        swapped.chunks.swap(1, 2);
+        let mut empty = sample();
+        empty.chunks.push(ChunkRef { block: 1, offset: 0, len: 0 });
+        for index in [swapped, empty] {
+            assert!(matches!(read(&bytes(&index)), Err(Error::Damaged(_))));
+        }
     }
 
     #[test]

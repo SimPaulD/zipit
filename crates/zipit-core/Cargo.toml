@@ -18,14 +18,15 @@ rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
+] }
 zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 zipit-testkit.workspace = true
-
-# Lets the engine build without a C compiler, on Rust's GNU toolchain.
-[target.'cfg(target_env = "gnu")'.dependencies]
-blake3 = { workspace = true, features = ["pure"] }
+["pure"] }
 zstd = { workspace = true, features = ["rust-backend"] }
