@@ -1,0 +1,20 @@
+[package]
+name = "zipit-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blake3.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Lets it build without a C compiler, on Rust's GNU toolchain.
+[target.'cfg(target_env = "gnu")'.dependencies]
+blake3 = { workspace = true, features = ["pure"] }

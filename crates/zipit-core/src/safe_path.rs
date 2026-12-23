@@ -83,7 +83,7 @@ impl NameSet {
 }
 
 /// Windows maps case one character at a time, so letters that grow stay as they are.
-fn fold_case(name: &str) -> String {
+pub(crate) fn fold_case(name: &str) -> String {
     name.chars()
         .map(|c| {
             let mut upper = c.to_uppercase();
