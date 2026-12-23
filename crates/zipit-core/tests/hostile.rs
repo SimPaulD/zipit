@@ -14,6 +14,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index as Pick, select};
 use zipit_core::format::{ChunkRef, Entry, EntryKind, Index, Run, write_index};
+use zipit_core::safe_path::safe_join;
 use zipit_core::{Archive, ExtractOptions, Mode, extract, test_archive};
 use zipit_testkit::{compare_trees, noise};
 
@@ -175,7 +176,10 @@ fn any_mode() -> impl Strategy<Value = Mode> {
 
 /// Paths that Windows accepts.
 fn name() -> impl Strategy<Value = String> {
-    vec("[a-c]{1,2}|[A-Zà-ü0-9][ a-z.]{0,20}[a-z]", 1..4).prop_map(|parts| parts.join("/"))
+    vec("[a-c]{1,2}|[A-Zà-ü0-9][ a-z.]{0,20}[a-z]", 1..4)
+        .prop_map(|parts| parts.join("/"))
+        // Some of them, such as Prn.a, are reserved.
+        .prop_filter("not allowed", |name| safe_join(Path::new(""), name).is_ok())
 }
 
 fn content() -> impl Strategy<Value = Vec<u8>> {
