@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
+use rayon::prelude::*;
+
 use crate::codec::decompress_block;
 use crate::format::{Entry, EntryKind, Index, read_index};
 use crate::safe_path::fold_case;
@@ -192,6 +194,10 @@ fn read_files(
     // One worker holds a packed block, its data, and the decompressor's own window.
     let largest = index.blocks.iter().map(|b| u64::from(b.raw_len)).max().unwrap_or(1).max(1);
     let workers = (memory_limit / (3 * largest)).clamp(1, threads.max(1) as u64);
+    let writers = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build()
+        .map_err(|e| Error::from(io::Error::other(e)).at(&archive.path))?;
     let jobs = Mutex::new(Jobs::new(index, parts));
     let done = Mutex::new(0u64);
     let failed = AtomicBool::new(false);
@@ -203,13 +209,16 @@ fn read_files(
             let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
             let Some(job) = job else { break };
             let block = archive.read_block(job.block).map_err(|e| e.to_string());
-            let mut handled = 0;
-            for part in &job.parts {
+            let write = |part: &Part| -> Result<()> {
+                if progress.cancelled() {
+                    return Err(Error::Cancelled);
+                }
                 let chunks =
                     part.chunks.start.max(job.chunks.start)..part.chunks.end.min(job.chunks.end);
                 let mut offset =
                     part.offset + (start_of(chunks.start) - start_of(part.chunks.start));
                 let chunks = index.chunks.get(chunks).unwrap_or_default();
+                let mut handled = 0;
                 // Neighbours in the block are written in one go.
                 for group in chunks.chunk_by(|a, b| a.offset + a.len == b.offset) {
                     let start = group.first().map_or(0, |c| c.offset as usize);
@@ -222,10 +231,13 @@ fn read_files(
                     offset += len as u64;
                     handled += len as u64;
                 }
-            }
-            let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
-            *done += handled;
-            progress.update(*done, total, archive.size);
+                let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
+                *done += handled;
+                progress.update(*done, total, archive.size);
+                Ok(())
+            };
+            // Creating files is the slow part, and thousands of them can share a block.
+            writers.install(|| job.parts.par_iter().try_for_each(write))?;
         }
         Ok(())
     };
@@ -305,4 +317,67 @@ fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Res
         offset += n as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Mode, PackOptions, pack};
+    use std::collections::HashSet;
+    use std::fs;
+    use std::sync::atomic::AtomicU32;
+    use std::time::Duration;
+
+    /// 100 small files, which all fit into one block.
+    fn one_block(dir: &Path) -> Archive {
+        let (src, out) = (dir.join("src"), dir.join("a.zipit"));
+        fs::create_dir(&src).unwrap();
+        for i in 0..100 {
+            fs::write(src.join(i.to_string()), format!("file {i}")).unwrap();
+        }
+        pack(&[src], &out, &PackOptions::new(Mode::Fast), &()).unwrap();
+        let archive = Archive::open(&out).unwrap();
+        assert_eq!(archive.index.blocks.len(), 1);
+        archive
+    }
+
+    #[test]
+    fn files_in_one_block_are_shared_among_the_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = one_block(dir.path());
+        for threads in [1, 4] {
+            let used = Mutex::new(HashSet::new());
+            read_files(&archive, 0..100, threads, 1 << 30, &(), &|_| {
+                thread::sleep(Duration::from_millis(1));
+                used.lock().unwrap().insert(thread::current().id());
+                Ok(())
+            })
+            .unwrap();
+            let used = used.into_inner().unwrap().len();
+            assert!(used <= threads && (used > 1) == (threads > 1), "{used} of {threads}");
+        }
+    }
+
+    #[test]
+    fn cancelling_does_not_wait_for_the_whole_block() {
+        #[derive(Default)]
+        struct AfterTen(AtomicU32);
+        impl Progress for AfterTen {
+            fn update(&self, _: u64, _: u64, _: u64) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::SeqCst) >= 10
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let archive = one_block(dir.path());
+        let handled = AtomicU32::new(0);
+        let result = read_files(&archive, 0..100, 2, 1 << 30, &AfterTen::default(), &|_| {
+            handled.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(handled.into_inner() < 20);
+    }
 }
