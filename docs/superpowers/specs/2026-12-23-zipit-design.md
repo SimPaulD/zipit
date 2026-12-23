@@ -188,7 +188,7 @@ It returns a non-zero code if anything failed or was skipped.
 
 - It contains everything zipit needs, including Microsoft's C++ runtime, so it works on a PC that never had it. If Windows' browser component is missing, the installer downloads it from Microsoft. Windows 11 already has it.
 - A newer installer updates the installed version and keeps the settings.
-- Uninstalling removes the program, its shortcuts, menu entries and file registrations. It never touches archives.
+- Uninstalling removes the program, its shortcuts, menu entries and file registrations. It never touches archives. The chosen theme stays unless "Delete the application data" is ticked, because an update can run the old uninstaller.
 - **It must not take over other apps' file types.** Tauri's built-in registration makes the app the handler of every listed type without asking. It is used only for `.zipit`. All other types are registered as "zipit can open this", and you choose in Windows' settings.
 
 **Terms.** The Terms page has to be accepted to continue. Silent installs skip it. The text is short and in plain language **(call)**:
@@ -201,7 +201,7 @@ It returns a non-zero code if anything failed or was skipped.
 The full licence text follows on the same page.
 
 - This is a plain draft, not legal advice.
-- To keep the promise about your files true, zipit makes no network connections at all in the first version, so it doesn't check for updates.
+- To keep the promise about your files true, zipit makes no network connections at all in the first version, so it doesn't check for updates. Microsoft's browser component, which draws the window, would contact Microsoft and a DNS service by itself. zipit switches that off, and a test reads the component's own network log to prove it. The one exception is the installer, which downloads that component if a PC doesn't have it.
 - The licences of the libraries require their notices to be included. The list is generated at build time, and the build fails if a library has a licence that isn't on the allowed list.
 
 **Publisher name.** It appears in the installer, in Windows' app list and in a signature, where everyone can read it. It is "zipit" **(call)** until you choose one. Your own name is never used without your OK. In a signature from SignPath Foundation, the publisher is "SignPath Foundation".
