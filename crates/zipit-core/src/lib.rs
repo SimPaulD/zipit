@@ -25,6 +25,10 @@ pub trait Progress: Sync {
     /// `done` of `total` original bytes are finished; `packed` is the archive's size so far.
     fn update(&self, _done: u64, _total: u64, _packed: u64) {}
 
+    /// Like `update`, but counts what is done of blocks that aren't finished yet, so it
+    /// moves several times a second. Only called while packing, and from many threads.
+    fn working(&self, _done: u64, _total: u64) {}
+
     fn cancelled(&self) -> bool {
         false
     }

@@ -3,7 +3,8 @@ mod common;
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, Ordering::SeqCst};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -174,6 +175,43 @@ fn a_file_of_nothing_but_duplicates_can_be_cancelled() {
     let result = pack(&[src], &out, &PackOptions::new(Mode::Fast), &CancelLate::default());
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(listing(dir.path()), ["zeros"]);
+}
+
+#[test]
+fn slow_blocks_report_how_far_they_are() {
+    #[derive(Default)]
+    struct Seen {
+        working: Mutex<Vec<u64>>,
+        before_the_first_block: AtomicUsize,
+    }
+    impl Progress for Seen {
+        fn working(&self, done: u64, total: u64) {
+            assert!(done <= total, "{done} of {total}");
+            self.working.lock().unwrap().push(done);
+        }
+        fn update(&self, _: u64, _: u64, _: u64) {
+            let seen = self.working.lock().unwrap().len();
+            let _ = self.before_the_first_block.compare_exchange(0, seen, SeqCst, SeqCst);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("data"), dir.path().join("a.zipit"));
+    let text: Vec<u8> = (0..1_500_000u32).flat_map(|i| (i / 7).to_le_bytes()).collect();
+    fs::write(&src, &text).unwrap();
+    // The same again adds nothing to the archive, but it is work all the same.
+    fs::write(dir.path().join("copy"), &text).unwrap();
+    let inputs = [src, dir.path().join("copy")];
+    let total = 2 * text.len() as u64;
+    for mode in [Mode::Fast, Mode::Balanced, Mode::Max] {
+        let mut opts = PackOptions::new(mode);
+        (opts.overwrite, opts.threads) = (true, 1);
+        let seen = Seen::default();
+        pack(&inputs, &out, &opts, &seen).unwrap();
+        let working = seen.working.into_inner().unwrap();
+        assert!(working.is_sorted(), "{mode:?}");
+        assert!(seen.before_the_first_block.into_inner() >= 15, "{mode:?}: {working:?}");
+        assert!(working.last() <= Some(&total), "{mode:?}");
+    }
 }
 
 #[test]

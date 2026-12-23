@@ -25,23 +25,25 @@ pub struct PackedBlock {
 
 const SAMPLE: usize = 64 << 10;
 
-/// Asked regularly during long work; returning true cancels it.
-pub type Stop<'a> = &'a dyn Fn() -> bool;
+/// Told how many more bytes of a block are finished, about every 256 KB. Returning true
+/// cancels the work.
+pub type Step<'a> = &'a dyn Fn(u64) -> bool;
 
 /// Compresses `raw` with the best method for `mode`, checked by decompressing it again.
-pub fn compress_block(raw: &[u8], mode: Mode, stop: Stop) -> Result<PackedBlock> {
+pub fn compress_block(raw: &[u8], mode: Mode, step: Step) -> Result<PackedBlock> {
     if !shrinks(raw)? {
         return Ok(store_block(raw));
     }
     let packed = match mode {
-        Mode::Fast => zstd_compress(raw, 3, 22, stop),
-        Mode::Balanced => zstd_compress(raw, 17, 24, stop),
-        Mode::Max => zstd_compress(raw, 22, 26, stop),
+        Mode::Fast => zstd_compress(raw, 3, 22, step),
+        Mode::Balanced => zstd_compress(raw, 17, 24, step),
+        // Max compresses twice.
+        Mode::Max => zstd_compress(raw, 22, 26, &|bytes| step(bytes / 2)),
     }?;
     let zstd_len = packed.len();
     let mut candidates = vec![(Method::Zstd, packed)];
     if mode == Mode::Max {
-        let packed = lzma_compress(raw, stop)?;
+        let packed = lzma_compress(raw, &|bytes| step(bytes / 2))?;
         if lzma_is_worth_it(zstd_len, packed.len()) {
             candidates.push((Method::Lzma2, packed));
         }
@@ -119,29 +121,31 @@ fn shrinks(raw: &[u8]) -> Result<bool> {
     saves(raw)
 }
 
-fn zstd_compress(raw: &[u8], level: i32, window_log: u32, stop: Stop) -> Result<Vec<u8>> {
+fn zstd_compress(raw: &[u8], level: i32, window_log: u32, step: Step) -> Result<Vec<u8>> {
     let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), level).map_err(failed)?;
     encoder.window_log(window_log).map_err(failed)?;
     encoder.set_pledged_src_size(Some(raw.len() as u64)).map_err(failed)?;
-    feed(&mut encoder, raw, stop)?;
+    feed(&mut encoder, raw, step)?;
     encoder.finish().map_err(failed)
 }
 
-fn lzma_compress(raw: &[u8], stop: Stop) -> Result<Vec<u8>> {
+fn lzma_compress(raw: &[u8], step: Step) -> Result<Vec<u8>> {
     let mut options = Lzma2Options::with_preset(9);
     options.lzma_options.dict_size = lzma_dict_size(raw.len());
     let mut writer = Lzma2Writer::new(Vec::new(), options);
-    feed(&mut writer, raw, stop)?;
+    feed(&mut writer, raw, step)?;
     writer.finish().map_err(failed)
 }
 
-/// Compresses in small steps, so that a slow block can be cancelled halfway.
-fn feed(compressor: &mut impl Write, raw: &[u8], stop: Stop) -> Result<()> {
+/// Compresses in small steps, so that a slow block can be followed, and cancelled halfway.
+fn feed(compressor: &mut impl Write, raw: &[u8], step: Step) -> Result<()> {
+    let mut finished = 0;
     for piece in raw.chunks(256 << 10) {
-        if stop() {
+        if step(finished) {
             return Err(Error::Cancelled);
         }
         compressor.write_all(piece).map_err(failed)?;
+        finished = piece.len() as u64;
     }
     Ok(())
 }
@@ -175,7 +179,7 @@ mod tests {
     use crate::{Error, Mode};
 
     fn compress_block(raw: &[u8], mode: Mode) -> Result<PackedBlock> {
-        super::compress_block(raw, mode, &|| false)
+        super::compress_block(raw, mode, &|_| false)
     }
 
     fn text(n: usize) -> Vec<u8> {
@@ -225,7 +229,7 @@ mod tests {
     #[test]
     fn lzma2_restores_exactly() {
         for raw in [vec![], vec![7], text(5_000), text(3_000_000), noise(300_000)] {
-            let packed = lzma_compress(&raw, &|| false).unwrap();
+            let packed = lzma_compress(&raw, &|_| false).unwrap();
             assert!(unpack(Method::Lzma2, &packed, raw.len()).unwrap() == raw);
         }
     }
@@ -233,7 +237,7 @@ mod tests {
     #[test]
     fn compression_stops_when_asked() {
         for mode in [Mode::Fast, Mode::Balanced, Mode::Max] {
-            let result = super::compress_block(&text(3_000_000), mode, &|| true);
+            let result = super::compress_block(&text(3_000_000), mode, &|_| true);
             assert!(matches!(result, Err(Error::Cancelled)), "{mode:?}");
         }
     }

@@ -314,8 +314,13 @@ impl Bar {
 
 impl Progress for Bar {
     fn update(&self, done: u64, total: u64, _packed: u64) {
+        self.working(done, total);
+    }
+
+    fn working(&self, done: u64, total: u64) {
         self.0.set_length(total);
-        self.0.set_position(done);
+        // The threads may report in a different order than they counted.
+        self.0.set_position(done.max(self.0.position()));
     }
 
     fn cancelled(&self) -> bool {

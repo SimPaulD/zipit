@@ -7,14 +7,14 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 use crate::builder::{BlockBuilder, RawBlock, table_memory};
-use crate::codec::{PackedBlock, Stop, compress_block, store_block, workers_for};
+use crate::codec::{PackedBlock, compress_block, store_block, workers_for};
 use crate::format::{
     BlockInfo, ChunkRef, Entry, EntryKind, Index, looks_like_archive, write_header, write_index,
 };
@@ -165,7 +165,12 @@ struct Job {
     block: RawBlock,
     /// How much of the input had been read when this block was full.
     read: u64,
+    /// How much of that was read since the block before.
+    share: u64,
 }
+
+/// Asked regularly during long work; returning true cancels it.
+type Stop<'a> = &'a dyn Fn() -> bool;
 
 struct Done {
     id: u32,
@@ -184,6 +189,7 @@ fn run_pipeline(
     let workers = workers_for(opts.mode, opts.threads, for_blocks);
     let failed = AtomicBool::new(false);
     let stop = || failed.load(Ordering::Relaxed) || progress.cancelled();
+    let working = Working { done: AtomicU64::new(0), total, progress };
 
     let (job_tx, job_rx) = bounded::<Job>(workers);
     let (done_tx, done_rx) = bounded::<Done>(workers);
@@ -198,12 +204,22 @@ fn run_pipeline(
         for _ in 0..workers {
             let worker = thread::Builder::new().name("zipit packer".to_owned());
             let (job_rx, done_tx, stop) = (job_rx.clone(), done_tx.clone(), &stop);
+            let working = &working;
             let work = move || {
-                for Job { block, read } in job_rx {
-                    let compress = || compress_block(&block.data, opts.mode, stop);
+                for Job { block, read, share } in job_rx {
+                    let size = block.data.len() as u64;
+                    let (finished, added) = Default::default();
+                    let part = Part { working, share, size, finished, added };
+                    let compress = || {
+                        compress_block(&block.data, opts.mode, &|bytes| {
+                            part.add(bytes);
+                            stop()
+                        })
+                    };
                     // A crash in a compressor must not leave the others waiting forever.
                     let packed = catch_unwind(AssertUnwindSafe(compress))
                         .unwrap_or_else(|_| Ok(store_block(&block.data)));
+                    part.finish();
                     if done_tx.send(Done { id: block.id, read, packed }).is_err() {
                         break;
                     }
@@ -229,6 +245,46 @@ fn run_pipeline(
     })
 }
 
+/// Adds up what all workers have done, including unfinished blocks.
+struct Working<'a> {
+    done: AtomicU64,
+    total: u64,
+    progress: &'a dyn Progress,
+}
+
+/// One block's part of the work. Its size differs from the block's, because the block
+/// lacks what was already in the archive.
+struct Part<'a> {
+    working: &'a Working<'a>,
+    share: u64,
+    size: u64,
+    /// How many bytes of the block are finished, and how much that added to the work.
+    finished: Cell<u64>,
+    added: Cell<u64>,
+}
+
+impl Part<'_> {
+    fn add(&self, bytes: u64) {
+        let finished = (self.finished.get() + bytes).min(self.size);
+        self.finished.set(finished);
+        let part = u128::from(self.share) * u128::from(finished) / u128::from(self.size.max(1));
+        self.report(part as u64);
+    }
+
+    fn finish(&self) {
+        self.report(self.share);
+    }
+
+    fn report(&self, part: u64) {
+        let new = part.saturating_sub(self.added.replace(part));
+        if new > 0 {
+            let Working { done, total, progress } = self.working;
+            let done = done.fetch_add(new, Ordering::Relaxed) + new;
+            progress.working(done.min(*total), *total);
+        }
+    }
+}
+
 fn read_files(
     scan: Scan,
     mode: Mode,
@@ -237,13 +293,15 @@ fn read_files(
     stop: Stop,
 ) -> Result<(Vec<ChunkRef>, Vec<Entry>, Vec<Skipped>)> {
     let read = Cell::new(0);
+    let mut before = 0;
     let mut emit = |block: RawBlock| {
         // Either channel closes only when the writer has given up.
         permits.recv().map_err(|_| Error::Cancelled)?;
         if stop() {
             return Err(Error::Cancelled);
         }
-        jobs.send(Job { block, read: read.get() }).map_err(|_| Error::Cancelled)
+        let share = read.get() - std::mem::replace(&mut before, read.get());
+        jobs.send(Job { block, read: read.get(), share }).map_err(|_| Error::Cancelled)
     };
     let mut builder = BlockBuilder::new(mode.block_size(), scan.total_bytes);
     let mut entries = Vec::with_capacity(scan.items.len());
@@ -337,4 +395,40 @@ fn write_blocks(
         }
     }
     Ok(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A drive that is full after `left` bytes.
+    struct Full {
+        left: usize,
+    }
+
+    impl Write for Full {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.left =
+                self.left.checked_sub(data.len()).ok_or(io::Error::from_raw_os_error(112))?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_full_drive_stops_the_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = zipit_testkit::noise("full", 40_000_000);
+        fs::write(dir.path().join("data"), data).unwrap();
+        for left in [0, 9_000_000] {
+            let scan = scan(&[dir.path().to_path_buf()], &[], &()).unwrap();
+            let opts = PackOptions::new(Mode::Fast);
+            let result = run_pipeline(scan, &mut Full { left }, &opts, &());
+            let Err(Error::Io { source, .. }) = result else { panic!("not an error: {left}") };
+            assert_eq!(source.kind(), io::ErrorKind::StorageFull);
+        }
+    }
 }
