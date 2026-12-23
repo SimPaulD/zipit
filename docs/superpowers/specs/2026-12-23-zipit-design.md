@@ -75,7 +75,7 @@ First results: [benchmark after stage 1](../../benchmarks/2026-12-stage-1.md). P
 5. **Choose a method** per block. A quick sample detects data that won't shrink, and that is stored as is.
 6. **Compress** blocks on all cores.
 7. **Check** each block by decompressing it and comparing it with the original before writing it. If a special method fails the check, that data falls back to plain zstd.
-8. **Write** to a temporary name, then rename when complete. A cancelled or failed run removes its own unfinished archive. Original files are never changed or deleted.
+8. **Write** to a temporary name, then rename when complete. A cancelled or failed run removes its own unfinished archive. A finished one that can't get its name is kept, and the message says where. The archive never replaces a file that was meant to be packed. Original files are never changed or deleted.
 
 | | Fast | Balanced (default) | Max |
 |---|---|---|---|
@@ -104,7 +104,9 @@ Exact levels and block sizes are tuned by benchmark. In Max, zstd wins ties with
 - **Blocks:** each records the method and filters used, its sizes and a checksum of the original data.
 - **Index at the end:** folders, files, dates, attributes, and which chunks make up each file. It is compressed and has its own checksum.
 
-Methods are numbered, so later versions can add new ones. An older app that meets an unknown method says the archive needs a newer zipit. A damaged block affects only the files that use it; the rest can still be extracted.
+Methods are numbered, so later versions can add new ones. A block that is damaged, or uses a method or filter this app doesn't know, affects only the files that use it: those are listed with the reason ("made by a newer version"), and the rest can still be extracted.
+
+**Limits:** a name has at most 255 characters, a name with its folders 32,767, and folders are nested at most 1,000 deep. The first two are Windows' own. The number of files has no fixed limit; opening an archive may use half of the PC's memory, which is enough for about 12 million files with 16 GB.
 
 **Kept:** names in any language, empty folders, modified dates, read-only and hidden flags, and symbolic links as links. **Not kept (call):** Windows permissions and alternate data streams.
 
@@ -115,7 +117,10 @@ Archives from the internet are untrusted. zipit must:
 - write every extracted file through its own single, checked code path, whatever the archive type; format libraries only supply the data and never write files themselves
 - keep Windows' "downloaded from the internet" mark: if the archive has it, the extracted files get it too, so Windows' own protections still work
 - never write outside the chosen folder, including through `..`, absolute paths, links or alternate data streams
+- not follow links or junctions that are already in the destination; files that would go through one are listed as skipped
 - refuse names Windows treats specially, such as `CON`
+- compare names exactly as Windows does, so that no file replaces another
+- refuse an archive whose list of files would fill the memory
 - never write more data than the index declares, and show the total before extracting
 - report damaged archives with a clear message and never crash
 - support paths longer than 260 characters

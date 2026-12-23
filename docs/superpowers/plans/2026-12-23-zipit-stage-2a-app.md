@@ -93,10 +93,10 @@ pub enum Screen { Start, Pack(PackView), Open(ArchiveView) }
 pub struct PackView { pub title: String, pub files: u64, pub bytes: u64, pub unreadable: u64, pub paths: Vec<PathBuf>, pub dest: PathBuf }
 pub struct ArchiveView { pub title: String, pub path: PathBuf, pub files: u64, pub bytes: u64, pub dest: PathBuf }
 pub struct Row { pub name: String, pub path: String, pub bytes: u64, pub folder: bool }
-pub fn describe(paths: Vec<PathBuf>, stop: &AtomicBool) -> Result<Screen, Message>
+pub fn describe(paths: Vec<PathBuf>, progress: &dyn Progress) -> Result<Screen, Message>
 pub fn rows(entries: &[Entry], folder: &str, from: usize) -> Vec<Row>   // at most 500
 ```
-Consumes `scan`, `Archive::open`, `names`, `words`. `scan` gets a `stop` argument, checked for every folder, returning `Error::Cancelled`.
+Consumes `scan`, `Archive::open`, `names`, `words`. `scan` asks `progress.cancelled()` for every item and then returns `Error::Cancelled`. `format::looks_like_archive` recognises an archive.
 
 - [ ] **Step 1:** Tests:
   - one `.zipit` file gives `Open`; it is recognised by content, so a renamed archive opens too
@@ -104,7 +104,7 @@ Consumes `scan`, `Archive::open`, `names`, `words`. `scan` gets a `stop` argumen
   - two inputs: the title is "2 items"; one input: its name
   - a damaged archive gives the message "This archive is damaged"
   - `rows` lists folders first, then files, each by name, with folder sizes added up; `from: 500` continues the list
-  - `stop` set before a scan returns within 100 ms for a tree of 20,000 files
+  - cancelling before a scan returns within 100 ms for a tree of 20,000 files
 - [ ] **Step 2:** Run, see them fail, implement, pass, commit "describe what was dropped".
 
 ### Task 4: Jobs
@@ -125,9 +125,10 @@ impl Runner { pub fn start(&self, job: Job, send: impl Fn(Event) + Send + 'stati
 - [ ] **Step 1:** Tests:
   - pack, then extract: the trees are equal, and the last event is `Finished`
   - progress events come at most 10 times a second, `done` never goes down, and the last one reaches `total`
+  - in Max, `done` moves at least every 2 seconds. The engine only reports whole blocks of 64 MB so far, so `codec::feed` must also report what it has passed on
   - `seconds_left` is `None` until 3 seconds and 2% have passed
   - an existing destination file gives `Conflict`, changes nothing, and works again with `Overwrite` or `Skip`
-  - an archive that already exists gives `Conflict` for packing too
+  - an archive that already exists gives `Conflict` for packing too, but `Error::OutputIsInput` gives `Failed`, because replacing would lose a file
   - a locked source file ends in `Finished` with one entry in `skipped`
   - `cancel` ends in `Cancelled` within a second and leaves no files
   - a second `start` while busy returns `false`
