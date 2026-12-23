@@ -62,21 +62,40 @@ fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
 }
 
 impl App {
-    /// `dir` holds the settings and the browser's own files.
     fn start(dir: &Path, args: &[&OsStr]) -> Self {
+        Self::start_all(dir, &[args])
+    }
+
+    /// Starts one process for each of `starts`, of which all but one have to end again.
+    /// `dir` holds the settings and the browser's own files.
+    fn start_all(dir: &Path, starts: &[&[&OsStr]]) -> Self {
         let slot = Slot::wait();
         let web = dir.join(format!("web{}", fs::read_dir(dir).unwrap().count()));
-        let process = Command::new(env!("CARGO_BIN_EXE_zipit-app"))
-            .args(args)
-            .env("ZIPIT_SETTINGS", dir.join("settings"))
-            .env("WEBVIEW2_USER_DATA_FOLDER", &web)
-            .env(
-                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-                "--remote-debugging-port=0 --disable-backgrounding-occluded-windows \
+        let start = |args: &&[&OsStr]| {
+            Command::new(env!("CARGO_BIN_EXE_zipit-app"))
+                .args(*args)
+                .env("ZIPIT_SETTINGS", dir.join("settings"))
+                .env("WEBVIEW2_USER_DATA_FOLDER", &web)
+                .env(
+                    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                    "--remote-debugging-port=0 --disable-backgrounding-occluded-windows \
                  --disable-renderer-backgrounding",
-            )
-            .spawn()
-            .unwrap();
+                )
+                .spawn()
+                .unwrap()
+        };
+        let mut processes: Vec<_> = starts.iter().map(start).collect();
+        let begin = Instant::now();
+        while processes.len() > 1 {
+            processes.retain_mut(|process| process.try_wait().unwrap().is_none());
+            if begin.elapsed() > LONG {
+                let windows = processes.len();
+                processes.iter_mut().for_each(|process| process.kill().unwrap());
+                panic!("{windows} windows were opened");
+            }
+            sleep(Duration::from_millis(20));
+        }
+        let process = processes.pop().expect("no window was opened");
         let port_file = web.join("EBWebView").join("DevToolsActivePort");
         let port: u16 = until("the debugging port", || {
             fs::read_to_string(&port_file).ok()?.lines().next()?.parse().ok()
@@ -305,6 +324,19 @@ fn a_folder_is_packed_with_the_mouse() {
     assert!(dir.path().join("MyGame.zipit").is_file());
     app.click("#done .quiet");
     app.screen("start");
+}
+
+#[test]
+fn many_selected_files_open_one_window() {
+    let dir = Folder::new();
+    let files: Vec<_> = (0..20).map(|i| dir.write(&format!("ü {i:02}.txt"), b"12")).collect();
+    let starts: Vec<[&OsStr; 2]> = files.iter().map(|f| ["--pack".as_ref(), f.as_ref()]).collect();
+    let starts: Vec<&[&OsStr]> = starts.iter().map(|args| &args[..]).collect();
+    let app = App::start_all(dir.path(), &starts);
+    app.screen("pack");
+    assert_eq!(app.text("#pack h1"), "20 items");
+    assert_eq!(app.text("#pack [data-text=about]"), "40 B in 20 files");
+    assert_eq!(Path::new(&app.text("#pack .path")), dir.path().join("ü 00.zipit"));
 }
 
 #[test]

@@ -2,6 +2,7 @@
 // No console window behind the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod gather;
 mod jobs;
 mod session;
 mod settings;
@@ -11,11 +12,14 @@ mod words;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use tauri::ipc::Channel;
 use tauri::{DragDropEvent, Manager, State, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
+use gather::Gathering;
 use session::{Choice, Dest, Packing, Session, ToPage};
 use settings::{Settings, Theme};
 use start::Start;
@@ -26,8 +30,8 @@ type Page = Arc<Mutex<Option<Channel<ToPage>>>>;
 struct App {
     session: Session,
     page: Page,
-    /// What zipit was started for, until the page is ready.
-    start: Mutex<Option<Start>>,
+    /// What zipit was started for, until the page is ready, and who else was started.
+    start: Mutex<Option<(Start, Option<Gathering>)>>,
     settings_folder: PathBuf,
 }
 
@@ -39,8 +43,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[tauri::command]
 fn hello(app: State<App>, page: Channel<ToPage>) {
     *lock(&app.page) = Some(page);
-    let start = lock(&app.start).take();
-    app.session.begin(start.unwrap_or(Start::Empty));
+    match lock(&app.start).take() {
+        None => app.session.begin(Start::Empty),
+        Some((start, None)) => app.session.begin(start),
+        Some((_, Some(gathering))) => {
+            let session = app.session.clone();
+            thread::spawn(move || {
+                session.begin(Start::Pack(gathering.all(Duration::from_millis(500))));
+            });
+        }
+    }
 }
 
 #[tauri::command(async)]
@@ -170,7 +182,11 @@ fn heard(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
-fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+fn set_up(
+    app: &mut tauri::App,
+    start: Start,
+    gathering: Option<Gathering>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let settings_folder = match test_settings() {
         Some(folder) => folder,
         None => app.path().data_dir()?.join("zipit"),
@@ -184,7 +200,7 @@ fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let _ = page.send(message);
         }
     });
-    let start = Mutex::new(Some(start::parse(std::env::args_os().skip(1))));
+    let start = Mutex::new(Some((start, gathering)));
     app.manage(App { session, page, start, settings_folder });
 
     let config = app.config().app.windows.first().ok_or("no window is configured")?.clone();
@@ -210,6 +226,16 @@ fn test_settings() -> Option<PathBuf> {
 }
 
 fn main() {
+    let start = start::parse(std::env::args_os().skip(1));
+    let mut gathering = None;
+    if let Start::Pack(paths) = &start {
+        let folder = test_settings().unwrap_or_else(std::env::temp_dir).join("zipit-selected");
+        match Gathering::join(&folder, paths) {
+            Ok(None) => return, // the window of another process shows them
+            Ok(first) => gathering = first,
+            Err(_) => {} // better one window for each than none
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -229,7 +255,7 @@ fn main() {
             stop_and_close
         ])
         .on_window_event(heard)
-        .setup(set_up)
+        .setup(move |app| set_up(app, start, gathering))
         .run(tauri::generate_context!())
         .expect("the window could not be opened");
 }
