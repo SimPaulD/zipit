@@ -44,9 +44,7 @@ First results: [benchmark after stage 1](../../benchmarks/2026-12-stage-1.md). P
 
 ## Not in the first version
 
-- **Creating password-protected archives (call).** Doing encryption well is a project of its own. The format leaves room for it. *Opening* password-protected `.zip`, `.7z` and `.rar` files is included.
-- Creating `.rar` files, which its licence doesn't allow.
-- Creating `.zip` or `.7z` files, changing an existing archive, or splitting one into parts.
+- Creating `.rar` files, which its licence doesn't allow. NanaZip can't either.
 - A new compression algorithm, AI restoration, or games that start before extraction finishes.
 - macOS and Linux.
 
@@ -160,6 +158,25 @@ All of them use the same screens. If a password is needed, the Open archive scre
 
 **RAR library:** first choice is `rars`, which is pure Rust and memory-safe. It is young, so stage 2 tests it on real archives first. The fallback is `libarchive` (BSD licence), which opens old and new `.rar` files but not password-protected ones **(call)**. The official UnRAR code, and the `unrar` library that contains it, are ruled out: the licence isn't open source, which free signing requires.
 
+## Everything NanaZip does
+
+Asked for while stage 2b was being built: "add all the features NanaZip has but better, also password protected". This replaces the earlier limits on creating other types, passwords and changing archives. NanaZip 7.0 on this PC is what it is measured against.
+
+| NanaZip | zipit | Stage |
+|---|---|---|
+| Opens `.zip`, `.7z`, `.rar`, `.tar` and compressed files, with passwords and in parts | The same, also `.rar` files it can't open. A file that fails its check never replaces a good one | 2b |
+| Extract here, extract to folder, without a double folder | The same, from the right-click menu | 2b |
+| Extracts only what is selected, and opens a file inside an archive | The same, on the Open screen | 2b |
+| Tests archives | On the Open screen, in the right-click menu and on the command line | 2b |
+| Creates password-protected archives and hides names | For `.zipit`, `.7z` and `.zip`, always with modern encryption, and with a warning that a lost password can't be recovered | 2c |
+| Creates `.7z`, `.zip`, `.tar` and compressed files | The same. `.zipit` stays the suggestion, because it is smaller and faster | 2c |
+| Splits archives, makes self-extracting ones, deletes the originals afterwards | The same. Originals go to the recycle bin, and only after the archive was tested | 2c |
+| Adds, deletes and renames inside an archive | The same, and the old archive stays until the new one is complete | 2d |
+| Checksums in the right-click menu | SHA-256 and the others people publish, with a field to compare | 2d |
+| Opens about 50 more types, such as `.iso`, `.cab`, `.wim` and disk images | Those people meet: `.iso`, `.cab`, `.wim`, `.lzh`, `.arj`, `.cpio`, `.deb`, `.rpm`, `.dmg`, `.vhd` and `.vhdx`, `.lz4`, `.br`, `.lz` | 2d |
+
+**Left out (call):** sending by email, the benchmark, formats nobody else reads (`lizard`, `lz5`), and looking inside program files. Everything new follows the window's rules: one main button per screen, and technical settings only on the command line. Stages 2c and 2d each get a plan to approve first, because passwords and changing archives can lose data if done wrong.
+
 ## The command line
 
 ```
@@ -178,8 +195,8 @@ It returns a non-zero code if anything failed or was skipped.
 - **A normal desktop program:** Start menu entry, optional desktop shortcut, own icon for archive files, and a clean uninstall.
 - **Default app:** the installer registers zipit for every type in the table above. Windows doesn't let an app make itself the default, so zipit asks once on the Start screen, then opens Windows' settings on zipit's own page, where you confirm. The option stays in the settings menu, and zipit never asks again.
 - **Double-click:** opens the archive on the Open archive screen with the destination already filled in, so pressing Enter extracts it. A second double-click opens a second window.
-- **Right-click menu:** "Pack with zipit", "Extract here" and "Extract to folder". On Windows 11 these appear under **Show more options**. The top-level menu requires a digitally signed package, which needs a signing certificate, so that comes later.
-- **Self-extracting `.exe`:** for people without zipit. Windows can't run an `.exe` over 4 GB, so larger archives become a small `.exe` next to the `.zipit` file.
+- **Right-click menu:** "Pack with zipit", "Extract here", "Extract to folder" and "Test". On Windows 11 these appear under **Show more options**. The top-level menu requires a digitally signed package, which needs a signing certificate, so that comes later.
+- **Self-extracting `.exe` (stage 2c):** for people without zipit. Windows can't run an `.exe` over 4 GB, so larger archives become a small `.exe` next to the `.zipit` file.
 - **Installer:** for the current user, no administrator rights. See the next section.
 
 ## Icon, installer, terms and signing
@@ -270,9 +287,9 @@ All permissively licensed and checked on 2026-12-23.
 This is several projects in a row. Each stage ends with something that works and gets its own plan.
 
 1. **Engine and command line:** put the project under git **(call)**, then format, duplicate finding, zstd, LZMA2, all three modes, safety, and the first benchmark against NanaZip.
-2. **Desktop app:** the five screens, themes, icon, every archive type above, installer with terms, signing step, default app, double-click and right-click menu, and the GitHub release. After this stage zipit can replace your current extractor.
+2. **Desktop app:** the five screens, themes, icon, every archive type above, installer with terms, signing step, default app, double-click and right-click menu, and the GitHub release. After this stage zipit can replace your current extractor. It has five plans: 2a the app, 2b opening every type, 2c creating other types and passwords, 2d changing archives and more types, 2e the GitHub release.
 3. **Special methods:** filters for EXE, audio and textures, then JPEG and zip-style recompression.
-4. **Extras:** self-extracting archives, and the top-level Windows 11 menu once releases are signed.
+4. **Extras:** the top-level Windows 11 menu once releases are signed.
 
 The desktop app comes before the special methods **(call)** so there is a usable app sooner. The format supports adding methods later.
 

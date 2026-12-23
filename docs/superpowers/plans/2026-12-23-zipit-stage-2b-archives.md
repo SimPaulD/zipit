@@ -10,7 +10,7 @@
 
 **Spec:** [docs/superpowers/specs/2026-12-23-zipit-design.md](../specs/2026-12-23-zipit-design.md), sections "Archives it opens", "Safety", "The window" and "Windows integration".
 
-**Before this:** stage 2a, merged into `main`. **After this:** 2c, the GitHub release.
+**Before this:** stage 2a, merged into `main`. **After this:** 2c creates other types and passwords, 2d changes archives and opens more types, 2e is the GitHub release.
 
 ## Decisions in this plan
 
@@ -187,7 +187,7 @@ crates/zipit-app/src/defaults.rs        is zipit registered; opens Windows' page
 **Interfaces:** Consumes `Archive::open_with`, `locked`, `unlock`. Produces `names::has_archive_name(path: &Path) -> bool`; `ExtractOptions::without_top: bool`; `ToPage::Open` gets `lock: Lock` (`none`, `files`, `names`) and `wrong: bool`; the command `go` gets `password: Option<String>`.
 
 - [ ] **Step 1:** Tests for opening: a `.zip` that is really a `.rar` opens; `report.docx`, `game.jar` and `photo.jpg` are packed; a damaged `.zip` says so instead of being packed; a large `.tar.gz` shows "Reading" with a Cancel button that works.
-- [ ] **Step 2:** Tests for the double folder: `MyGame.zip` with only `MyGame/` inside gives `MyGame\data`, not `MyGame\MyGame\data`. With another file beside the folder, with another folder name, and with "Extract here", nothing changes.
+- [ ] **Step 2:** `names::has_archive_name` also knows the short names `.tbz`, `.tbz2`, `.txz`, `.tzst`, `.zipx`, the comic books `.cbz`, `.cbr`, `.cb7`, and numbered parts. Tests for the double folder: `MyGame.zip` with only `MyGame/` inside gives `MyGame\data`, not `MyGame\MyGame\data`. With another file beside the folder, with another folder name, and with "Extract here", nothing changes.
 - [ ] **Step 3:** Tests in `session.rs` and in the real window:
   - a protected archive shows its files and a password field with a name and a "Show" button; Enter extracts
   - a wrong password: the same screen says "That password is wrong", the field is focused and selected, nothing was extracted
@@ -199,16 +199,30 @@ crates/zipit-app/src/defaults.rs        is zipit registered; opens Windows' page
 - [ ] **Step 4:** Run, see them fail, implement, run `cargo test -p zipit-app`. Expected: pass. Look at pictures of the new screens in every theme.
 - [ ] **Step 5:** Commit "open every type in the window".
 
-### Task 9: File types and default app
+### Task 9: Do more with an open archive
+
+Added after approval, on the user's wish for "all the features NanaZip has": what it can do with an open archive.
+
+**Files:** Modify `extract.rs`, `zipit-cli/src/main.rs`, and in the app `session.rs`, `jobs.rs`, `view.rs`, `main.rs`, `start.rs`, `ui/*`.
+
+**Interfaces:** `ExtractOptions::only` becomes `Vec<String>`, where empty means everything. Produces `Job::Test { archive: Arc<Archive> }`, `Job::View { archive: Arc<Archive>, name: String }`, the start option `--test`.
+
+- [ ] **Step 1:** Tests for picking: files and folders are picked with the mouse, with Space and with Ctrl+A. The main button then says "Extract 3 items", and only those are extracted, with their folders. Picked items stay picked while another folder is opened. The command line takes `--only` several times.
+- [ ] **Step 2:** Tests for looking inside: double-clicking a file, or Enter on it, extracts only this file into a folder of its own under the temporary folder and opens it with its usual app. It is read-only there and has the archive's web mark. Programs and scripts (`.exe`, `.bat`, `.ps1` and the others Windows runs) aren't started; the window says "Extract it first to run it". Closing the window deletes what is no longer in use, and the next start deletes the rest.
+- [ ] **Step 3:** Tests for "Test" on the Open screen and `--test`: the Done screen says "Everything in this archive is fine", or lists what isn't. Nothing is written. A protected archive asks for its password first.
+- [ ] **Step 4:** Run, see them fail, implement, run `cargo test --workspace`. Expected: pass. Look at pictures of the screens in every theme.
+- [ ] **Step 5:** Commit "pick, look at and test what is in an archive".
+
+### Task 10: File types and default app
 
 **Files:** Create `crates/zipit-app/src/defaults.rs`. Modify `installer/hooks.nsh`, `settings.rs`, `session.rs`, `main.rs`, `ui/*`, `scripts/check-install.ps1`.
 
 **Interfaces:** Produces `defaults::registered() -> bool`, `defaults::open_windows_settings() -> io::Result<()>`; `Settings` gets `asked: bool`; `ToPage::Start` gets `ask: bool`.
 
-- [ ] **Step 1:** Installer, for each of `zip 7z rar tar gz tgz bz2 xz zst`, all under `HKCU`: a type `zipit.<type>` with the name ("ZIP archive"), icon and open command; an entry in `.<type>\OpenWithProgids`; "Extract here" and "Extract to folder" under `SystemFileAssociations\.<type>`; a line in `Software\zipit\Capabilities\FileAssociations`. The default value of `.<type>` is never written. The uninstaller removes exactly these.
+- [ ] **Step 1:** Installer, for each of `zip 7z rar tar gz tgz bz2 xz zst`, all under `HKCU`: a type `zipit.<type>` with the name ("ZIP archive"), icon and open command; an entry in `.<type>\OpenWithProgids`; "Extract here", "Extract to folder" and "Test" under `SystemFileAssociations\.<type>`; a line in `Software\zipit\Capabilities\FileAssociations`. The default value of `.<type>` is never written. The uninstaller removes exactly these.
 - [ ] **Step 2:** Extend `check-install.ps1`, and see it fail with the installer from 2a:
   - "Open with" offers zipit for each type, and the app that opened it before still does
-  - both menu entries work for a `.zip`, a `.7z` and a `.rar`
+  - the menu entries work for a `.zip`, a `.7z` and a `.rar`
   - updating from 2a adds the types and keeps the theme
   - after uninstalling, everything is as before
 - [ ] **Step 3:** Tests: the Start screen asks "Open .zip, .7z, .rar and other archives with zipit?" with "Choose in Windows" and "No thanks", once, and only if zipit is installed. Either answer is remembered, also after choosing a theme. The settings menu always has "Default app". Both open `ms-settings:defaultapps?registeredAppUser=zipit`, the page [Microsoft documents](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-default-apps-settings) for this, and the screen then says "Pick zipit for each type you want."
@@ -216,7 +230,7 @@ crates/zipit-app/src/defaults.rs        is zipit registered; opens Windows' page
 - [ ] **Step 5:** By hand, with the user's OK: zipit's page in Windows' settings lists the types; after choosing zipit for `.zip`, a double click opens zipit. Choose the old app again afterwards.
 - [ ] **Step 6:** Commit "offer to be the default app".
 
-### Task 10: Speed, notices and final check
+### Task 11: Speed, notices and final check
 
 **Files:** Modify `crates/zipit-bench/src/main.rs`, `about.toml`, the spec. Create `docs/benchmarks/2026-12-stage-2b.md`, `docs/decisions-stage-2b.md`.
 
