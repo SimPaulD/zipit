@@ -1,0 +1,16 @@
+[package]
+name = "zipit-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+tempfile.workspace = true
+walkdir.workspace = true
+zipit-core.workspace = true
+zipit-testkit.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true

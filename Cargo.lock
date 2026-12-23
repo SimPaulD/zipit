@@ -1155,6 +1155,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zipit-bench"
+version = "0.1.0"
+dependencies = [
+ "assert_cmd",
+ "clap",
+ "tempfile",
+ "walkdir",
+ "zipit-core",
+ "zipit-testkit",
+]
+
+[[package]]
 name = "zipit-cli"
 version = "0.1.0"
 dependencies = [
