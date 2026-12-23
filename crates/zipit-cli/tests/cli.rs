@@ -293,3 +293,24 @@ fn what_an_archive_lacks_is_listed() {
         assert!(err.contains("the archive is cut short or damaged"), "{args:?} {err}");
     }
 }
+
+#[test]
+fn a_folder_with_the_archives_name_is_not_doubled() {
+    let dir = tempfile::tempdir().unwrap();
+    game(dir.path());
+    let tar = std::process::Command::new(r"C:\Windows\System32\tar.exe")
+        .args(["-cf", "MyGame.tar", "MyGame"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(tar.success());
+    let game = dir.path().join("MyGame");
+    fs::remove_dir_all(&game).unwrap();
+    let (code, out, err) = zipit(dir.path(), &["extract", "MyGame.tar"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.lines().any(|line| line.ends_with(&format!("to {}", game.display()))), "{out}");
+    assert_eq!(fs::read(game.join("readme.txt")).unwrap(), b"hello");
+    // Into a folder that was named, everything goes as it is.
+    assert_eq!(zipit(dir.path(), &["extract", "MyGame.tar", "-o", r"x\MyGame"]).0, 0);
+    assert!(dir.path().join(r"x\MyGame\MyGame\readme.txt").is_file());
+}

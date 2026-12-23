@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use zipit_core::format::EntryKind;
-use zipit_core::names::{default_archive, default_folder, from_shell};
+use zipit_core::names::{default_archive, default_folder, from_shell, without_double_folder};
 use zipit_core::winfs::read_hidden_line;
 use zipit_core::words::{count, saving, size};
 use zipit_core::{
@@ -215,11 +215,17 @@ fn run_extract(
     existing: Existing,
 ) -> Outcome {
     let archive = open(path, true)?;
-    let dest = match output {
-        Some(folder) => from_shell(folder),
-        None => default_folder(path),
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let (full, dest) = match output {
+        Some(folder) => {
+            let folder = from_shell(folder);
+            (absolute(&folder), folder)
+        }
+        None => {
+            let folder = absolute(&default_folder(path));
+            (folder.clone(), without_double_folder(archive.entries(), folder))
+        }
     };
-    let full = std::path::absolute(&dest).unwrap_or_else(|_| dest.clone());
     match &only {
         None => println!("Extracting {} to {}", contents(&archive), shown(&full)),
         Some(name) => println!("Extracting {name} to {}", shown(&full)),

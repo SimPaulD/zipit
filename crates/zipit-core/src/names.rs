@@ -2,6 +2,44 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::format::{Entry, EntryKind};
+use crate::safe_path::fold_case;
+
+/// The endings of archives zipit opens. Many other files, such as documents, are archives
+/// inside too, but nobody thinks of them that way.
+const ENDINGS: [&str; 18] = [
+    "zipit", "zip", "zipx", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz",
+    "zst", "tzst", "cbz", "cbr", "cb7",
+];
+
+/// Whether a file with this name should be an archive.
+pub fn has_archive_name(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let Some((before, ending)) = name.rsplit_once('.') else { return false };
+    let number = ending.strip_prefix('r').unwrap_or(ending);
+    let is_number = |len| number.len() >= len && number.bytes().all(|b| b.is_ascii_digit());
+    match number.len() == ending.len() {
+        // `a.7z.001`, or `a.001`, which can be anything that was cut into pieces.
+        true if is_number(3) => !before.contains('.') || has_archive_name(Path::new(before)),
+        // `a.r00` belongs to `a.rar`.
+        false if is_number(2) => true,
+        _ => ENDINGS.contains(&ending),
+    }
+}
+
+/// Where to extract to, so that `MyGame.zip` with nothing but the folder `MyGame` in it
+/// doesn't become `MyGame\MyGame`. `dest` is a folder just for this archive.
+pub fn without_double_folder(entries: &[Entry], dest: PathBuf) -> PathBuf {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let (Some(parent), name) = (dest.parent(), fold_case(&name)) else { return dest };
+    let is_inside = |entry: &Entry| match entry.path.split_once('/') {
+        Some((top, _)) => fold_case(top) == name,
+        None => fold_case(&entry.path) == name && matches!(entry.kind, EntryKind::Dir),
+    };
+    let is_double = !entries.is_empty() && entries.iter().all(is_inside);
+    if is_double { parent.to_path_buf() } else { dest }
+}
+
 /// Beside the first item and named after it. A drive has no obvious name, and an archive
 /// can't be packed into itself.
 pub fn default_archive(paths: &[PathBuf]) -> Option<PathBuf> {
@@ -127,6 +165,85 @@ mod tests {
         fs::create_dir(&v1_2).unwrap();
         assert_eq!(another_name(&v1), dir.path().join("My v1.2 (3).zipit"));
         assert_eq!(another_name(&dir.path().join("plain")), dir.path().join("plain (2)"));
+    }
+
+    #[test]
+    fn names_of_archives() {
+        for name in [
+            "a.zipit",
+            "a.ZIP",
+            "a.zipx",
+            "a.7z",
+            "a.rar",
+            "a.tar",
+            "a.tar.gz",
+            "a.tgz",
+            "a.gz",
+            "a.bz2",
+            "a.tbz",
+            "a.tbz2",
+            "a.xz",
+            "a.txz",
+            "a.zst",
+            "a.tzst",
+            "a.cbz",
+            "a.cbr",
+            "a.cb7",
+            "a.part2.rar",
+            "a.r00",
+            "a.R15",
+            "a.7z.001",
+            "a.zip.012",
+            "a.001",
+            "1.2.7z.0001",
+        ] {
+            assert!(has_archive_name(&Path::new(r"D:\x.y").join(name)), "{name}");
+        }
+        for name in [
+            "zip",
+            "a",
+            "report.docx",
+            "game.jar",
+            "photo.jpg",
+            "a.zip.bak",
+            "a.txt.001",
+            "a.12",
+            "a.r1",
+            "a.r",
+            "a.",
+            "a.iso",
+        ] {
+            assert!(!has_archive_name(&Path::new(r"D:\x.zip").join(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_not_doubled() {
+        let entry = |path: &str| Entry {
+            path: path.trim_end_matches('/').into(),
+            kind: match path.ends_with('/') {
+                true => EntryKind::Dir,
+                false => EntryKind::File { size: 0, runs: vec![] },
+            },
+            modified_ns: 0,
+            readonly: false,
+            hidden: false,
+        };
+        for (paths, dest) in [
+            (&["MyGame/", "MyGame/data/a", "MyGame/b"][..], r"D:\"),
+            (&["MyGame/data/a"], r"D:\"),
+            (&["mygame/data/a", "MYGAME/b"], r"D:\"),
+            (&["MyGame/data/a", "readme.txt"], r"D:\MyGame"),
+            (&["MyGame 2/data/a"], r"D:\MyGame"),
+            // This one is a file.
+            (&["MyGame"], r"D:\MyGame"),
+            (&[], r"D:\MyGame"),
+        ] {
+            let entries: Vec<_> = paths.iter().map(|path| entry(path)).collect();
+            let found = without_double_folder(&entries, r"D:\MyGame".into());
+            assert_eq!(found, Path::new(dest), "{paths:?}");
+        }
+        assert_eq!(without_double_folder(&[entry("a/b")], r"D:\".into()), Path::new(r"D:\"));
     }
 
     #[test]
