@@ -33,6 +33,9 @@ tauri-plugin-opener = "2.7"
 tempfile = "3"
 thiserror = "2"
 walkdir = "3"
+# The same versions as Tauri's.
+webview2-com = "0.39"
+windows-core = "0.62"
 windows-sys = "0.101"
 zstd = "0.14"
 

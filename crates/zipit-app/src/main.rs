@@ -2,6 +2,7 @@
 // No console window behind the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browser;
 mod gather;
 mod jobs;
 mod session;
@@ -203,16 +204,6 @@ fn heard(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
-/// zipit promises that it never connects to anything. The browser component would by itself:
-/// it asks Microsoft for settings, tries encrypted DNS and looks for a proxy. The last line
-/// is a second lock, because it leaves no name that could be found. The features that start
-/// with "ms" are the ones Tauri turns off, which it doesn't do if there are other options.
-const OFFLINE: &str = "\
-    --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DnsOverHttpsUpgrade,AsyncDns \
-    --disable-background-networking --disable-component-update --disable-domain-reliability \
-    --disable-sync --no-pings --no-proxy-server \
-    --host-resolver-rules=\"MAP * ~NOTFOUND\"";
-
 fn set_up(
     app: &mut tauri::App,
     start: Start,
@@ -236,7 +227,7 @@ fn set_up(
 
     let config = app.config().app.windows.first().ok_or("no window is configured")?.clone();
     let mut window = WebviewWindowBuilder::from_config(app.handle(), &config)?
-        .additional_browser_args(OFFLINE)
+        .with_environment(browser::offline(&app.path().app_local_data_dir()?)?)
         .initialization_script(format!(
             "window.zipitTheme = {}; window.zipitVersion = {:?};",
             serde_json::to_string(&theme)?,

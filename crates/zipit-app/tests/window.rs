@@ -718,6 +718,22 @@ fn nothing_is_sent_anywhere() {
     assert_eq!(asked, Vec::<String>::new());
 }
 
+/// If the browser component crashes, it would send a report to Microsoft.
+#[test]
+fn crashes_are_not_reported_to_anyone() {
+    let dir = Folder::new();
+    let _app = App::start(dir.path(), &[]);
+    let list = "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | \
+                ForEach-Object CommandLine";
+    let list = Command::new("powershell.exe").args(["-NoProfile", "-Command", list]).output();
+    let list = String::from_utf8_lossy(&list.unwrap().stdout).into_owned();
+    let folder = dir.path().file_name().unwrap().to_str().unwrap();
+    let mine: Vec<_> = list.lines().filter(|line| line.contains(folder)).collect();
+    assert!(!mine.is_empty(), "{list}");
+    let off = |line: &&str| line.contains("--edge-webview-disable-crash-reporting=1");
+    assert!(mine.iter().any(off), "{mine:#?}");
+}
+
 #[test]
 fn everything_fits_with_very_large_text() {
     let dir = Folder::new();
