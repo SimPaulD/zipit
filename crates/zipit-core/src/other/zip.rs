@@ -9,7 +9,7 @@ use zip::{CompressionMethod, ZipArchive};
 use super::parts::Parts;
 use super::{
     DIFFERENT_PASSWORD, LONGEST_PATH, List, NO_DATE, NO_END, NOT_ON_WINDOWS, Opened, Password,
-    Reader, Room, Run, fill, guarded, in_parallel, memory_limit, problem, tidy,
+    Reader, Room, Run, TOO_LONG, fill, guarded, in_parallel, memory_limit, problem, tidy,
 };
 use crate::format::{Entry, EntryKind};
 use crate::{Error, Progress, Result, go_on, winfs};
@@ -59,7 +59,8 @@ pub(crate) fn open(mut parts: Parts, progress: &dyn Progress) -> Result<Opened> 
     let only_empty = locked.first().is_some_and(|&(is_empty, ..)| is_empty);
     let locked = locked.into_iter().filter(|&(is_empty, ..)| is_empty == only_empty);
     let locked = locked.map(|(.., number)| number).take(50).collect();
-    let reader = Box::new(ZipReader { archive, files, locked, encoding: AtomicUsize::new(0) });
+    let encoding = AtomicUsize::new(0);
+    let reader = Box::new(ZipReader { parts, archive, files, locked, encoding });
     Ok(Opened {
         size: None,
         entries: list.entries,
@@ -251,6 +252,7 @@ struct Place {
 }
 
 struct ZipReader {
+    parts: Parts,
     archive: ZipArchive<Parts>,
     /// In the order of the entries.
     files: Vec<Place>,
@@ -297,6 +299,9 @@ impl Reader for ZipReader {
             || self.archive.clone(),
             |archive, place| {
                 let deliver = || {
+                    if password.is_some() && self.is_cut(archive, place) {
+                        return run.fail(&[place.entry], TOO_LONG);
+                    }
                     let _memory = room.take(memory_needed(archive, place.number));
                     match open_file(archive, place.number, password) {
                         Ok(mut file) => run.deliver(&[place.entry], &mut file),
@@ -346,6 +351,25 @@ fn memory_needed(archive: &ZipArchive<Parts>, number: usize) -> u64 {
 }
 
 impl ZipReader {
+    /// Files with AES have no checksum of their content, and the library ignores what
+    /// follows after the size in the list. But that size also stands before the data.
+    fn is_cut(&self, archive: &mut ZipArchive<Parts>, place: &Place) -> bool {
+        /// Set if the sizes were unknown when the data was written.
+        const SIZES_FOLLOW: u8 = 8;
+        /// Stands for a size that is somewhere else.
+        const IS_LARGE: u32 = u32::MAX;
+        let Ok(file) = archive.by_index_data(place.number) else { return false };
+        let mut header = [0; 26];
+        let len = self.parts.read_at(&mut header, place.start).unwrap_or(0);
+        let [.., a, b, c, d] = header;
+        let size = u32::from_le_bytes([a, b, c, d]);
+        file.encrypted()
+            && len == header.len()
+            && header[6] & SIZES_FOLLOW == 0
+            && size != IS_LARGE
+            && u64::from(size) > file.size()
+    }
+
     /// Whether some file can be read with this password. They may have different ones.
     fn opens_any(&self, password: &[u8]) -> Result<bool> {
         let mut archive = self.archive.clone();

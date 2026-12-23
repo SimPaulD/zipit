@@ -15,17 +15,19 @@ use std::thread;
 use std::time::Duration;
 
 use rars::extract_engine::{VolumeSet, walk_selected_volumes};
+use rars::filename::decoded_name;
 use rars::password_check::{PasswordVerdict, fits_any_member};
 use rars::read_session::ReadSession;
 use rars::{
     Archive, ArchiveFamily, ArchiveMember, ArchiveMemberDetail, ArchiveReadOptions, ArchiveReader,
-    AttrSource, Error as RarError, ErrorKind, ExtractionErrorAction, ReadCancellation, volume_name,
+    AttrSource, Error as RarError, ErrorKind, ExtractionErrorAction, ReadCancellation,
+    TruncatedBlock, volume_name,
 };
 
 use super::parts::Parts;
 use super::{
     CUT, DIFFERENT_PASSWORD, LONGEST_PATH, List, NO_DATE, NO_ORIGINAL, NOT_READABLE_YET, Opened,
-    PIECE, Password, Reader, Run, TOO_BIG, guarded, in_parallel, memory_limit, tidy,
+    PIECE, Password, Reader, Run, TOO_BIG, TOO_SHORT, guarded, in_parallel, memory_limit, tidy,
 };
 use crate::format::{Entry, EntryKind};
 use crate::{Error, Progress, Result, go_on};
@@ -113,7 +115,14 @@ pub(crate) fn open(
         }
     }
     list.find_link_types();
-    if volumes.iter().any(|volume| volume.truncation().is_some()) {
+    for cut in volumes.iter().filter_map(Archive::truncation).filter(|cut| !cut.members_complete) {
+        if let TruncatedBlock::Member(name) = &cut.block
+            && let Ok(name) = decoded_name(name, str::from_utf8(name).is_ok(), encoding)
+            && !name.is_empty()
+        {
+            let name = String::from_utf8_lossy(&name).replace('\\', "/");
+            list.leave_out(&tidy(&name), TOO_SHORT)?;
+        }
         list.leave_out(parts.name(), CUT)?;
     }
     let needs_password = |&(member, _): &(usize, usize)| members[member].meta.is_encrypted;

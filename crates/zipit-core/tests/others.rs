@@ -1056,6 +1056,22 @@ fn make_samples() {
     nanazip("tar", "notes.txt.zst", "a -tzstd OUT notes.txt");
 }
 
+/// With AES there is no checksum of the content. The library stops where the size says.
+#[test]
+fn a_size_that_is_too_small_does_not_cut_a_locked_file() {
+    let mut bytes = fs::read(fixtures("zip").join("nanazip-password-aes.zip")).unwrap();
+    let in_list = bytes.windows(9).rposition(|name| name == b"notes.txt").unwrap() - 46;
+    assert_eq!(bytes[in_list..in_list + 4], *b"PK\x01\x02");
+    bytes[in_list + 24] = 0;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.zip"), bytes).unwrap();
+    let archive = open_with(&dir.path().join("a.zip"), "correct horse").unwrap();
+    let report = extract(&archive, &dir.path().join("out"), &Default::default(), &()).unwrap();
+    assert_eq!((report.files, report.skipped.len()), (4, 1), "{:?}", report.skipped);
+    assert_eq!(report.skipped[0].path, Path::new("notes.txt"));
+    assert_eq!(report.skipped[0].reason, "it has more data than its size says");
+}
+
 /// Some programs mark headers in a way of their own, but store long names like `tar`.
 #[test]
 fn long_names_after_every_kind_of_mark() {
