@@ -759,6 +759,33 @@ fn themes_are_chosen_and_remembered() {
 }
 
 #[test]
+fn the_logo_is_in_the_corner() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[]);
+    let logo = "document.querySelector('.bar .logo')";
+    let at = |side: &str| app.eval(&format!("{logo}?.getBoundingClientRect().{side}"));
+    let sides = ["left", "top", "width", "height"].map(|side| at(side).as_f64());
+    assert_eq!(sides, [16.0, 10.0, 20.0, 20.0].map(Some));
+    assert_eq!(app.string(&format!("{logo}.getAttribute('role') + {logo}.ariaLabel")), "imgzipit");
+    let name = "document.querySelector('.bar').cloneNode(true)";
+    let words = format!(
+        "(() => {{ const bar = {name}; bar.querySelector('#themes').remove(); return bar.textContent.trim(); }})()"
+    );
+    assert_eq!(app.string(&words), "");
+    // The same drawing as the icon in the taskbar.
+    let icon = include_str!("../../../assets/icon/app.svg");
+    for part in ["path", "rect"] {
+        let html = app.string(&format!("{logo}.querySelector('{part}').outerHTML"));
+        for value in html.split('"').skip(1).step_by(2) {
+            assert!(icon.contains(&format!("\"{value}\"")), "{value} of {html}");
+        }
+    }
+    // The window can still be moved there.
+    let hit = "document.elementFromPoint(26, 20).hasAttribute('data-tauri-drag-region')";
+    assert_eq!(app.eval(hit), true);
+}
+
+#[test]
 fn about_shows_the_version_and_the_licences() {
     let dir = Folder::new();
     let app = App::start(dir.path(), &[]);
