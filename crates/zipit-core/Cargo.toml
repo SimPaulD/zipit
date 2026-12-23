@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 blake3.workspace = true
 lzma-rust2.workspace = true
+postcard.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
 zstd.workspace = true

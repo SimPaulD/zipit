@@ -1,5 +1,5 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -32,5 +32,22 @@ pub enum Error {
 impl Error {
     pub(crate) fn damaged(what: impl Into<String>) -> Self {
         Error::Damaged(what.into())
+    }
+
+    /// Adds the file's path to an I/O error that was raised without one.
+    pub(crate) fn at(self, at: &Path) -> Self {
+        match self {
+            Error::Io { path, source } if path.as_os_str().is_empty() => {
+                Error::Io { path: at.to_path_buf(), source }
+            }
+            other => other,
+        }
+    }
+}
+
+/// For readers that don't know their file's path; see [`Error::at`].
+impl From<io::Error> for Error {
+    fn from(source: io::Error) -> Self {
+        Error::Io { path: PathBuf::new(), source }
     }
 }

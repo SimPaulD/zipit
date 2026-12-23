@@ -1,6 +1,7 @@
 //! The zipit engine: packs folders into `.zipit` archives and extracts them.
 
 pub mod codec;
+pub mod format;
 mod error;
 pub mod winfs;
 
