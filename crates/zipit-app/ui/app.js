@@ -60,6 +60,9 @@ function show(message) {
 }
 
 const fill = {
+  start({ ask }) {
+    $("ask").hidden = !ask;
+  },
   open({ lock, wrong, action, fresh }) {
     const secret = lock === "names";
     $("secret").hidden = lock === "none";
@@ -257,7 +260,7 @@ password.addEventListener("keydown", (event) => {
 function menu(open) {
   $("themes").hidden = !open;
   $("settings").setAttribute("aria-expanded", open);
-  $("theme-problem").textContent = "";
+  $("menu-note").textContent = "";
   if (!open) return;
   for (const button of all("[data-pick]")) {
     button.setAttribute("aria-pressed", button.dataset.pick === theme);
@@ -272,8 +275,20 @@ function pickTheme(name) {
   $("settings").focus();
   invoke("set_theme", { theme: name }).catch((problem) => {
     menu(true);
-    $("theme-problem").textContent = String(problem);
+    $("menu-note").textContent = String(problem);
   });
+}
+
+// The default app: only Windows' own settings can change it.
+async function defaultApp(choose, note) {
+  // Whatever the answer is, the question isn't asked again.
+  $("ask-text").textContent = "";
+  if ($("ask").contains(document.activeElement)) document.querySelector(".drop").focus();
+  for (const button of all("#ask button")) button.hidden = true;
+  let text = choose ? "Pick zipit for each type you want." : "";
+  await invoke("default_app", { choose }).catch((problem) => (text = String(problem)));
+  note.textContent = text;
+  $("ask").hidden = $("ask-text").textContent === "";
 }
 
 // About
@@ -316,6 +331,9 @@ document.addEventListener("click", ({ target }) => {
   else if (button === $("go-on")) $("stop").close();
   else if (button === $("about-zipit")) about();
   else if (button === $("about-close")) $("about").close();
+  else if (button === $("default-app")) defaultApp(true, $("menu-note"));
+  else if (button === $("choose-default")) defaultApp(true, $("ask-text"));
+  else if (button === $("no-default")) defaultApp(false, $("ask-text"));
   else if (file) showFile(file);
   else if (newTheme) pickTheme(newTheme);
   else if (picked) {

@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browser;
+mod defaults;
 mod gather;
 mod jobs;
 mod looks;
@@ -172,9 +173,17 @@ fn show_file(app: tauri::AppHandle, file: Installed) -> Result<(), String> {
 #[tauri::command]
 fn set_theme(app: State<App>, window: WebviewWindow, theme: Theme) -> Result<(), String> {
     use_background(&window, theme);
-    Settings { theme }
-        .save(&app.settings_folder)
+    Settings::change(&app.settings_folder, |settings| settings.theme = theme)
         .map_err(|e| format!("The theme couldn't be saved: {}", words::plain(&e.to_string())))
+}
+
+/// The user wants to choose zipit as the default app, or doesn't want to be asked again.
+#[tauri::command]
+fn default_app(app: State<App>, choose: bool) -> Result<(), String> {
+    app.session.asked();
+    // If this can't be saved, the question comes once more. That is no reason to stop here.
+    let _ = Settings::change(&app.settings_folder, |settings| settings.asked = true);
+    if choose { open_in_windows(defaults::PAGE) } else { Ok(()) }
 }
 
 #[tauri::command]
@@ -234,7 +243,11 @@ fn set_up(
         Some(folder) => folder,
         None => app.path().data_dir()?.join("zipit"),
     };
-    let theme = Settings::load(&settings_folder).theme;
+    let Settings { theme, asked } = Settings::load(&settings_folder);
+    let installed = match test_settings() {
+        Some(folder) => folder.join("installed").exists(),
+        None => defaults::registered(),
+    };
     let page = Page::default();
     let to_page = page.clone();
     let send = move |message| {
@@ -244,7 +257,8 @@ fn set_up(
         }
     };
     let looks = test_settings().unwrap_or_else(std::env::temp_dir).join("zipit-looks");
-    let session = Session::new(send, show_in_its_app, Looks::new(looks.clone()));
+    let session =
+        Session::new(send, show_in_its_app, Looks::new(looks.clone()), installed && !asked);
     std::thread::spawn(move || looks::clean_old(&looks));
     let start = Mutex::new(Some((start, gathering)));
     app.manage(App { session, page, start, settings_folder });
@@ -269,11 +283,15 @@ fn set_up(
 
 /// Opens a file from an archive in the app it belongs to.
 fn show_in_its_app(path: &Path) -> Result<(), String> {
+    open_in_windows(&path.display().to_string())
+}
+
+/// Opens a file or an address like the Run window does. Tests only note it.
+fn open_in_windows(what: &str) -> Result<(), String> {
     if let Some(folder) = test_settings() {
-        return std::fs::write(folder.join("shown"), path.display().to_string())
-            .map_err(|e| e.to_string());
+        return std::fs::write(folder.join("shown"), what).map_err(|e| e.to_string());
     }
-    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| e.to_string())
+    tauri_plugin_opener::open_path(what, None::<&str>).map_err(|e| e.to_string())
 }
 
 /// Tests must not change the user's settings or cover their screen.
@@ -313,6 +331,7 @@ fn main() {
             home,
             show_result,
             set_theme,
+            default_app,
             show_file,
             minimize,
             close,

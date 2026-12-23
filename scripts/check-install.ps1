@@ -1,6 +1,8 @@
 # Installs zipit, uses it like Explorer does, uninstalls it, and compares what is left.
 # Shows windows for about a minute. Run it in a normal PowerShell window.
 param([Parameter(Mandatory)][string]$Setup, [string]$Log = "$env:TEMP\zipit-check.txt",
+    # An older installer, to check an update from that version.
+    [string]$Old,
     # Only clicks through the installer.
     [switch]$OnlyPages)
 
@@ -10,8 +12,39 @@ Add-Type -Namespace Zipit -Name Native -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr canvas, uint flags);
 [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, System.Text.StringBuilder l);
+
+[DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] static extern int AssocQueryString(uint flags, int what, string type, string extra, System.Text.StringBuilder text, ref uint length);
+// What a double click does: the command, the program, its name, and the entry it comes from.
+public static string Default(string type) {
+    var all = new System.Collections.Generic.List<string>();
+    foreach (int what in new[] { 1, 2, 4, 20 }) {
+        uint length = 2000;
+        var text = new System.Text.StringBuilder(2000);
+        int result = AssocQueryString(0, what, type, null, text, ref length);
+        all.Add(result == 0 ? text.ToString() : result.ToString("x"));
+    }
+    return string.Join(" | ", all.ToArray());
+}
+
+[ComImport, Guid("973810ae-9599-4b88-9e4d-6ee98c9552da"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IEnumAssocHandlers { [PreserveSig] int Next(uint wanted, out IAssocHandler handler, out uint got); }
+[ComImport, Guid("F04061AC-1659-4a3f-A954-775AA57FC083"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAssocHandler { [PreserveSig] int GetName([MarshalAs(UnmanagedType.LPWStr)] out string name); }
+[DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SHAssocEnumHandlers(string type, int filter, out IEnumAssocHandlers all);
+// The programs that "Open with" offers.
+public static string[] OpenWith(string type) {
+    var names = new System.Collections.Generic.List<string>();
+    IEnumAssocHandlers all; IAssocHandler one; uint got; string name;
+    if (SHAssocEnumHandlers(type, 0, out all) == 0) {
+        while (all.Next(1, out one, out got) == 0 && got == 1) { if (one.GetName(out name) == 0) names.Add(name); }
+    }
+    return names.ToArray();
+}
 '@
 $Setup = (Resolve-Path $Setup).Path
+if ($Old) { $Old = (Resolve-Path $Old).Path }
+# What zipit can open besides its own files.
+$types = 'zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst'
 $app = "$env:LOCALAPPDATA\zipit"
 $settings = "$env:APPDATA\zipit"
 $work = Join-Path $env:TEMP ("zipit check " + [guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -58,12 +91,9 @@ function Get-State {
             ForEach-Object { "file $($_.FullName)" }
     }
 }
-function Get-Handlers {
-    foreach ($type in 'zip', '7z', 'rar') {
-        $choice = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.$type\UserChoice"
-        "$type $((Get-ItemProperty $choice -ErrorAction SilentlyContinue).ProgId) $(cmd /c "assoc .$type 2>nul")"
-    }
-}
+function Get-Handlers { foreach ($type in $types) { "$type $([Zipit.Native]::Default(".$type"))" } }
+# The types that "Open with" doesn't offer zipit for.
+function Get-NotOffered { $types | Where-Object { [Zipit.Native]::OpenWith(".$_") -notcontains "$app\zipit-app.exe" } }
 
 function Get-Windows { @(Get-Process zipit-app -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }) }
 # All texts and buttons of a window.
@@ -133,13 +163,33 @@ try {
     }
     $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\zipit.lnk"
     Test-That 'Start menu entry' (Test-Path $link)
-    Test-That 'other archive types keep their app' (-not (Compare-Object $handlers @(Get-Handlers)))
+    $changed = @(Compare-Object $handlers @(Get-Handlers) | ForEach-Object InputObject)
+    Test-That 'other archive types keep their app' ($changed.Count -eq 0) ($changed -join "`n        ")
+    $not = @(Get-NotOffered)
+    Test-That '"Open with" offers zipit for all of them' ($not.Count -eq 0) "$not"
+    $not = @($types | Where-Object {
+        $key = Get-Item "HKCU:\Software\Classes\zipit.$_\shell\open\command" -ErrorAction SilentlyContinue
+        -not $key -or $key.GetValue('') -ne "`"$app\zipit-app.exe`" `"%1`""
+    })
+    Test-That 'and they would be opened' ($not.Count -eq 0) "$not"
     $changes = Compare-Object $before @(Get-State) | Where-Object SideIndicator -eq '=>'
     Write-Line "installed, new lines:"
     $changes | ForEach-Object { Write-Line "        $($_.InputObject)" }
 
     Start-Process $link
-    Test-That 'starts from the Start menu' (Wait-Window 'Drop files or a folder*')
+    $window = Wait-Window 'Drop files or a folder*'
+    Test-That 'starts from the Start menu' $window
+    $question = 'Open .zip, .7z, .rar*'
+    Test-That 'it asks about other archives' (Find-Part $window $question)
+    $button = Find-Part $window 'No thanks'
+    if ($button) {
+        Invoke-Part $button
+        [void](Wait-For 'the question to go' { -not (Find-Part $window $question) })
+        Close-Windows
+        Start-Process $link
+        $window = Wait-Window 'Drop files or a folder*'
+        Test-That 'but only once' ($window -and -not (Find-Part $window $question))
+    }
     Close-Windows
 
     New-Item -ItemType Directory "$work\My Game" | Out-Null
@@ -171,6 +221,34 @@ try {
     Invoke-Menu $work '*.zipit' 'zipit.here'
     Test-That 'Extract here works' (Wait-For 'the file' { Get-ChildItem $work -Recurse -Filter a.txt })
     Close-Windows
+
+    $kinds = "$work\kinds"
+    New-Item -ItemType Directory $kinds | Out-Null
+    Set-Content "$work\a.txt" 'hello'
+    # Windows' own tar.exe makes these two. Nothing here can make the third: it is one small file.
+    foreach ($kind in 'zip', '7z') { & "$env:SystemRoot\System32\tar.exe" -a -c -f "$kinds\one.$kind" -C $work a.txt }
+    [IO.File]::WriteAllBytes("$kinds\one.rar", [Convert]::FromBase64String(
+        'UmFyIRoHAQDFGjMyAwEAAJKBXRASAgIFBAUghqYQNgAABWEudHh0aGVsbG8Zsjo1AwUAAA=='))
+    Remove-Item "$work\a.txt"
+    foreach ($kind in 'zip', '7z', 'rar', 'zipit') {
+        if ($kind -eq 'zipit') { Copy-Item "$work\My Game.zipit" "$kinds\one.zipit" }
+        $menu = Get-Menu "$kinds\one.$kind"
+        $missing = @('Extract here', 'Extract to folder', 'Test' | Where-Object { $menu -notcontains $_ })
+        Test-That ".$kind has the menu entries" ($missing.Count -eq 0) "missing: $missing"
+        if ($missing) { continue }
+        foreach ($entry in 'zipit.folder', 'zipit.here') {
+            Invoke-Menu $kinds "*.$kind" $entry
+            $found = Wait-For 'the file' { Get-ChildItem $kinds -Recurse -Filter a.txt }
+            $where = $(if ($found) { $found.FullName.Substring($kinds.Length) })
+            $right = $(if ($entry -eq 'zipit.folder') { $where -like '\one\*' } else { $where -notlike '\one\*' })
+            Test-That "$entry works for .$kind" ($where -and $right) $where
+            Close-Windows
+            Get-ChildItem $kinds | Where-Object { $_.Name -notlike 'one.*' } | Remove-Item -Recurse
+        }
+        Invoke-Menu $kinds "*.$kind" 'zipit.test'
+        Test-That "zipit.test works for .$kind" (Wait-Window 'Everything in this archive is fine')
+        Close-Windows
+    }
 
     New-Item -ItemType Directory "$work\archives" | Out-Null
     1..5 | ForEach-Object { Copy-Item "$work\My Game.zipit" "$work\archives\$_.zipit" }
@@ -228,6 +306,19 @@ try {
     $left = @(Compare-Object $before @(Get-State))
     Test-That 'or nothing, if the box is ticked' ($left.Count -eq 0)
     $left | ForEach-Object { Write-Line "        $($_.SideIndicator) $($_.InputObject)" }
+
+    if ($Old) {
+        Start-Process $Old '/S' -Wait
+        New-Item -ItemType Directory $settings -Force | Out-Null
+        Set-Content "$settings\settings.json" '{"theme":"pine"}' -Encoding ascii
+        Start-Process $Setup '/S' -Wait
+        $not = @(Get-NotOffered)
+        Test-That 'updating an older zipit adds the other types' ($not.Count -eq 0) "$not"
+        Test-That 'and keeps the theme' ((Get-Content "$settings\settings.json" -Raw) -match 'pine')
+        Uninstall-App '/S /DELETEAPPDATA'
+        $left = @(Compare-Object $before @(Get-State) | ForEach-Object InputObject)
+        Test-That 'and nothing is left of either' ($left.Count -eq 0) ($left -join "`n        ")
+    }
 
     # Another app that opened .zipit files before gets them back, also after an update.
     if (-not (Test-Path 'HKCU:\Software\Classes\.zipit')) {

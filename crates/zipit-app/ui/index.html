@@ -13,15 +13,16 @@
 <header class="bar" data-tauri-drag-region>
   <span class="logo" role="img" aria-label="zipit"><svg viewBox="0 0 256 256"><rect width="256" height="256" rx="58" fill="#2f5bea"/><path d="M66 62H190V96L118 160H190V194H66V160L138 96H66Z" fill="#fff"/></svg>ipit</span>
   <button id="settings" aria-label="Settings" aria-expanded="false" aria-controls="themes"><svg viewBox="0 0 14 14" aria-hidden="true"><path d="M1 4h6M11 4h2M1 10h2M7 10h6"/><circle cx="9" cy="4" r="1.8"/><circle cx="5" cy="10" r="1.8"/></svg></button>
-  <div class="themes" id="themes" role="group" aria-label="Theme and about" hidden>
+  <div class="themes" id="themes" role="group" aria-label="Settings" hidden>
     <button data-pick="system"><i></i>Match Windows</button>
     <button data-pick="light"><i></i>Light</button>
     <button data-pick="dark"><i></i>Dark</button>
     <button data-pick="midnight"><i></i>Midnight</button>
     <button data-pick="sand"><i></i>Sand</button>
     <button data-pick="pine"><i></i>Pine</button>
-    <p class="muted" id="theme-problem" role="status"></p>
-    <button class="about" id="about-zipit">About zipit</button>
+    <p class="muted" id="menu-note" role="status"></p>
+    <button class="more" id="default-app">Default app</button>
+    <button class="more" id="about-zipit">About zipit</button>
   </div>
   <button data-call="minimize" aria-label="Minimize"><svg viewBox="0 0 14 14" aria-hidden="true"><path d="M2 7h10"/></svg></button>
   <button data-call="close" aria-label="Close"><svg viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 2.5l9 9M11.5 2.5l-9 9"/></svg></button>
@@ -30,6 +31,11 @@
 <section class="screen" id="start" hidden>
   <button class="drop" data-call="browse_files"><span class="h1">Drop files or a folder</span><span class="muted">Drop an archive to open it, or click to browse</span></button>
   <button class="quiet below" data-call="browse_folder">Choose a folder</button>
+  <div class="ask" id="ask" role="group" aria-labelledby="ask-text" hidden>
+    <p id="ask-text" role="status">Open .zip, .7z, .rar and other archives with zipit?</p>
+    <button class="quiet" id="no-default">No thanks</button>
+    <button class="link" id="choose-default">Choose in Windows</button>
+  </div>
 </section>
 
 <section class="screen" id="reading" hidden>

@@ -914,6 +914,64 @@ fn themes_are_chosen_and_remembered() {
     assert_eq!(app.string(colour), "rgb(18, 32, 27)");
 }
 
+/// Windows' settings aren't opened in tests, only noted.
+#[test]
+fn being_the_default_app_is_offered_once() {
+    let page = "ms-settings:defaultapps?registeredAppUser=zipit";
+    let question = "Open .zip, .7z, .rar and other archives with zipit?";
+    for (answer, said) in
+        [("#choose-default", "Pick zipit for each type you want."), ("#no-default", "")]
+    {
+        let dir = Folder::new();
+        let shown = dir.path().join("settings/shown");
+        {
+            // Not before it is installed.
+            let app = App::start(dir.path(), &[]);
+            app.screen("start");
+            assert!(!app.seen().contains(question), "{}", app.seen());
+        }
+        dir.write("settings/installed", b"");
+        {
+            let app = App::start(dir.path(), &[]);
+            app.screen("start");
+            assert!(app.seen().contains(question), "{}", app.seen());
+            app.click(answer);
+            app.wait(&format!(
+                "!document.querySelector('#start').innerText.includes('{question}')"
+            ));
+            app.wait(&format!("document.querySelector('#ask-text').textContent === '{said}'"));
+            // The keyboard goes on from there.
+            app.wait("document.activeElement.matches('.drop')");
+            assert_eq!(
+                app.eval("document.querySelector('#choose-default')?.offsetParent"),
+                Value::Null
+            );
+            until("the settings", || {
+                let text = fs::read_to_string(dir.path().join("settings/settings.json")).ok()?;
+                text.contains("true").then_some(())
+            });
+            let opened = fs::read_to_string(&shown).unwrap_or_default();
+            assert_eq!(opened, if said.is_empty() { "" } else { page });
+            // Choosing a theme doesn't forget it.
+            app.click("#settings");
+            app.click("[data-pick=pine]");
+            until("the theme", || {
+                let text = fs::read_to_string(dir.path().join("settings/settings.json")).ok()?;
+                text.contains("pine").then_some(())
+            });
+        }
+        let _ = fs::remove_file(&shown);
+        let app = App::start(dir.path(), &[]);
+        app.screen("start");
+        assert!(!app.seen().contains(question), "{}", app.seen());
+        // It stays in the menu.
+        app.click("#settings");
+        app.click("#default-app");
+        until("Windows' settings", || (fs::read_to_string(&shown).ok()? == page).then_some(()));
+        app.wait("document.querySelector('#menu-note').innerText === 'Pick zipit for each type you want.'");
+    }
+}
+
 #[test]
 fn the_name_in_the_corner_starts_with_the_logo() {
     let dir = Folder::new();
@@ -1089,7 +1147,8 @@ fn pictures() {
         ("password", r"hear({ is: 'open', title: 'MyGame.7z', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', action: 'Extract all', lock: 'files', wrong: false })"),
         ("wrong", r"hear({ is: 'open', title: 'MyGame.7z', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', action: 'Extract all', lock: 'files', wrong: true })"),
         ("hidden", "hear({ is: 'open', title: 'MyGame.7z', about: 'Enter its password to see what is inside.', dest: '', action: 'Open', lock: 'names', wrong: false })"),
-        ("start", "hear({ is: 'start' })"),
+        ("start", "hear({ is: 'start', ask: false })"),
+        ("ask", "hear({ is: 'start', ask: true })"),
         ("pack", r"hear({ is: 'pack', title: 'MyGame', about: '48.2 GB in 12,418 files', note: '', dest: 'D:\\Archives\\MyGame.zipit' })"),
         ("working", "hear({ is: 'working', title: 'Packing MyGame', packing: true });
                      hear({ is: 'progress', read: 58, packed: 38, left: 'About 5 min left', soFar: '28.0 GB packed into 18.5 GB' })"),
@@ -1105,8 +1164,8 @@ fn pictures() {
                         note: 'Not every kind of damage can be seen, because .tar and some .zst files have no checksums.',
                         problems: [['data/levels/1.dat', 'it is damaged'], ['data/sound.ogg', 'part of its data is missing']] })"),
         ("failed", r"hear({ is: 'failed', title: 'There isn\'t enough space', detail: '48.2 GB needed, 12.0 GB free.' })"),
-        ("settings", "hear({ is: 'start' }); menu(true)"),
-        ("about", "hear({ is: 'start' }); about()"),
+        ("settings", "hear({ is: 'start', ask: false }); menu(true)"),
+        ("about", "hear({ is: 'start', ask: false }); about()"),
         ("stop", "$('about').close(); hear({ is: 'working', title: 'Packing MyGame', packing: true }); hear({ is: 'askToStop', title: 'Stop packing?' })"),
     ];
     for (name, script) in screens {

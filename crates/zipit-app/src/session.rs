@@ -23,7 +23,10 @@ use crate::words::{Message, cant_be_opened, explain, left, plain};
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "is", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ToPage {
-    Start,
+    Start {
+        /// Whether to ask if zipit should open archives by default.
+        ask: bool,
+    },
     Reading {
         title: String,
     },
@@ -170,6 +173,8 @@ struct State {
     /// What zipit was started for, until that begins.
     then: Option<Task>,
     looks: Looks,
+    /// Whether the Start screen should ask about the default app.
+    ask: bool,
     /// Stops the thread that reads names and sizes now.
     reading: Option<Arc<AtomicBool>>,
     asking: bool,
@@ -219,6 +224,7 @@ impl Session {
         send: impl Fn(ToPage) + Send + Sync + 'static,
         show_file: impl Fn(&Path) -> Result<(), String> + Send + Sync + 'static,
         looks: Looks,
+        ask: bool,
     ) -> Self {
         let state = State {
             view: Screen::Start,
@@ -226,6 +232,7 @@ impl Session {
             task: Task::default(),
             then: None,
             looks,
+            ask,
             reading: None,
             asking: false,
             several: None,
@@ -472,7 +479,7 @@ impl Session {
 
     fn show_as(&self, state: &State, fresh: bool, wrong: bool) {
         self.send(match &state.view {
-            Screen::Start => ToPage::Start,
+            Screen::Start => ToPage::Start { ask: state.ask },
             Screen::Pack(view) => ToPage::Pack {
                 title: view.title.clone(),
                 about: format!("{} in {}", size(view.bytes), count(view.files, "file")),
@@ -749,6 +756,11 @@ impl Session {
         }
     }
 
+    /// The question about the default app is answered.
+    pub fn asked(&self) {
+        self.state().ask = false;
+    }
+
     /// The result of the last job.
     pub fn result(&self) -> Option<PathBuf> {
         self.state().result.clone()
@@ -966,7 +978,7 @@ mod tests {
                 let is_known = path.extension().is_some_and(|ending| ending != "unknown");
                 is_known.then_some(()).ok_or("no app (os error 1155)".to_owned())
             };
-            let session = Session::new(send, show, Looks::new(looks.path().into()));
+            let session = Session::new(send, show, Looks::new(looks.path().into()), false);
             Self { session, told, shown, dir: tempfile::tempdir().unwrap(), looks }
         }
 
@@ -1071,7 +1083,7 @@ mod tests {
         assert_eq!(left_out, []);
         assert_eq!(page.session.result(), Some(page.path("My Game.zipit")));
         page.session.home();
-        assert_eq!(page.next(), ToPage::Start);
+        assert_eq!(page.next(), ToPage::Start { ask: false });
     }
 
     #[test]
@@ -1269,7 +1281,7 @@ mod tests {
         assert!(matches!(page.next(), ToPage::Reading { .. }));
         assert!(matches!(page.next(), ToPage::Pack { .. }));
         page.session.begin(Start::Empty);
-        assert_eq!(page.next(), ToPage::Start);
+        assert_eq!(page.next(), ToPage::Start { ask: false });
     }
 
     #[test]
@@ -1298,7 +1310,7 @@ mod tests {
         assert_eq!(fs::read(page.path("3/a")).unwrap(), b"12");
         assert!(page.session.may_close());
         page.session.home();
-        assert_eq!(page.next(), ToPage::Start);
+        assert_eq!(page.next(), ToPage::Start { ask: false });
     }
 
     #[test]
@@ -1314,7 +1326,7 @@ mod tests {
             assert!(detail.contains(name), "{detail}");
         }
         page.session.back();
-        assert_eq!(page.next(), ToPage::Start);
+        assert_eq!(page.next(), ToPage::Start { ask: false });
     }
 
     /// Both contain a file with the same name.
@@ -1348,7 +1360,7 @@ mod tests {
         let ToPage::Failed { title, detail } = page.next() else { panic!() };
         assert_eq!((&*title, &*detail), ("Stopped", "1 of 2 archives was extracted completely."));
         page.session.back();
-        assert_eq!(page.next(), ToPage::Start);
+        assert_eq!(page.next(), ToPage::Start { ask: false });
 
         fs::remove_file(page.path("a")).unwrap();
         begin();
@@ -1397,7 +1409,7 @@ mod tests {
             assert_eq!(page.next(), ToPage::Reading { title: String::new() });
             if cancel {
                 page.session.back();
-                assert_eq!(page.next(), ToPage::Start);
+                assert_eq!(page.next(), ToPage::Start { ask: false });
             }
             tx.send(Start::Pack(paths.clone())).unwrap();
             if cancel {
@@ -1416,7 +1428,7 @@ mod tests {
         let ToPage::Failed { title, .. } = page.open(&["bad.zipit"]) else { panic!() };
         assert_eq!(title, "This isn't an archive zipit can open");
         page.session.back();
-        assert_eq!(page.next(), ToPage::Start);
+        assert_eq!(page.next(), ToPage::Start { ask: false });
         page.write("a.txt", b"x");
         page.open(&["a.txt"]);
         page.session.set_dest(page.path("missing folder/a.zipit"));
@@ -1465,7 +1477,7 @@ mod tests {
         assert_eq!(page.next(), ToPage::Reading { title: "many".into() });
         assert!(page.session.may_close());
         page.session.back();
-        assert_eq!(page.next(), ToPage::Start);
+        assert_eq!(page.next(), ToPage::Start { ask: false });
         // Whatever the stopped reading finds is no longer shown.
         assert!(page.told.recv_timeout(Duration::from_millis(500)).is_err());
         assert!(matches!(page.open(&["many/1"]), ToPage::Pack { .. }));
@@ -1840,6 +1852,21 @@ mod tests {
         let ToPage::Tested { title, .. } = begin(&[&bad, &bad]) else { panic!() };
         assert_eq!(title, "2 archives have a problem");
         page.session.back();
-        assert_eq!(page.next(), ToPage::Start);
+        assert_eq!(page.next(), ToPage::Start { ask: false });
+    }
+
+    #[test]
+    fn the_start_screen_asks_until_there_is_an_answer() {
+        let (tx, told) = channel();
+        let looks = Looks::new(PathBuf::new());
+        let session =
+            Session::new(move |message| tx.send(message).unwrap(), |_| Ok(()), looks, true);
+        session.begin(Start::Empty);
+        assert_eq!(told.recv(), Ok(ToPage::Start { ask: true }));
+        session.home();
+        assert_eq!(told.recv(), Ok(ToPage::Start { ask: true }));
+        session.asked();
+        session.home();
+        assert_eq!(told.recv(), Ok(ToPage::Start { ask: false }));
     }
 }

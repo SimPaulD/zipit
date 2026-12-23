@@ -48,6 +48,8 @@ fn colour(theme: &str, name: &str) -> Option<[u8; 3]> {
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
+    /// Whether the user has answered if zipit should open archives by default.
+    pub asked: bool,
 }
 
 impl Settings {
@@ -57,7 +59,14 @@ impl Settings {
         serde_json::from_slice(&text).unwrap_or_default()
     }
 
-    pub fn save(&self, folder: &Path) -> io::Result<()> {
+    /// Reads them again first, because another window may have changed something.
+    pub fn change(folder: &Path, change: impl FnOnce(&mut Self)) -> io::Result<()> {
+        let mut settings = Self::load(folder);
+        change(&mut settings);
+        settings.save(folder)
+    }
+
+    fn save(&self, folder: &Path) -> io::Result<()> {
         fs::create_dir_all(folder)?;
         // Written completely first, so that a crash can't damage the old settings.
         let new = folder.join(format!("{FILE}.new"));
@@ -117,11 +126,20 @@ mod tests {
         for theme in
             [Theme::Light, Theme::Dark, Theme::Midnight, Theme::Sand, Theme::Pine, Theme::System]
         {
-            Settings { theme }.save(&folder).unwrap();
-            assert_eq!(Settings::load(&folder), Settings { theme });
+            let settings = Settings { theme, asked: theme == Theme::Dark };
+            settings.save(&folder).unwrap();
+            assert_eq!(Settings::load(&folder), settings);
         }
         // No temporary file is left.
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn changing_one_thing_keeps_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        Settings::change(dir.path(), |settings| settings.theme = Theme::Sand).unwrap();
+        Settings::change(dir.path(), |settings| settings.asked = true).unwrap();
+        assert_eq!(Settings::load(dir.path()), Settings { theme: Theme::Sand, asked: true });
     }
 
     #[test]
