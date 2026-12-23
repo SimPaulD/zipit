@@ -3,7 +3,7 @@
 //! Each type has a reader that wraps a library, which only supplies names and data.
 //! Everything is written by the [`Sink`](crate::sink::Sink), like the files of a
 //! `.zipit` archive.
-#![cfg_attr(not(test), expect(dead_code, reason = "the first reader comes next"))]
+#![allow(dead_code)] // until every reader is there
 
 pub(crate) mod parts;
 
