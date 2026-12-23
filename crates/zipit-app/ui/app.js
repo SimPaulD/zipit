@@ -1,0 +1,235 @@
+// Shows what zipit sends and passes on what the user chooses. Every sentence about files
+// is made in Rust. Names from disks and archives are only ever set as text.
+"use strict";
+
+const { invoke, Channel } = window.__TAURI__.core;
+const $ = (id) => document.getElementById(id);
+const all = (selector, inside = document) => [...inside.querySelectorAll(selector)];
+const screens = all(".screen");
+
+let mode = "balanced";
+let waiting; // shows "Reading…" only if it takes a moment
+let announced = 0;
+
+function call(command, args) {
+  return invoke(command, args).catch((problem) => {
+    hear({ is: "failed", title: "Something went wrong in zipit", detail: String(problem) });
+  });
+}
+
+/** Read aloud by screen readers. */
+function say(text) {
+  $("said").textContent = text;
+}
+
+function hear(message) {
+  switch (message.is) {
+    case "progress": return progress(message);
+    case "hover": return document.body.classList.toggle("over", message.over);
+    case "askToStop": return askToStop(message);
+  }
+  clearTimeout(waiting);
+  if (message.is === "reading") waiting = setTimeout(() => show(message), 200);
+  else show(message);
+}
+
+function show(message) {
+  const screen = $(message.is);
+  for (const element of all("[data-text]", screen)) {
+    const text = message[element.dataset.text];
+    element.textContent = text;
+    element.title = text;
+    element.hidden = text === "";
+  }
+  fill[message.is]?.(message);
+  for (const other of screens) other.hidden = other !== screen;
+  if ($("stop").open) $("stop").close();
+  menu(false);
+  screen.scrollTop = 0;
+  all("[data-first]", screen).find((element) => !element.hidden)?.focus({ preventScroll: true });
+  say([message.title ?? message.big, message.about, message.detail, ...(message.lines ?? [])].filter(Boolean).join(". "));
+}
+
+const fill = {
+  open: () => openFolder(""),
+  working() {
+    announced = 0;
+    $("bar").setAttribute("aria-label", $("working").querySelector("h1").textContent);
+    progress({ read: 0, packed: 0, left: "Getting ready", soFar: "" });
+  },
+  asking({ examples, choices }) {
+    $("examples").replaceChildren(...examples.map((name) => line("li", name, "")));
+    for (const button of all("[data-answer]")) button.hidden = !choices.includes(button.dataset.answer);
+    // The safe choice comes first.
+    for (const button of all("[data-answer]")) button.toggleAttribute("data-first", button.dataset.answer === choices[0]);
+  },
+  done({ percent, lines, leftOut }) {
+    $("saved").hidden = percent === null;
+    $("kept").style.width = `${percent}%`;
+    $("lines").replaceChildren(...lines.map((text) => Object.assign(document.createElement("p"), { textContent: text })));
+    $("left-out").hidden = leftOut.length === 0;
+    $("left-out").replaceChildren(...leftOut.map(([name, reason]) => line("li", name, reason)));
+  },
+};
+
+function line(tag, name, size) {
+  const element = document.createElement(tag);
+  for (const [kind, text] of [["name", name], ["size", size]]) {
+    element.append(Object.assign(document.createElement("span"), { className: kind, textContent: text }));
+  }
+  element.title = name;
+  return element;
+}
+
+function progress({ read, packed, left, soFar }) {
+  const percent = Math.floor(read);
+  $("read").style.width = `${read}%`;
+  $("packed").style.width = `${packed}%`;
+  $("percent").textContent = `${percent}%`;
+  $("left").textContent = left;
+  $("so-far").textContent = soFar;
+  $("bar").setAttribute("aria-valuenow", percent);
+  const tens = percent - (percent % 10);
+  if (tens > announced) {
+    announced = tens;
+    say(`${tens}%`);
+  }
+}
+
+function askToStop({ title }) {
+  $("stop-title").textContent = title;
+  if (!$("stop").open) $("stop").showModal();
+}
+
+// The contents of an archive: one stop for Tab, then arrow keys, Enter and Backspace.
+const files = $("files");
+let folder = "";
+let request = 0; // answers to older requests are ignored
+let complete = true;
+let loading = false;
+
+function openFolder(path, select = 0) {
+  folder = path;
+  request += 1;
+  [complete, loading] = [false, false];
+  files.replaceChildren();
+  files.removeAttribute("aria-activedescendant");
+  $("where").hidden = path === "";
+  $("folder").textContent = path.replaceAll("/", " › ");
+  return more(select);
+}
+
+async function more(select) {
+  if (loading || complete) return;
+  loading = true;
+  const mine = request;
+  const rows = await call("rows", { folder, from: files.childElementCount });
+  if (mine !== request || !rows) return;
+  [loading, complete] = [false, rows.length < 500];
+  const first = files.childElementCount;
+  files.append(...rows.map((row, i) => {
+    const element = line("div", row.name, row.size);
+    element.id = `file-${first + i}`;
+    element.setAttribute("role", "option");
+    element.setAttribute("aria-selected", "false");
+    if (row.folder) {
+      element.className = "folder";
+      element.dataset.path = row.path;
+      element.setAttribute("aria-label", `${row.name}, folder, ${row.size}`);
+    }
+    return element;
+  }));
+  if (select !== undefined) choose(select);
+}
+
+function choose(at) {
+  const element = files.children[Math.max(0, Math.min(at, files.childElementCount - 1))];
+  if (!element) return;
+  files.querySelector('[aria-selected="true"]')?.setAttribute("aria-selected", "false");
+  element.setAttribute("aria-selected", "true");
+  element.scrollIntoView({ block: "nearest" });
+  files.setAttribute("aria-activedescendant", element.id);
+}
+
+const chosen = () => [...files.children].findIndex((row) => row.getAttribute("aria-selected") === "true");
+
+function up() {
+  if (folder !== "") openFolder(folder.includes("/") ? folder.slice(0, folder.lastIndexOf("/")) : "");
+}
+
+files.addEventListener("scroll", () => {
+  if (files.scrollTop + 2 * files.clientHeight > files.scrollHeight) more();
+});
+files.addEventListener("click", ({ target }) => {
+  const row = target.closest("[role=option]");
+  if (row?.dataset.path !== undefined) openFolder(row.dataset.path);
+  else if (row) choose([...files.children].indexOf(row));
+});
+files.addEventListener("keydown", (event) => {
+  const page = Math.max(1, Math.floor(files.clientHeight / (files.firstElementChild?.offsetHeight || 1)) - 1);
+  const steps = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -Infinity, End: Infinity };
+  if (event.key in steps) choose(chosen() + steps[event.key]);
+  else if (event.key === "Enter") files.children[chosen()]?.click();
+  else return;
+  event.preventDefault();
+});
+$("up").addEventListener("click", () => {
+  up();
+  files.focus();
+});
+
+// Themes
+function menu(open) {
+  $("themes").hidden = !open;
+  $("settings").setAttribute("aria-expanded", open);
+  if (!open) return;
+  for (const button of all("[data-pick]")) {
+    button.setAttribute("aria-pressed", button.dataset.pick === theme);
+    button.querySelector("i").dataset.theme = coloursOf(button.dataset.pick);
+  }
+}
+
+systemDark.addEventListener("change", () => useTheme(theme));
+
+document.addEventListener("click", ({ target }) => {
+  const button = target.closest("button");
+  const { call: command, answer, mode: picked, pick, go } = button?.dataset ?? {};
+  if (button === $("settings")) return menu($("themes").hidden);
+  if (!target.closest("#themes")) menu(false);
+  if (command) call(command);
+  else if (go !== undefined) call("go", { packing: mode });
+  else if (answer) call("answer", { choice: answer });
+  else if (button === $("go-on")) $("stop").close();
+  else if (pick) {
+    useTheme(pick);
+    call("set_theme", { theme: pick });
+    menu(false);
+    $("settings").focus();
+  } else if (picked) {
+    mode = picked;
+    for (const other of all("[data-mode]")) other.setAttribute("aria-pressed", other === button);
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if ($("stop").open) return;
+  if (event.key === "Escape") {
+    if (!$("themes").hidden) {
+      menu(false);
+      $("settings").focus();
+    } else {
+      all("[data-escape]").find((button) => button.offsetParent)?.click();
+    }
+  } else if (event.key === "Backspace" && !$("open").hidden) {
+    up();
+  }
+});
+
+// Nothing in the page can be dragged out, and there is no browser menu.
+for (const event of ["dragstart", "contextmenu"]) {
+  document.addEventListener(event, (e) => e.preventDefault());
+}
+
+const page = new Channel();
+page.onmessage = hear;
+call("hello", { page });

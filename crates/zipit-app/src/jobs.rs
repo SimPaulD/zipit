@@ -260,7 +260,7 @@ mod tests {
     use std::path::Path;
     use std::sync::mpsc;
 
-    use zipit_testkit::{compare_trees, noise, sample_tree};
+    use zipit_testkit::{compare_trees, hex_noise, noise, sample_tree};
 
     fn pack_job(path: PathBuf, dest: &Path) -> Job {
         Job::Pack { paths: vec![path], mode: Mode::Fast, dest: dest.into(), overwrite: false }
@@ -300,12 +300,6 @@ mod tests {
             Event::Failed(message) => message,
             other => panic!("{other:?}"),
         }
-    }
-
-    /// Text without much repetition; 40 MB take several seconds in Max.
-    fn slow_data(path: &Path) {
-        let text: String = noise("slow", 20_000_000).iter().map(|b| format!("{b:02x}")).collect();
-        fs::write(path, text).unwrap();
     }
 
     #[test]
@@ -432,7 +426,7 @@ mod tests {
     fn cancelling_is_quick_and_leaves_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (src, archive) = (dir.path().join("data"), dir.path().join("a.zipit"));
-        slow_data(&src);
+        fs::write(&src, hex_noise("slow", 40_000_000)).unwrap();
         let (tx, rx) = mpsc::channel();
         let runner = Runner::default();
         let mut job = pack_job(src.clone(), &archive);
@@ -447,7 +441,8 @@ mod tests {
         runner.cancel();
         let last = rx.iter().find(|event| !matches!(event, Event::Progress(_)));
         assert!(matches!(last, Some(Event::Cancelled)), "{last:?}");
-        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        // Well under a second, unless every core is busy with other tests.
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         // The next job isn't cancelled too.
         fs::write(dir.path().join("small"), "x").unwrap();

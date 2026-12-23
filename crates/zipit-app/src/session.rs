@@ -83,6 +83,13 @@ pub enum Choice {
     Replace,
 }
 
+/// Where a result goes.
+#[derive(Debug, PartialEq)]
+pub enum Dest {
+    Archive(PathBuf),
+    Folder(PathBuf),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Packing {
@@ -267,11 +274,11 @@ impl Session {
     }
 
     /// Where the result goes now, for the dialog that changes it.
-    pub fn dest(&self) -> Option<PathBuf> {
+    pub fn dest(&self) -> Option<Dest> {
         match &self.state().view {
             Screen::Start => None,
-            Screen::Pack(view) => Some(view.dest.clone()),
-            Screen::Open(view) => Some(view.dest.clone()),
+            Screen::Pack(view) => Some(Dest::Archive(view.dest.clone())),
+            Screen::Open(view) => Some(Dest::Folder(view.dest.clone())),
         }
     }
 
@@ -512,7 +519,7 @@ mod tests {
     use std::time::Duration;
 
     use zipit_core::{PackOptions, pack};
-    use zipit_testkit::noise;
+    use zipit_testkit::{hex_noise, noise};
 
     /// A session, and what its page is told.
     struct Page {
@@ -577,8 +584,7 @@ mod tests {
 
         /// Something that takes several seconds in Max.
         fn slow(&self) {
-            let data: String = noise("slow", 20 << 20).iter().map(|b| format!("{b:02x}")).collect();
-            self.write("slow", data.as_bytes());
+            self.write("slow", &hex_noise("slow", 40 << 20));
             assert!(matches!(self.open(&["slow"]), ToPage::Pack { .. }));
             self.session.go(Packing::Max);
             assert!(matches!(self.next(), ToPage::Working { .. }));
@@ -727,7 +733,7 @@ mod tests {
         let page = Page::new();
         page.write("a.txt", b"x");
         page.open(&["a.txt"]);
-        assert_eq!(page.session.dest(), Some(page.path("a.zipit")));
+        assert_eq!(page.session.dest(), Some(Dest::Archive(page.path("a.zipit"))));
         fs::create_dir(page.path("other")).unwrap();
         // The extension is needed to open it by double click.
         page.session.set_dest(page.path("other/b"));

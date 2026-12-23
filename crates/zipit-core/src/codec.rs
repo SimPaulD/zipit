@@ -25,7 +25,7 @@ pub struct PackedBlock {
 
 const SAMPLE: usize = 64 << 10;
 
-/// Told how many more bytes of a block are finished, about every 256 KB. Returning true
+/// Told how many more bytes of a block are finished, about every 128 KB. Returning true
 /// cancels the work.
 pub type Step<'a> = &'a dyn Fn(u64) -> bool;
 
@@ -140,7 +140,7 @@ fn lzma_compress(raw: &[u8], step: Step) -> Result<Vec<u8>> {
 /// Compresses in small steps, so that a slow block can be followed, and cancelled halfway.
 fn feed(compressor: &mut impl Write, raw: &[u8], step: Step) -> Result<()> {
     let mut finished = 0;
-    for piece in raw.chunks(256 << 10) {
+    for piece in raw.chunks(128 << 10) {
         if step(finished) {
             return Err(Error::Cancelled);
         }

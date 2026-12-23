@@ -1,0 +1,6 @@
+/* Every theme is these eight values and nothing else. */
+[data-theme="light"]    { --bg: #fafafa; --surface: #ffffff; --line: #e2e2e6; --text: #18181b; --muted: #65656e; --accent: #2f5bea; --on-accent: #ffffff; --hover: #f0f0f3; }
+[data-theme="dark"]     { --bg: #1b1c1f; --surface: #232529; --line: #373a41; --text: #ecedef; --muted: #a0a3ac; --accent: #8aa6ff; --on-accent: #10131c; --hover: #2b2e33; }
+[data-theme="midnight"] { --bg: #000000; --surface: #0d0d0f; --line: #29292d; --text: #f2f2f3; --muted: #94949c; --accent: #f2f2f3; --on-accent: #000000; --hover: #18181b; }
+[data-theme="sand"]     { --bg: #f1ebdf; --surface: #faf6ee; --line: #d9cfbc; --text: #2e2920; --muted: #6b604e; --accent: #7a4e17; --on-accent: #ffffff; --hover: #e8e0d0; }
+[data-theme="pine"]     { --bg: #12201b; --surface: #192b24; --line: #2e463c; --text: #e4efe9; --muted: #97b0a4; --accent: #6fd3a2; --on-accent: #0b1813; --hover: #20352c; }

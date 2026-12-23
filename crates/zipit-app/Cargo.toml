@@ -20,4 +20,5 @@ zipit-core.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 zipit-testkit.workspace = true

@@ -11,6 +11,7 @@
     },
     "windows": [
       {
+        "create": false,
         "title": "zipit",
         "width": 720,
         "height": 500,

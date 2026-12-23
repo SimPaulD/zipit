@@ -14,6 +14,12 @@ const HIDDEN: u32 = 0x2;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
+/// Random digits and letters. They shrink to half, but slowly: Max needs seconds for 20 MB.
+pub fn hex_noise(seed: &str, len: usize) -> Vec<u8> {
+    let digit = |half: u8| b"0123456789abcdef"[usize::from(half)];
+    noise(seed, len / 2).iter().flat_map(|b| [digit(b >> 4), digit(b & 15)]).collect()
+}
+
 /// Bytes that don't compress, always the same for the same seed.
 pub fn noise(seed: &str, len: usize) -> Vec<u8> {
     let mut data = vec![0; len];

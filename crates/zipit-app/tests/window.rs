@@ -1,0 +1,655 @@
+//! Operates the real window through the browser engine's debugging connection: real
+//! clicks and keys, and only what the page shows.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::{Condvar, Mutex};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tungstenite::{Message, WebSocket};
+use zipit_core::format::{Entry, EntryKind, Index, write_header, write_index};
+use zipit_core::{Mode, PackOptions, pack};
+use zipit_testkit::hex_noise;
+
+/// Every window needs several browser processes, so only a few are open at once.
+struct Slot;
+static OPEN: Mutex<u32> = Mutex::new(0);
+static CLOSED: Condvar = Condvar::new();
+
+impl Slot {
+    fn wait() -> Self {
+        let mut open = CLOSED.wait_while(OPEN.lock().unwrap(), |open| *open >= 4).unwrap();
+        *open += 1;
+        Slot
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Ok(mut open) = OPEN.lock() {
+            *open -= 1;
+        }
+        CLOSED.notify_one();
+    }
+}
+
+struct App {
+    process: Child,
+    socket: RefCell<WebSocket<TcpStream>>,
+    sent: Cell<u32>,
+    _slot: Slot,
+}
+
+const LONG: Duration = Duration::from_secs(30);
+
+fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(found) = check() {
+            return found;
+        }
+        assert!(start.elapsed() < LONG, "waited too long: {what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+impl App {
+    /// `dir` holds the settings and the browser's own files.
+    fn start(dir: &Path, args: &[&OsStr]) -> Self {
+        let slot = Slot::wait();
+        let web = dir.join(format!("web{}", fs::read_dir(dir).unwrap().count()));
+        let process = Command::new(env!("CARGO_BIN_EXE_zipit-app"))
+            .args(args)
+            .env("ZIPIT_SETTINGS", dir.join("settings"))
+            .env("WEBVIEW2_USER_DATA_FOLDER", &web)
+            .env(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--remote-debugging-port=0 --disable-backgrounding-occluded-windows \
+                 --disable-renderer-backgrounding",
+            )
+            .spawn()
+            .unwrap();
+        let port_file = web.join("EBWebView").join("DevToolsActivePort");
+        let port: u16 = until("the debugging port", || {
+            fs::read_to_string(&port_file).ok()?.lines().next()?.parse().ok()
+        });
+        let page = until("the page", || {
+            let list = get(port, "/json")?;
+            let list: Vec<Value> = serde_json::from_str(&list).ok()?;
+            let page = list.iter().find(|page| page["url"].as_str() != Some("about:blank"))?;
+            Some(page["webSocketDebuggerUrl"].as_str()?.to_owned())
+        });
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(LONG)).unwrap();
+        let (socket, _) = tungstenite::client(page, stream).unwrap();
+        let app = Self { process, socket: RefCell::new(socket), sent: Cell::new(0), _slot: slot };
+        // Behave as if the window were in front.
+        app.send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }));
+        app.wait("document.readyState === 'complete' && !!document.querySelector('.screen:not([hidden])')");
+        app
+    }
+
+    fn send(&self, method: &str, params: Value) -> Value {
+        let id = self.sent.get() + 1;
+        self.sent.set(id);
+        let text = json!({ "id": id, "method": method, "params": params }).to_string();
+        let mut socket = self.socket.borrow_mut();
+        socket.send(Message::text(text)).unwrap();
+        loop {
+            let answer: Value = match socket.read().unwrap() {
+                Message::Text(text) => serde_json::from_str(&text).unwrap(),
+                _ => continue,
+            };
+            if answer["id"] == id {
+                assert!(answer.get("error").is_none(), "{method}: {answer}");
+                return answer["result"].clone();
+            }
+        }
+    }
+
+    fn eval(&self, script: &str) -> Value {
+        let params = json!({ "expression": script, "returnByValue": true, "awaitPromise": true });
+        let answer = self.send("Runtime.evaluate", params);
+        assert!(answer.get("exceptionDetails").is_none(), "{script}: {answer}");
+        answer["result"]["value"].clone()
+    }
+
+    fn string(&self, script: &str) -> String {
+        let value = self.eval(script);
+        value.as_str().unwrap_or_else(|| panic!("{script}: {value}")).to_owned()
+    }
+
+    fn wait(&self, condition: &str) {
+        until(condition, || (self.eval(condition) == true).then_some(()));
+    }
+
+    /// Waits until this screen is shown.
+    fn screen(&self, id: &str) {
+        let shown = "document.querySelector('.screen:not([hidden])').id";
+        let start = Instant::now();
+        while self.string(shown) != id {
+            assert!(start.elapsed() < LONG, "still {}: {}", self.string(shown), self.seen());
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Everything on the current screen.
+    fn seen(&self) -> String {
+        self.string("document.querySelector('.screen:not([hidden])').innerText")
+    }
+
+    fn text(&self, selector: &str) -> String {
+        self.string(&format!("document.querySelector({selector:?}).innerText"))
+    }
+
+    /// The name of what has the focus.
+    fn focus(&self) -> String {
+        self.string(
+            "(({ activeElement: e }) => e.getAttribute('aria-label') ?? e.innerText)(document)",
+        )
+    }
+
+    /// Clicks with the mouse, and fails if something else is in the way.
+    fn click(&self, selector: &str) {
+        let at = self.eval(&format!(
+            "(() => {{
+                const e = document.querySelector({selector:?});
+                e.scrollIntoView({{ block: 'center' }});
+                const r = e.getBoundingClientRect();
+                const [x, y] = [r.x + r.width / 2, r.y + r.height / 2];
+                const hit = document.elementFromPoint(x, y);
+                return e.contains(hit) ? [x, y] : `hidden behind ${{hit?.outerHTML}}`;
+            }})()"
+        ));
+        let (Some(x), Some(y)) = (at[0].as_f64(), at[1].as_f64()) else {
+            panic!("{selector}: {at}")
+        };
+        for kind in ["mousePressed", "mouseReleased"] {
+            let event = json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 });
+            self.send("Input.dispatchMouseEvent", event);
+        }
+    }
+
+    fn press(&self, key: &str) {
+        let (code, text) = match key {
+            "Backspace" => (8, ""),
+            "Tab" => (9, ""),
+            "Enter" => (13, "\r"),
+            "Escape" => (27, ""),
+            "End" => (35, ""),
+            "ArrowDown" => (40, ""),
+            _ => panic!("unknown key {key}"),
+        };
+        let kind = if text.is_empty() { "rawKeyDown" } else { "keyDown" };
+        for kind in [kind, "keyUp"] {
+            let event = json!({ "type": kind, "key": key, "code": key, "text": text,
+                                "windowsVirtualKeyCode": code });
+            self.send("Input.dispatchKeyEvent", event);
+        }
+    }
+
+    /// Closes the window like Alt+F4 or the taskbar would.
+    fn close(&self) {
+        self.click("[data-call=close]");
+    }
+
+    fn has_ended(&mut self) -> bool {
+        self.process.try_wait().unwrap().is_some()
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // It may have ended already.
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// The browser keeps the connection open, so the announced length has to be respected.
+fn get(port: u16, path: &str) -> Option<String> {
+    let mut stream = BufReader::new(TcpStream::connect(("127.0.0.1", port)).ok()?);
+    stream.get_ref().set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(stream.get_mut(), "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").ok()?;
+    let mut length = 0;
+    for line in stream.by_ref().lines() {
+        let line = line.ok()?.to_ascii_lowercase();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("content-length:") {
+            length = value.trim().parse().ok()?;
+        }
+    }
+    let mut answer = vec![0; length];
+    stream.read_exact(&mut answer).ok()?;
+    String::from_utf8(answer).ok()
+}
+
+/// A folder for one test. The browser may hold its files a little longer than the window.
+struct Folder(Option<tempfile::TempDir>);
+
+impl Folder {
+    fn new() -> Self {
+        Self(Some(tempfile::tempdir().unwrap()))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_ref().unwrap().path()
+    }
+
+    fn write(&self, name: &str, data: &[u8]) -> PathBuf {
+        let path = self.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, data).unwrap();
+        path
+    }
+
+    /// "MyGame" with three files in two folders.
+    fn game(&self) -> PathBuf {
+        self.write("MyGame/data/levels/1.dat", &[1; 5000]);
+        self.write("MyGame/data/sound.ogg", &[2; 3000]);
+        self.write("MyGame/readme.txt", b"hello");
+        self.path().join("MyGame")
+    }
+
+    fn archive(&self) -> PathBuf {
+        let out = self.path().join("MyGame.zipit");
+        pack(&[self.game()], &out, &PackOptions::new(Mode::Fast), &()).unwrap();
+        fs::remove_dir_all(self.path().join("MyGame")).unwrap();
+        out
+    }
+
+    fn slow(&self, megabytes: usize) -> PathBuf {
+        self.write("slow.txt", &hex_noise("slow", megabytes << 20))
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let path = self.0.take().unwrap().keep();
+        for _ in 0..100 {
+            if fs::remove_dir_all(&path).is_ok() {
+                return;
+            }
+            sleep(Duration::from_millis(100));
+        }
+        eprintln!("could not delete {}", path.display());
+    }
+}
+
+#[test]
+fn a_folder_is_packed_with_the_mouse() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[dir.game().as_ref()]);
+    app.screen("pack");
+    assert_eq!(app.text("#pack h1"), "MyGame");
+    assert_eq!(app.text("#pack [data-text=about]"), "7.8 KB in 3 files");
+    assert_eq!(app.text("[data-mode][aria-pressed=true] b"), "Balanced");
+    let dest = app.text("#pack .path");
+    assert_eq!(Path::new(&dest), dir.path().join("MyGame.zipit"));
+    app.click("[data-mode=max]");
+    assert_eq!(app.text("[data-mode][aria-pressed=true] b"), "Max");
+    app.click("#pack .primary");
+    app.screen("done");
+    assert!(app.seen().contains("Checked: every file can be restored exactly."), "{}", app.seen());
+    assert!(app.text("#done [data-text=about]").starts_with("was 7.8 KB, now "));
+    assert!(dir.path().join("MyGame.zipit").is_file());
+    app.click("#done .quiet");
+    app.screen("start");
+}
+
+#[test]
+fn an_archive_is_extracted_with_the_keyboard() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[dir.archive().as_ref()]);
+    app.screen("open");
+    assert_eq!(app.text("#open h1"), "MyGame.zipit");
+    assert_eq!(app.text("#open [data-text=about]"), "3 files, 7.8 KB when extracted");
+    app.press("Enter");
+    app.screen("done");
+    assert_eq!(app.focus(), "Show in folder");
+    assert_eq!(app.text("#done [data-text=about]"), "3 files extracted");
+    assert_eq!(fs::read(dir.path().join("MyGame/readme.txt")).unwrap(), b"hello");
+}
+
+#[test]
+fn folders_in_an_archive_can_be_opened() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[dir.archive().as_ref()]);
+    app.screen("open");
+    let names = || {
+        app.string(
+            "[...document.querySelectorAll('#files .name')].map((e) => e.textContent).join()",
+        )
+    };
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    assert_eq!(names(), "data,readme.txt");
+    assert_eq!(app.text("#files .size"), "7.8 KB");
+    app.click("#files > .folder");
+    app.wait("document.querySelector('#folder').textContent === 'data'");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    assert_eq!(names(), "levels,sound.ogg");
+    app.press("Backspace");
+    app.wait("document.querySelector('#files .name')?.textContent === 'data'");
+    // The same with the keyboard alone.
+    app.eval("document.querySelector('#files').focus()");
+    app.press("Enter");
+    app.wait("document.querySelector('#files .name')?.textContent === 'levels'");
+    app.press("ArrowDown");
+    assert_eq!(app.text("[aria-selected=true] .name"), "sound.ogg");
+    app.click("#up");
+    app.wait("document.querySelector('#files .name')?.textContent === 'data'");
+}
+
+#[test]
+fn long_lists_continue_while_scrolling() {
+    let dir = Folder::new();
+    let entry = |i: u32| Entry {
+        path: format!("{i:05}"),
+        kind: EntryKind::File { size: 0, runs: vec![] },
+        modified_ns: 0,
+        readonly: false,
+        hidden: false,
+    };
+    let path = handmade(&dir, (0..1100).map(entry).collect());
+    let app = App::start(dir.path(), &[path.as_ref()]);
+    app.wait("document.querySelectorAll('#files > *').length === 500");
+    app.eval("document.querySelector('#files').focus()");
+    for shown in [1000, 1100] {
+        app.press("End");
+        app.wait(&format!("document.querySelectorAll('#files > *').length === {shown}"));
+    }
+    app.press("End");
+    app.wait("document.querySelector('[aria-selected=true] .name').textContent === '01099'");
+}
+
+/// An archive that Windows itself couldn't have the files for.
+fn handmade(dir: &Folder, entries: Vec<Entry>) -> PathBuf {
+    let path = dir.path().join("handmade.zipit");
+    let mut file = File::create(&path).unwrap();
+    write_header(&mut file).unwrap();
+    write_index(&mut file, &Index { blocks: vec![], chunks: vec![], entries }, 16).unwrap();
+    path
+}
+
+#[test]
+fn hostile_names_are_only_text() {
+    let dir = Folder::new();
+    let name = "<img src=x onerror=document.title='hacked'>.txt";
+    let kind = EntryKind::File { size: 0, runs: vec![] };
+    let entry = Entry { path: name.into(), kind, modified_ns: 0, readonly: false, hidden: false };
+    let app = App::start(dir.path(), &[handmade(&dir, vec![entry]).as_ref()]);
+    app.screen("open");
+    app.wait("document.querySelector('#files .name') !== null");
+    assert_eq!(app.string("document.querySelector('#files .name').textContent"), name);
+    app.press("Enter");
+    app.screen("done");
+    assert!(app.seen().contains("Finished, but 1 file was left out"), "{}", app.seen());
+    assert!(app.seen().contains(name), "{}", app.seen());
+    assert_eq!(app.eval("document.querySelectorAll('img').length"), 0);
+    assert_eq!(app.eval("document.title"), "zipit");
+    // Even if such a name became part of the page, it couldn't run anything.
+    app.eval("document.querySelector('#lines').innerHTML = `<img src=x onerror=\"document.title='hacked'\">`");
+    sleep(Duration::from_millis(300));
+    assert_eq!(app.eval("document.title"), "zipit");
+}
+
+#[test]
+fn left_out_files_are_listed() {
+    let dir = Folder::new();
+    let folder = dir.game();
+    let locked = folder.join("readme.txt");
+    let _open = File::options().read(true).share_mode(0).open(&locked).unwrap();
+    let app = App::start(dir.path(), &[folder.as_ref()]);
+    app.screen("pack");
+    app.press("Enter");
+    app.screen("done");
+    let seen = app.seen();
+    assert!(seen.contains("Finished, but 1 file was left out"), "{seen}");
+    assert!(seen.contains(locked.to_str().unwrap()), "{seen}");
+    assert!(!seen.contains("Checked"), "{seen}");
+}
+
+#[test]
+fn existing_files_are_asked_about() {
+    let dir = Folder::new();
+    let archive = dir.archive();
+    dir.write("MyGame/data/levels/1.dat", b"mine");
+    dir.write("MyGame/data/sound.ogg", b"mine");
+    dir.write("MyGame/readme.txt", b"mine");
+    let app = App::start(dir.path(), &[archive.as_ref()]);
+    app.screen("open");
+    app.press("Enter");
+    app.screen("asking");
+    assert_eq!(app.text("#asking h1"), "3 files already exist");
+    assert!(app.text("#examples").contains(r"data\levels\1.dat"), "{}", app.text("#examples"));
+    let buttons = "[...document.querySelectorAll('#asking button')].filter((b) => b.offsetParent).map((b) => b.innerText).join()";
+    assert_eq!(app.string(buttons), "Cancel,Replace,Keep mine");
+    assert_eq!(app.focus(), "Keep mine");
+    app.press("Escape");
+    app.screen("open");
+    app.press("Enter");
+    app.screen("asking");
+    app.press("Enter");
+    app.screen("done");
+    assert!(app.seen().contains("3 files stayed as they were."), "{}", app.seen());
+    assert_eq!(fs::read(dir.path().join("MyGame/readme.txt")).unwrap(), b"mine");
+}
+
+#[test]
+fn closing_during_work_asks_first() {
+    let dir = Folder::new();
+    let mut app = App::start(dir.path(), &[dir.slow(60).as_ref()]);
+    app.screen("pack");
+    app.click("[data-mode=max]");
+    app.click("#pack .primary");
+    app.screen("working");
+    assert_eq!(app.text("#working h1"), "Packing slow.txt");
+    app.close();
+    app.wait("document.querySelector('#stop').open");
+    assert_eq!(app.text("#stop-title"), "Stop packing?");
+    assert_eq!(app.focus(), "Keep going");
+    app.press("Escape");
+    app.wait("!document.querySelector('#stop').open");
+    app.wait("document.querySelector('#bar').getAttribute('aria-valuenow') >= 3");
+    assert!(!app.has_ended());
+    // Escape alone never throws work away.
+    app.press("Escape");
+    app.close();
+    app.wait("document.querySelector('#stop').open");
+    app.click("[data-call=stop_and_close]");
+    until("the window to close", || app.has_ended().then_some(()));
+    assert!(!dir.path().join("slow.zipit").exists());
+    let left = |name: &OsStr| name.to_string_lossy().contains("zipit-part");
+    assert!(!fs::read_dir(dir.path()).unwrap().any(|e| left(&e.unwrap().file_name())));
+}
+
+#[test]
+fn progress_moves_and_can_be_heard() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[dir.slow(3).as_ref()]);
+    app.screen("pack");
+    // Notes everything the page says, and how the bar moves.
+    app.eval(
+        "window.heard = []; window.moved = [];
+         new MutationObserver(() => heard.push(document.querySelector('#said').textContent))
+             .observe(document.querySelector('#said'), { childList: true });
+         new MutationObserver(() => moved.push(+document.querySelector('#bar').ariaValueNow))
+             .observe(document.querySelector('#bar'), { attributeFilter: ['aria-valuenow'] });",
+    );
+    app.click("#pack .primary");
+    app.screen("done");
+    assert_eq!(app.string("document.querySelector('#bar').getAttribute('role')"), "progressbar");
+    let numbers = |list: &str| -> Vec<f64> { serde_json::from_value(app.eval(list)).unwrap() };
+    let moved = numbers("moved");
+    assert!(moved.is_sorted() && moved.len() > 5 && moved.last() == Some(&100.0), "{moved:?}");
+    let heard = numbers("heard.filter((s) => s.endsWith('%')).map(parseFloat)");
+    assert!(heard.len() >= 2 && heard.windows(2).all(|two| two[1] >= two[0] + 10.0), "{heard:?}");
+}
+
+#[test]
+fn every_button_can_be_reached_and_has_a_name() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[dir.archive().as_ref()]);
+    // The names of the next buttons after the settings button.
+    let after_settings = |n: usize| -> Vec<String> {
+        app.eval("document.querySelector('#settings').focus()");
+        let next = |_| {
+            app.press("Tab");
+            app.focus()
+        };
+        (0..n).map(next).collect()
+    };
+    app.screen("open");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    let names = after_settings(6);
+    assert_eq!(names[..3], ["Minimize", "Close", "Contents"]);
+    assert_eq!(names[3..], ["Change where to extract", "Cancel", "Extract all"]);
+    app.click("#open .quiet");
+    app.screen("start");
+    let names = after_settings(4);
+    assert!(names[2].starts_with("Drop files or a folder"), "{names:?}");
+    assert_eq!(names[3], "Choose a folder");
+    let unnamed = "[...document.querySelectorAll('button')].filter((b) => !(b.ariaLabel || b.textContent.trim())).length";
+    assert_eq!(app.eval(unnamed), 0);
+}
+
+#[test]
+fn themes_are_chosen_and_remembered() {
+    let dir = Folder::new();
+    {
+        let app = App::start(dir.path(), &[]);
+        app.screen("start");
+        app.click("#settings");
+        app.wait("!document.querySelector('#themes').hidden");
+        assert_eq!(app.text("[data-pick][aria-pressed=true]"), "Match Windows");
+        app.press("Escape");
+        app.wait("document.querySelector('#themes').hidden");
+        app.click("#settings");
+        app.click("[data-pick=pine]");
+        app.wait("document.documentElement.dataset.theme === 'pine'");
+        until("the settings", || {
+            let text = fs::read_to_string(dir.path().join("settings/settings.json")).ok()?;
+            text.contains("pine").then_some(())
+        });
+    }
+    let app = App::start(dir.path(), &[]);
+    assert_eq!(app.string("document.documentElement.dataset.theme"), "pine");
+    let colour = "getComputedStyle(document.body).backgroundColor";
+    assert_eq!(app.string(colour), "rgb(18, 32, 27)");
+}
+
+#[test]
+fn everything_fits_with_very_large_text() {
+    let dir = Folder::new();
+    let archive = dir.archive();
+    dir.write("MyGame/readme.txt", b"mine");
+    let app = App::start(dir.path(), &[archive.as_ref()]);
+    // The smallest window, with everything twice as large.
+    let size = json!({ "width": 280, "height": 210, "deviceScaleFactor": 2, "mobile": false });
+    app.send("Emulation.setDeviceMetricsOverride", size);
+    app.screen("open");
+    app.click("#open .primary");
+    app.screen("asking");
+    app.click("#asking [data-answer=replace]");
+    app.screen("done");
+    app.click("#done .quiet");
+    app.screen("start");
+    app.click("#settings");
+    app.click("[data-pick=pine]");
+    let wide = "document.querySelector('.screen:not([hidden])').scrollWidth <= innerWidth";
+    assert_eq!(app.eval(wide), true);
+    drop(app);
+    let app = App::start(dir.path(), &["--pack".as_ref(), archive.as_ref()]);
+    app.send(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 280, "height": 210, "deviceScaleFactor": 2, "mobile": false }),
+    );
+    app.screen("pack");
+    assert_eq!(app.eval(wide), true);
+    app.click("[data-mode=fast]");
+    app.click("#pack .primary");
+    app.screen("done");
+}
+
+#[test]
+fn reading_can_be_cancelled() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[]);
+    app.screen("start");
+    // Real folders are read faster than this test can look, so it only pretends.
+    app.eval("hear({ is: 'reading', title: 'many' })");
+    assert_eq!(app.string("document.querySelector('.screen:not([hidden])').id"), "start");
+    app.screen("reading");
+    assert_eq!(app.text("#reading [data-text=title]"), "many");
+    app.click("#reading button");
+    app.screen("start");
+}
+
+/// Run with `cargo test -p zipit-app --test window pictures -- --ignored`, and with
+/// ZIPIT_PICTURES set to a folder.
+#[test]
+#[ignore = "only makes pictures of every screen in every theme"]
+fn pictures() {
+    let out = PathBuf::from(std::env::var_os("ZIPIT_PICTURES").expect("ZIPIT_PICTURES is not set"));
+    fs::create_dir_all(&out).unwrap();
+    let dir = Folder::new();
+    dir.write("MyGame/Engine.dll", &[1; 64 << 20]);
+    dir.write("MyGame/Audio/a.ogg", &[2; 61 << 20]);
+    let app = App::start(dir.path(), &[dir.archive().as_ref()]);
+    app.wait("document.querySelectorAll('#files > *').length === 4");
+    let screens = [
+        ("open", ""),
+        ("start", "hear({ is: 'start' })"),
+        ("pack", r"hear({ is: 'pack', title: 'MyGame', about: '48.2 GB in 12,418 files', note: '', dest: 'D:\\Archives\\MyGame.zipit' })"),
+        ("working", "hear({ is: 'working', title: 'Packing MyGame', packing: true });
+                     hear({ is: 'progress', read: 58, packed: 38, left: 'About 5 min left', soFar: '28.0 GB packed into 18.5 GB' })"),
+        ("done", "hear({ is: 'done', big: '31.8 GB', about: 'was 48.2 GB, now 34% smaller', percent: 66,
+                        lines: ['Checked: every file can be restored exactly.'], leftOut: [] })"),
+        ("left-out", r"hear({ is: 'done', big: '31.8 GB', about: 'was 48.2 GB, now 34% smaller', percent: 66,
+                        lines: ['Finished, but 1 file was left out'],
+                        leftOut: [['D:\\Games\\MyGame\\save.lock', 'The process cannot access the file because it is being used by another process.']] })"),
+        ("asking", r"hear({ is: 'asking', title: '3 files already exist', choices: ['keepMine', 'replace'],
+                        examples: ['data\\levels\\1.dat', 'data\\sound.ogg', 'readme.txt'] })"),
+        ("failed", r"hear({ is: 'failed', title: 'There isn\'t enough space', detail: '48.2 GB needed, 12.0 GB free.' })"),
+        ("settings", "hear({ is: 'start' }); menu(true)"),
+        ("stop", "hear({ is: 'working', title: 'Packing MyGame', packing: true }); hear({ is: 'askToStop', title: 'Stop packing?' })"),
+    ];
+    for (name, script) in screens {
+        app.eval(script);
+        for theme in ["light", "dark", "midnight", "sand", "pine"] {
+            app.eval(&format!("document.documentElement.dataset.theme = '{theme}'"));
+            // Colours change over a moment.
+            sleep(Duration::from_millis(200));
+            let picture = app.send("Page.captureScreenshot", json!({ "format": "png" }));
+            let picture = base64(picture["data"].as_str().unwrap());
+            fs::write(out.join(format!("{name}-{theme}.png")), picture).unwrap();
+        }
+    }
+}
+
+fn base64(text: &str) -> Vec<u8> {
+    let digit = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        _ => 63,
+    };
+    let text = text.trim_end_matches('=').as_bytes();
+    let group = |four: &[u8]| {
+        let bits = four.iter().fold(0u32, |bits, c| bits << 6 | u32::from(digit(*c)));
+        let bits = bits << (6 * (4 - four.len()));
+        bits.to_be_bytes()[1..four.len()].to_vec()
+    };
+    text.chunks(4).flat_map(group).collect()
+}
