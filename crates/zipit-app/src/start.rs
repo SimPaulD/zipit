@@ -11,10 +11,23 @@ pub enum Start {
     /// Show these, like files dropped on the window.
     Open(Vec<PathBuf>),
     Pack(Vec<PathBuf>),
-    /// Extract this archive into the folder it is in.
-    ExtractHere(PathBuf),
-    /// Extract this archive into a folder of its own beside it.
-    ExtractToFolder(PathBuf),
+    /// Extract each archive into the folder it is in.
+    ExtractHere(Vec<PathBuf>),
+    /// Extract each archive into a folder of its own beside it.
+    ExtractToFolder(Vec<PathBuf>),
+}
+
+impl Start {
+    /// The files that were selected for an entry of the right-click menu, of which every
+    /// process gets only one, and a name for the entry.
+    pub fn selected(&mut self) -> Option<(&'static str, &mut Vec<PathBuf>)> {
+        match self {
+            Start::Empty | Start::Open(_) => None,
+            Start::Pack(paths) => Some(("pack", paths)),
+            Start::ExtractHere(paths) => Some(("extract-here", paths)),
+            Start::ExtractToFolder(paths) => Some(("extract-to-folder", paths)),
+        }
+    }
 }
 
 /// `args` are the arguments after the program's name. Only the first can be an option.
@@ -27,14 +40,12 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Start {
         let path = from_shell(path.into());
         std::path::absolute(&path).unwrap_or(path)
     };
-    let mut paths = args.map(full);
+    let paths = args.map(full);
     match option.as_ref().map(|option| option.to_str()) {
         None => some(paths.collect(), Start::Open),
         Some(Some("--pack")) => some(paths.collect(), Start::Pack),
-        Some(Some("--extract-here")) => paths.next().map_or(Start::Empty, Start::ExtractHere),
-        Some(Some("--extract-to-folder")) => {
-            paths.next().map_or(Start::Empty, Start::ExtractToFolder)
-        }
+        Some(Some("--extract-here")) => some(paths.collect(), Start::ExtractHere),
+        Some(Some("--extract-to-folder")) => some(paths.collect(), Start::ExtractToFolder),
         Some(_) => Start::Empty,
     }
 }
@@ -62,8 +73,9 @@ mod tests {
             start(&["--pack", r"C:\a b\ü.zipit", r"D:\-x"]),
             Start::Pack(vec![a.clone(), b])
         );
-        assert_eq!(start(&["--extract-here", r"C:\a b\ü.zipit"]), Start::ExtractHere(a.clone()));
-        assert_eq!(start(&["--extract-to-folder", r"C:\a b\ü.zipit"]), Start::ExtractToFolder(a));
+        let all = vec![a.clone()];
+        assert_eq!(start(&["--extract-here", r"C:\a b\ü.zipit"]), Start::ExtractHere(all.clone()));
+        assert_eq!(start(&["--extract-to-folder", r"C:\a b\ü.zipit"]), Start::ExtractToFolder(all));
     }
 
     #[test]

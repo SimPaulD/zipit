@@ -96,6 +96,12 @@ fn skipped_files_give_exit_code_3() {
     let (code, _, err) = zipit(dir.path(), &["pack", "MyGame"]);
     assert_eq!(code, 3);
     assert!(err.contains("readme.txt"), "{err}");
+    let old = fs::read(dir.path().join("MyGame.zipit")).unwrap();
+    let (code, out, err) = zipit(dir.path(), &["pack", "MyGame", "--overwrite"]);
+    assert_eq!(code, 3);
+    assert!(out.starts_with("MyGame (2).zipit: "), "{out}");
+    assert!(err.contains("MyGame.zipit was not replaced"), "{err}");
+    assert!(fs::read(dir.path().join("MyGame.zipit")).unwrap() == old);
 }
 
 #[test]

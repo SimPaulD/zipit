@@ -6,13 +6,13 @@ mod gather;
 mod jobs;
 mod session;
 mod settings;
+mod several;
 mod start;
 mod view;
 mod words;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
 use std::time::Duration;
 
 use tauri::ipc::Channel;
@@ -46,12 +46,12 @@ fn hello(app: State<App>, page: Channel<ToPage>) {
     match lock(&app.start).take() {
         None => app.session.begin(Start::Empty),
         Some((start, None)) => app.session.begin(start),
-        Some((_, Some(gathering))) => {
-            let session = app.session.clone();
-            thread::spawn(move || {
-                session.begin(Start::Pack(gathering.all(Duration::from_millis(500))));
-            });
-        }
+        Some((mut start, Some(gathering))) => app.session.begin_with(move || {
+            if let Some((_, paths)) = start.selected() {
+                *paths = gathering.all(Duration::from_millis(500));
+            }
+            start
+        }),
     }
 }
 
@@ -262,11 +262,11 @@ fn test_settings() -> Option<PathBuf> {
 }
 
 fn main() {
-    let start = start::parse(std::env::args_os().skip(1));
+    let mut start = start::parse(std::env::args_os().skip(1));
     let mut gathering = None;
-    if let Start::Pack(paths) = &start {
+    if let Some((entry, paths)) = start.selected() {
         let folder = test_settings().unwrap_or_else(std::env::temp_dir).join("zipit-selected");
-        match Gathering::join(&folder, paths) {
+        match Gathering::join(&folder.join(entry), paths) {
             Ok(None) => return, // the window of another process shows them
             Ok(first) => gathering = first,
             Err(_) => {} // better one window for each than none

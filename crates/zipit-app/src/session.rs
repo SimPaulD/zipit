@@ -1,7 +1,7 @@
 //! What the window is doing. Keeps every path to itself: the page gets finished sentences
 //! and sends back only choices.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fs, slice, thread};
@@ -10,12 +10,13 @@ use serde::{Deserialize, Serialize};
 use zipit_core::names::{another_name, default_folder};
 use zipit_core::safe_path::fold_case;
 use zipit_core::words::{count, saving, size};
-use zipit_core::{Existing, Mode, Progress};
+use zipit_core::{Error, Existing, Mode, Progress};
 
 use crate::jobs::{Event, Job, Position, Runner, Summary};
+use crate::several::Several;
 use crate::start::Start;
 use crate::view::{Row, Screen, describe, rows, title, to_pack};
-use crate::words::{Message, left};
+use crate::words::{Message, explain, left};
 
 /// Everything the page can be told. All but the last three are screens.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -126,6 +127,8 @@ struct State {
     /// Stops the thread that reads names and sizes now.
     reading: Option<Arc<AtomicBool>>,
     asking: bool,
+    /// Set until the last of several archives is extracted.
+    several: Option<Several>,
     result: Option<PathBuf>,
     /// What to do once the current job has ended.
     closing: Option<Box<dyn FnOnce() + Send>>,
@@ -154,6 +157,7 @@ impl Session {
             packing: Packing::default(),
             reading: None,
             asking: false,
+            several: None,
             result: None,
             closing: None,
         };
@@ -166,19 +170,77 @@ impl Session {
             Start::Empty => self.home(),
             Start::Open(paths) => self.open(paths),
             Start::Pack(paths) => self.read(title(&paths), false, |stop| to_pack(paths, stop)),
-            Start::ExtractHere(path) => {
-                self.read(title(slice::from_ref(&path)), true, move |stop| {
-                    let mut screen = describe(vec![path.clone()], stop)?;
-                    if let (Screen::Open(view), Some(folder)) = (&mut screen, path.parent()) {
-                        view.dest = folder.to_path_buf();
-                    }
-                    Ok(screen)
-                })
-            }
-            Start::ExtractToFolder(path) => {
-                self.read(title(slice::from_ref(&path)), true, |stop| describe(vec![path], stop));
-            }
+            Start::ExtractHere(paths) => self.extract(paths, true),
+            Start::ExtractToFolder(paths) => self.extract(paths, false),
         }
+    }
+
+    /// Like `begin`, once `collect` knows with what.
+    pub fn begin_with(&self, collect: impl FnOnce() -> Start + Send + 'static) {
+        let mut state = self.state();
+        let stop = self.start_reading(&mut state, String::new());
+        let session = self.clone();
+        thread::spawn(move || {
+            let start = collect();
+            let mut state = session.state();
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            state.reading = None;
+            drop(state);
+            session.begin(start);
+        });
+    }
+
+    fn extract(&self, mut paths: Vec<PathBuf>, here: bool) {
+        if paths.len() == 1 {
+            let path = paths.remove(0);
+            let title = title(slice::from_ref(&path));
+            return self.read(title, true, move |stop| describe_archive(path, here, stop));
+        }
+        let mut state = self.state();
+        if !self.working(&state) {
+            state.asking = false;
+            state.several = Some(Several::new(paths, here));
+            self.next(&mut state);
+        }
+    }
+
+    /// Goes on with the next of several archives, or shows what came of all of them.
+    fn next(&self, state: &mut State) {
+        let Some(several) = &mut state.several else { return };
+        if let Some(path) = several.next() {
+            let (title, here) = (title(slice::from_ref(&path)), several.here);
+            return self.look(state, title, true, move |stop| describe_archive(path, here, stop));
+        }
+        state.view = Screen::Start;
+        match state.several.take().map(Several::finish) {
+            Some(Ok(summary)) => self.finished(state, summary),
+            Some(Err(message)) => self.failed(message),
+            None => {}
+        }
+    }
+
+    fn finished(&self, state: &mut State, summary: Summary) {
+        state.result = Some(summary.path.clone());
+        self.send(done(summary));
+    }
+
+    fn failed(&self, Message { title, detail }: Message) {
+        self.send(ToPage::Failed { title, detail });
+    }
+
+    /// Gives up on the rest of several archives. What is extracted stays.
+    fn stopped(&self, state: &mut State) -> bool {
+        let Some(several) = state.several.take() else { return false };
+        state.view = Screen::Start;
+        self.failed(several.stopped());
+        true
+    }
+
+    /// Whether something runs that must not be disturbed.
+    fn working(&self, state: &State) -> bool {
+        self.0.runner.busy() || state.several.is_some()
     }
 
     /// Reads the names and sizes of these files and shows them. Ignored during work.
@@ -195,14 +257,28 @@ impl Session {
         look: impl FnOnce(&dyn Progress) -> Result<Screen, Message> + Send + 'static,
     ) {
         let mut state = self.state();
-        if self.0.runner.busy() {
-            return;
+        if !self.working(&state) {
+            state.asking = false;
+            self.look(&mut state, title, extract, look);
         }
+    }
+
+    fn start_reading(&self, state: &mut State, title: String) -> Arc<AtomicBool> {
         state.stop_reading();
-        state.asking = false;
         let stop = Arc::new(AtomicBool::new(false));
         state.reading = Some(stop.clone());
         self.send(ToPage::Reading { title });
+        stop
+    }
+
+    fn look(
+        &self,
+        state: &mut State,
+        title: String,
+        extract: bool,
+        look: impl FnOnce(&dyn Progress) -> Result<Screen, Message> + Send + 'static,
+    ) {
+        let stop = self.start_reading(state, title);
         let session = self.clone();
         thread::spawn(move || {
             let found = look(&Reading(stop.clone()));
@@ -215,15 +291,26 @@ impl Session {
             match found {
                 Ok(screen) => {
                     state.view = screen;
-                    if extract && matches!(state.view, Screen::Open(_)) {
+                    if extract {
                         session.work(&mut state, None);
                     } else {
                         session.show(&state);
                     }
                 }
-                Err(Message { title, detail }) => session.send(ToPage::Failed { title, detail }),
+                Err(message) => session.failed_one(&mut state, message),
             }
         });
+    }
+
+    /// Only one of several archives, or all there was to do.
+    fn failed_one(&self, state: &mut State, message: Message) {
+        match &mut state.several {
+            None => self.failed(message),
+            Some(several) => {
+                several.failed(message);
+                self.next(state);
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -259,7 +346,7 @@ impl Session {
     }
 
     pub fn hover(&self, over: bool) {
-        if !self.0.runner.busy() {
+        if !self.working(&self.state()) {
             self.send(ToPage::Hover { over });
         }
     }
@@ -338,7 +425,8 @@ impl Session {
                         _ => Existing::Stop,
                     },
                 };
-                (job, format!("Extracting {}", view.title), false)
+                let at = state.several.as_ref().map(|several| format!(", {}", several.at()));
+                (job, format!("Extracting {}{}", view.title, at.unwrap_or_default()), false)
             }
         };
         self.send(ToPage::Working { title, packing });
@@ -357,21 +445,37 @@ impl Session {
                 state.asking = true;
                 let exist = if n == 1 { "exists" } else { "exist" };
                 let first = if packing { Choice::KeepBoth } else { Choice::KeepMine };
+                let of = match (&state.view, &state.several) {
+                    (Screen::Open(view), Some(_)) => format!(" of {}", view.title),
+                    _ => String::new(),
+                };
                 self.send(ToPage::Asking {
-                    title: format!("{} already {exist}", count(n, "file")),
+                    title: format!("{}{of} already {exist}", count(n, "file")),
                     examples,
                     choices: vec![first, Choice::Replace],
                 });
             }
-            Event::Finished(summary) => {
-                state.view = Screen::Start;
-                state.result = Some(summary.path.clone());
-                self.send(done(summary));
+            Event::Finished(summary) => match &mut state.several {
+                None => {
+                    state.view = Screen::Start;
+                    self.finished(&mut state, summary);
+                }
+                Some(several) => {
+                    several.extracted(summary);
+                    if state.closing.is_none() {
+                        self.next(&mut state);
+                    }
+                }
+            },
+            Event::Failed(message) if state.closing.is_none() => {
+                self.failed_one(&mut state, message);
             }
-            Event::Failed(Message { title, detail }) => {
-                self.send(ToPage::Failed { title, detail });
+            Event::Failed(_) => {}
+            Event::Cancelled => {
+                if !self.stopped(&mut state) {
+                    self.show(&state);
+                }
             }
-            Event::Cancelled => self.show(&state),
         }
         let closing = state.closing.take();
         drop(state);
@@ -389,12 +493,14 @@ impl Session {
         }
         state.stop_reading();
         state.asking = false;
-        self.show(&state);
+        if !self.stopped(&mut state) {
+            self.show(&state);
+        }
     }
 
     pub fn home(&self) {
         let mut state = self.state();
-        if !self.0.runner.busy() {
+        if !self.working(&state) {
             state.stop_reading();
             (state.view, state.asking) = (Screen::Start, false);
             self.show(&state);
@@ -409,7 +515,7 @@ impl Session {
     /// Whether the window may close now. If not, the page asks.
     pub fn may_close(&self) -> bool {
         let state = self.state();
-        if !self.0.runner.busy() {
+        if !self.working(&state) {
             return true;
         }
         let what = if matches!(state.view, Screen::Pack(_)) { "packing" } else { "extracting" };
@@ -424,9 +530,25 @@ impl Session {
             state.closing = Some(Box::new(then));
             self.0.runner.cancel();
         } else {
+            state.stop_reading();
+            state.several = None;
             drop(state);
             then();
         }
+    }
+}
+
+/// An archive from the right-click menu.
+fn describe_archive(path: PathBuf, here: bool, stop: &dyn Progress) -> Result<Screen, Message> {
+    let folder = path.parent().map(Path::to_path_buf);
+    match (describe(vec![path], stop)?, folder) {
+        (Screen::Open(mut view), Some(folder)) => {
+            if here {
+                view.dest = folder;
+            }
+            Ok(Screen::Open(view))
+        }
+        _ => Err(explain(&Error::NotAnArchive)),
     }
 }
 
@@ -479,26 +601,44 @@ fn progress(at: &Position, packing: bool) -> ToPage {
 const MOST_LEFT_OUT: usize = 500;
 
 fn done(summary: Summary) -> ToPage {
-    let Summary { files, bytes, packed, kept, mut skipped, .. } = summary;
+    let Summary { path, archives, files, bytes, packed, kept, mut skipped, mut failed, .. } =
+        summary;
     let was = |n| if n == 1 { "was" } else { "were" };
-    let left_out = skipped.len() as u64;
-    let mut lines = vec![if left_out > 0 {
-        format!("Finished, but {} {} left out", count(left_out, "file"), was(left_out))
+    let numbers = [(failed.len() as u64, "archive"), (skipped.len() as u64, "file")];
+    let numbers: Vec<_> =
+        numbers.into_iter().filter(|(n, _)| *n > 0).map(|(n, what)| count(n, what)).collect();
+    let left_out = (failed.len() + skipped.len()) as u64;
+    let mut lines = Vec::new();
+    if left_out > 0 {
+        lines.push(format!("Finished, but {} {} left out", numbers.join(" and "), was(left_out)));
     } else if packed.is_some() {
-        "Checked: every file can be restored exactly.".to_owned()
-    } else {
-        "Checked: every file is exactly as it was packed.".to_owned()
-    }];
+        lines.push("Checked: every file can be restored exactly.".to_owned());
+    } else if kept == 0 {
+        lines.push("Checked: every file is exactly as it was packed.".to_owned());
+    } else if files > 0 {
+        lines.push("Checked: every extracted file is exactly as it was packed.".to_owned());
+    }
+    if let Some(old) = summary.not_replaced {
+        let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
+        let (old, new) = (name(&old), name(&path));
+        lines.push(format!("So {old} was not replaced. The new archive is called {new}."));
+    }
+    failed.append(&mut skipped);
+    let mut skipped = failed;
     if kept > 0 {
         let they = if kept == 1 { "it" } else { "they" };
         lines.push(format!("{} stayed as {they} {}.", count(kept, "file"), was(kept)));
     }
     if skipped.len() > MOST_LEFT_OUT {
         skipped.truncate(MOST_LEFT_OUT);
-        let more = count(left_out - MOST_LEFT_OUT as u64, "more file");
+        let more = count(left_out - MOST_LEFT_OUT as u64, "more item");
         skipped.push((format!("and {more}"), String::new()));
     }
     let (big, about) = match packed {
+        None if archives > 1 => {
+            let from = count(archives, "archive");
+            (size(bytes), format!("{} extracted from {from}", count(files, "file")))
+        }
         None => (size(bytes), format!("{} extracted", count(files, "file"))),
         Some(packed) if packed < bytes => {
             (size(packed), format!("was {}, now {}", size(bytes), saving(bytes, packed)))
@@ -514,7 +654,6 @@ fn done(summary: Summary) -> ToPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
@@ -703,6 +842,29 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_archive_replaces_nothing_and_says_so() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let page = Page::new();
+        page.write("src/ok", b"1");
+        let locked = page.write("src/locked", b"1");
+        page.write("src.zipit", b"old");
+        let _open = fs::File::options().read(true).share_mode(0).open(locked).unwrap();
+        page.open(&["src"]);
+        assert!(matches!(page.go(Packing::Fast), ToPage::Asking { .. }));
+        page.session.answer(Choice::Replace);
+        let ToPage::Done { lines, .. } = page.after_working() else { panic!() };
+        assert_eq!(
+            lines,
+            [
+                "Finished, but 1 file was left out",
+                "So src.zipit was not replaced. The new archive is called src (2).zipit."
+            ]
+        );
+        assert_eq!(fs::read(page.path("src.zipit")).unwrap(), b"old");
+        assert_eq!(page.session.result(), Some(page.path("src (2).zipit")));
+    }
+
+    #[test]
     fn extracted_files_that_exist_are_kept_or_replaced() {
         let page = Page::new();
         for name in ["1", "2", "3"] {
@@ -719,8 +881,15 @@ mod tests {
         page.session.answer(Choice::KeepMine);
         let ToPage::Done { about, lines, .. } = page.after_working() else { panic!() };
         assert_eq!(about, "1 file extracted");
-        assert_eq!(lines[1..], ["2 files stayed as they were."]);
+        // The kept ones were not checked.
+        let checked = "Checked: every extracted file is exactly as it was packed.";
+        assert_eq!(lines, [checked, "2 files stayed as they were."]);
         assert_eq!(fs::read(page.path("x/1")).unwrap(), b"mine");
+        page.open(&["x.zipit"]);
+        page.go(Packing::Balanced);
+        page.session.answer(Choice::KeepMine);
+        let ToPage::Done { lines, .. } = page.after_working() else { panic!() };
+        assert_eq!(lines, ["3 files stayed as they were."]);
         page.open(&["x.zipit"]);
         page.go(Packing::Balanced);
         page.session.answer(Choice::Replace);
@@ -765,11 +934,11 @@ mod tests {
         let page = Page::new();
         page.write("src/a", b"1");
         page.archive("src", "x.zipit");
-        page.session.begin(Start::ExtractHere(page.path("x.zipit")));
+        page.session.begin(Start::ExtractHere(vec![page.path("x.zipit")]));
         assert!(matches!(page.next(), ToPage::Reading { .. }));
         assert!(matches!(page.after_working(), ToPage::Done { .. }));
         assert!(page.path("a").is_file());
-        page.session.begin(Start::ExtractToFolder(page.path("x.zipit")));
+        page.session.begin(Start::ExtractToFolder(vec![page.path("x.zipit")]));
         assert!(matches!(page.next(), ToPage::Reading { .. }));
         assert!(matches!(page.after_working(), ToPage::Done { .. }));
         assert!(page.path("x/a").is_file());
@@ -779,6 +948,143 @@ mod tests {
         assert!(matches!(page.next(), ToPage::Pack { .. }));
         page.session.begin(Start::Empty);
         assert_eq!(page.next(), ToPage::Start);
+    }
+
+    #[test]
+    fn several_archives_are_extracted_one_after_another() {
+        let page = Page::new();
+        page.write("src/a", b"12");
+        for name in ["1.zipit", "3.zipit"] {
+            page.archive("src", name);
+        }
+        page.write("2.zipit", b"nothing");
+        let all = ["1.zipit", "2.zipit", "3.zipit"].map(|name| page.path(name));
+        page.session.begin(Start::ExtractToFolder(all.to_vec()));
+        for (at, name) in ["1.zipit", "2.zipit", "3.zipit"].into_iter().enumerate() {
+            assert_eq!(page.next(), ToPage::Reading { title: name.into() });
+            if name != "2.zipit" {
+                let title = format!("Extracting {name}, {} of 3", at + 1);
+                assert_eq!(page.next(), ToPage::Working { title, packing: false });
+            }
+        }
+        let ToPage::Done { big, about, lines, left_out, .. } = page.next() else { panic!() };
+        assert_eq!((&*big, &*about), ("4 B", "2 files extracted from 2 archives"));
+        assert_eq!(lines, ["Finished, but 1 archive was left out"]);
+        assert_eq!((left_out.len(), &*left_out[0].0), (1, "2.zipit"));
+        assert!(left_out[0].1.starts_with("This isn't a zipit archive"), "{left_out:?}");
+        assert_eq!(page.session.result(), Some(page.path("1")));
+        assert_eq!(fs::read(page.path("3/a")).unwrap(), b"12");
+        assert!(page.session.may_close());
+        page.session.home();
+        assert_eq!(page.next(), ToPage::Start);
+    }
+
+    #[test]
+    fn if_none_of_several_archives_is_good_that_is_said() {
+        let page = Page::new();
+        let all = ["1.zipit", "2.zipit"].map(|name| page.write(name, b"nothing"));
+        page.session.begin(Start::ExtractHere(all.to_vec()));
+        page.next();
+        page.next();
+        let ToPage::Failed { title, detail } = page.next() else { panic!() };
+        assert_eq!(title, "Nothing was extracted");
+        for name in ["1.zipit: This isn't", "2.zipit: This isn't"] {
+            assert!(detail.contains(name), "{detail}");
+        }
+        page.session.back();
+        assert_eq!(page.next(), ToPage::Start);
+    }
+
+    /// Both contain a file with the same name.
+    #[test]
+    fn a_question_about_one_of_several_archives_says_which() {
+        let page = Page::new();
+        page.write("src/a", b"12");
+        page.archive("src", "1.zipit");
+        page.archive("src", "2.zipit");
+        let begin = || {
+            let all = ["1.zipit", "2.zipit"].map(|name| page.path(name));
+            page.session.begin(Start::ExtractHere(all.to_vec()));
+            page.next();
+            assert!(matches!(page.after_working(), ToPage::Reading { .. }));
+            let ToPage::Asking { title, .. } = page.after_working() else { panic!() };
+            assert_eq!(title, "1 file of 2.zipit already exists");
+        };
+        begin();
+        // It isn't finished yet, and dropped files can't get in between.
+        assert!(!page.session.may_close());
+        assert_eq!(page.next(), ToPage::AskToStop { title: "Stop extracting?".into() });
+        page.session.open(vec![page.path("src")]);
+        page.session.answer(Choice::KeepMine);
+        let ToPage::Done { about, lines, .. } = page.after_working() else { panic!() };
+        assert_eq!(about, "1 file extracted from 2 archives");
+        assert_eq!(lines[1..], ["1 file stayed as it was."]);
+
+        fs::remove_file(page.path("a")).unwrap();
+        begin();
+        page.session.back();
+        let ToPage::Failed { title, detail } = page.next() else { panic!() };
+        assert_eq!((&*title, &*detail), ("Stopped", "1 of 2 archives was extracted completely."));
+        page.session.back();
+        assert_eq!(page.next(), ToPage::Start);
+
+        fs::remove_file(page.path("a")).unwrap();
+        begin();
+        let (tx, rx) = channel();
+        page.session.stop_and(move || tx.send(()).unwrap());
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(page.session.may_close());
+    }
+
+    #[test]
+    fn cancelling_stops_all_of_several_archives() {
+        let page = Page::new();
+        for i in 0..3000 {
+            page.write(&format!("many/{i}"), b"1");
+        }
+        page.archive("many", "1.zipit");
+        for closing in [false, true] {
+            fs::copy(page.path("1.zipit"), page.path("2.zipit")).unwrap();
+            let all = ["1.zipit", "2.zipit"].map(|name| page.path(name));
+            page.session.begin(Start::ExtractToFolder(all.to_vec()));
+            page.next();
+            assert!(matches!(page.next(), ToPage::Working { .. }));
+            let (tx, rx) = channel();
+            if closing {
+                page.session.stop_and(move || tx.send(()).unwrap());
+                rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            } else {
+                page.session.back();
+            }
+            let ToPage::Failed { detail, .. } = page.next() else { panic!() };
+            assert_eq!(detail, "0 of 2 archives were extracted completely.");
+            assert!(page.told.recv_timeout(Duration::from_millis(300)).is_err());
+            let mut names = page.names();
+            names.sort();
+            assert_eq!(names, ["1.zipit", "2.zipit", "many"]);
+        }
+    }
+
+    #[test]
+    fn waiting_for_what_was_selected_can_be_cancelled() {
+        let page = Page::new();
+        let paths = vec![page.write("a.txt", b"x")];
+        for cancel in [true, false] {
+            let (tx, rx) = channel();
+            page.session.begin_with(move || rx.recv().unwrap());
+            assert_eq!(page.next(), ToPage::Reading { title: String::new() });
+            if cancel {
+                page.session.back();
+                assert_eq!(page.next(), ToPage::Start);
+            }
+            tx.send(Start::Pack(paths.clone())).unwrap();
+            if cancel {
+                assert!(page.told.recv_timeout(Duration::from_millis(300)).is_err());
+            } else {
+                assert_eq!(page.next(), ToPage::Reading { title: "a.txt".into() });
+                assert!(matches!(page.next(), ToPage::Pack { .. }));
+            }
+        }
     }
 
     #[test]

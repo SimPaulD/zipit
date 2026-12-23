@@ -116,6 +116,8 @@ impl App {
         // Behave as if the window were in front.
         app.send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }));
         app.wait("document.readyState === 'complete' && !!document.querySelector('.screen:not([hidden])')");
+        // The browser ignores keys and clicks before that.
+        app.wait("performance.getEntriesByName('first-contentful-paint').length > 0");
         app
     }
 
@@ -181,6 +183,11 @@ impl App {
 
     /// Clicks with the mouse, and fails if something else is in the way.
     fn click(&self, selector: &str) {
+        self.click_at(self.place(selector), 1);
+    }
+
+    /// The middle of what is shown there.
+    fn place(&self, selector: &str) -> (f64, f64) {
         let at = self.eval(&format!(
             "(() => {{
                 const e = document.querySelector({selector:?});
@@ -194,8 +201,14 @@ impl App {
         let (Some(x), Some(y)) = (at[0].as_f64(), at[1].as_f64()) else {
             panic!("{selector}: {at}")
         };
+        (x, y)
+    }
+
+    /// `count` is 2 for the second click of a double click.
+    fn click_at(&self, (x, y): (f64, f64), count: u32) {
         for kind in ["mousePressed", "mouseReleased"] {
-            let event = json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 });
+            let event =
+                json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": count });
             self.send("Input.dispatchMouseEvent", event);
         }
     }
@@ -340,6 +353,76 @@ fn many_selected_files_open_one_window() {
     assert_eq!(app.text("#pack h1"), "20 items");
     assert_eq!(app.text("#pack [data-text=about]"), "40 B in 20 files");
     assert_eq!(Path::new(&app.text("#pack .path")), dir.path().join("ü 00.zipit"));
+}
+
+#[test]
+fn many_selected_archives_are_extracted_in_one_window() {
+    let dir = Folder::new();
+    let archive = dir.archive();
+    let archives: Vec<_> = (0..5)
+        .map(|i| {
+            let copy = dir.path().join(format!("ü {i}.zipit"));
+            fs::copy(&archive, &copy).unwrap();
+            copy
+        })
+        .collect();
+    let starts: Vec<[&OsStr; 2]> =
+        archives.iter().map(|path| ["--extract-to-folder".as_ref(), path.as_ref()]).collect();
+    let starts: Vec<&[&OsStr]> = starts.iter().map(|args| &args[..]).collect();
+    let app = App::start_all(dir.path(), &starts);
+    app.screen("done");
+    assert_eq!(app.text("#done [data-text=about]"), "15 files extracted from 5 archives");
+    for i in 0..5 {
+        assert_eq!(fs::read(dir.path().join(format!("ü {i}/readme.txt"))).unwrap(), b"hello");
+    }
+}
+
+/// What a click hits may have changed by the time of the second one.
+#[test]
+fn a_double_click_is_not_two_choices() {
+    let dir = Folder::new();
+    {
+        let app = App::start(dir.path(), &[dir.slow(3).as_ref()]);
+        app.screen("pack");
+        let pack = app.place("#pack .primary");
+        app.click_at(pack, 1);
+        app.screen("working");
+        app.click_at(pack, 2);
+        app.wait("document.querySelector('#working').hidden");
+        app.screen("done");
+    }
+    let app = App::start(dir.path(), &[dir.archive().as_ref()]);
+    let folder = || app.string("document.querySelector('#folder').textContent");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    let first = app.place("#files > .folder");
+    app.click_at(first, 1);
+    app.wait("document.querySelector('#files .folder .name')?.textContent === 'levels'");
+    app.click_at(first, 2);
+    assert_eq!(folder(), "data");
+    // The same button may be clicked as fast as one likes.
+    app.click("#files > .folder");
+    assert_eq!(folder(), "data › levels");
+    let up = app.place("#up");
+    app.click_at(up, 1);
+    app.click_at(up, 2);
+    assert_eq!(folder(), "");
+}
+
+#[test]
+fn a_theme_that_cant_be_saved_does_not_disturb_the_work() {
+    let dir = Folder::new();
+    // The folder for the settings can't be created.
+    dir.write("settings", b"");
+    let app = App::start(dir.path(), &[dir.slow(3).as_ref()]);
+    app.screen("pack");
+    app.click("#pack .primary");
+    app.screen("working");
+    app.click("#settings");
+    app.click("[data-pick=pine]");
+    app.wait("document.querySelector('#themes').innerText.includes(\"The theme couldn't be saved\")");
+    assert_eq!(app.string("document.documentElement.dataset.theme"), "pine");
+    app.wait("document.querySelector('#working').hidden");
+    app.screen("done");
 }
 
 #[test]

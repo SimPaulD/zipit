@@ -7,6 +7,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
+    /// The drive was unplugged, or someone deleted the folder.
+    #[error("{} is no longer there", .0.display())]
+    Gone(PathBuf),
     #[error("this is not a zipit archive")]
     NotAnArchive,
     #[error("the archive is damaged: {0}")]
@@ -33,6 +36,23 @@ pub enum Error {
     Cancelled,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_problem_in_a_folder_that_is_gone_is_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let problem = || Error::Io { path: "x".into(), source: io::Error::other("odd") };
+        let there = dir.path().join("a.zipit");
+        assert!(matches!(problem().or_gone(dir.path(), &there), Error::Io { .. }));
+        let gone = dir.path().join("usb");
+        let file = gone.join("a.zipit");
+        assert!(matches!(problem().or_gone(&gone, &file), Error::Gone(path) if path == file));
+        assert!(matches!(Error::Cancelled.or_gone(&gone, &file), Error::Cancelled));
+    }
+}
+
 impl Error {
     pub(crate) fn damaged(what: impl Into<String>) -> Self {
         Error::Damaged(what.into())
@@ -44,6 +64,14 @@ impl Error {
             Error::Io { path, source } if path.as_os_str().is_empty() => {
                 Error::Io { path: at.to_path_buf(), source }
             }
+            other => other,
+        }
+    }
+
+    /// Says so if this went wrong because `folder`, which held `file`, has disappeared.
+    pub(crate) fn or_gone(self, folder: &Path, file: &Path) -> Self {
+        match self {
+            Error::Io { .. } if !folder.is_dir() => Error::Gone(file.to_path_buf()),
             other => other,
         }
     }

@@ -84,6 +84,67 @@ fn a_locked_file_is_skipped_and_listed() {
     assert!(index.entries.iter().any(|e| e.path == "a.txt"));
 }
 
+/// The files that can't be read now may be nowhere but in the old archive.
+#[test]
+fn an_incomplete_archive_never_replaces_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("src"), dir.path().join("a.zipit"));
+    tiny_tree(&src);
+    pack_to(&src, &out, Mode::Fast);
+    let old = fs::read(&out).unwrap();
+    let opts = PackOptions { overwrite: true, ..PackOptions::new(Mode::Fast) };
+    let hold = OpenOptions::new().read(true).share_mode(0).open(src.join("a.txt")).unwrap();
+    let report = pack(std::slice::from_ref(&src), &out, &opts, &()).unwrap();
+    assert!(fs::read(&out).unwrap() == old, "the old archive is gone");
+    assert_eq!(report.path, dir.path().join("a (2).zipit"));
+    assert_eq!((report.files, report.skipped.len()), (2, 1));
+    assert_eq!(index_of(&report.path).entries.len(), 4);
+    assert_eq!(listing(dir.path()), ["a (2).zipit", "a.zipit", "src"]);
+
+    drop(hold);
+    let report = pack(&[src], &out, &opts, &()).unwrap();
+    assert_eq!((report.path, report.files), (out, 3));
+}
+
+/// Like a USB stick that is pulled out.
+#[test]
+fn files_that_disappear_do_not_cost_the_old_archive() {
+    struct PullOut(PathBuf);
+    impl Progress for PullOut {
+        fn update(&self, _: u64, _: u64, _: u64) {
+            // Files that are being read stay a moment longer.
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("src"), dir.path().join("a.zipit"));
+    fs::create_dir(&src).unwrap();
+    for i in 0..60 {
+        fs::write(src.join(format!("{i}.jpg")), noise(&i.to_string(), 2_000_000)).unwrap();
+    }
+    pack_to(&src, &out, Mode::Fast);
+    let opts = PackOptions { overwrite: true, threads: 1, ..PackOptions::new(Mode::Fast) };
+    let report = pack(std::slice::from_ref(&src), &out, &opts, &PullOut(src.clone())).unwrap();
+    assert!(!report.skipped.is_empty(), "everything was read before it disappeared");
+    assert_ne!(report.path, out);
+    assert_eq!(index_of(&out).entries.len(), 60);
+}
+
+/// What can never be packed wasn't in the old archive either.
+#[test]
+fn names_that_can_not_be_packed_do_not_prevent_replacing() {
+    use std::os::windows::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("src"), dir.path().join("a.zipit"));
+    tiny_tree(&src);
+    fs::write(src.join(std::ffi::OsString::from_wide(&[0xD800])), "x").unwrap();
+    let opts = PackOptions { overwrite: true, ..PackOptions::new(Mode::Fast) };
+    for _ in 0..2 {
+        let report = pack(std::slice::from_ref(&src), &out, &opts, &()).unwrap();
+        assert_eq!((&report.path, report.skipped.len()), (&out, 1));
+    }
+}
+
 #[test]
 fn an_existing_archive_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();

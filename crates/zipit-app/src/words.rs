@@ -45,6 +45,13 @@ pub fn explain(error: &Error) -> Message {
             };
             (title, format!("{}\n{reason}", at(path)))
         }
+        Error::Gone(path) => (
+            "The drive or folder disappeared",
+            format!(
+                "{}\nThe work isn't complete. What ends in .zipit-part there can be deleted.",
+                at(path)
+            ),
+        ),
         Error::NotAnArchive => {
             ("This isn't a zipit archive", "It may be damaged, or be another type.".to_owned())
         }

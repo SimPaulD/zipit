@@ -182,11 +182,23 @@ $("up").addEventListener("click", () => {
 function menu(open) {
   $("themes").hidden = !open;
   $("settings").setAttribute("aria-expanded", open);
+  $("theme-problem").textContent = "";
   if (!open) return;
   for (const button of all("[data-pick]")) {
     button.setAttribute("aria-pressed", button.dataset.pick === theme);
     button.querySelector("i").dataset.theme = coloursOf(button.dataset.pick);
   }
+}
+
+/** Problems are shown here, because behind this a job may be running. */
+function pickTheme(name) {
+  useTheme(name);
+  menu(false);
+  $("settings").focus();
+  invoke("set_theme", { theme: name }).catch((problem) => {
+    menu(true);
+    $("theme-problem").textContent = String(problem);
+  });
 }
 
 // About
@@ -200,12 +212,21 @@ function about() {
   $("about").showModal();
 }
 
-/** Problems are shown here, because behind this a job may be running. */
+/** Problems are shown here for the same reason. */
 function showFile(file) {
   invoke("show_file", { file }).catch((problem) => ($("about-problem").textContent = String(problem)));
 }
 
 systemDark.addEventListener("change", () => useTheme(theme));
+
+// The second click of a double click may hit something that only appeared after the first:
+// "Cancel" is where "Pack" was. Clicking the same thing quickly several times is fine.
+let clicked;
+document.addEventListener("click", (event) => {
+  const hit = event.target.closest("button, [role=option]");
+  if (event.detail < 2) clicked = hit;
+  else if (hit !== clicked) event.stopImmediatePropagation();
+}, true);
 
 document.addEventListener("click", ({ target }) => {
   const button = target.closest("button");
@@ -219,12 +240,8 @@ document.addEventListener("click", ({ target }) => {
   else if (button === $("about-zipit")) about();
   else if (button === $("about-close")) $("about").close();
   else if (file) showFile(file);
-  else if (pick) {
-    useTheme(pick);
-    call("set_theme", { theme: pick });
-    menu(false);
-    $("settings").focus();
-  } else if (picked) {
+  else if (pick) pickTheme(pick);
+  else if (picked) {
     mode = picked;
     for (const other of all("[data-mode]")) other.setAttribute("aria-pressed", other === button);
   }

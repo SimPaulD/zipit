@@ -18,6 +18,7 @@ use crate::codec::{PackedBlock, compress_block, store_block, workers_for};
 use crate::format::{
     BlockInfo, ChunkRef, Entry, EntryKind, Index, looks_like_archive, write_header, write_index,
 };
+use crate::names::another_name;
 use crate::scan::{ItemKind, Scan, scan};
 use crate::{Error, Mode, Progress, Result, Skipped, winfs};
 
@@ -43,6 +44,9 @@ impl PackOptions {
 
 #[derive(Debug)]
 pub struct PackReport {
+    /// The archive. Not the one that was asked for if that one would have been replaced by
+    /// an incomplete one.
+    pub path: PathBuf,
     pub files: u64,
     pub raw_bytes: u64,
     pub packed_bytes: u64,
@@ -52,7 +56,8 @@ pub struct PackReport {
 /// Packs `inputs` into a new archive at `out`.
 ///
 /// The archive appears under its final name only once it is complete. Files that can't
-/// be read are left out and listed in the report.
+/// be read are left out and listed in the report. Such an archive replaces no other one,
+/// because that may hold the only copy; it gets another name.
 pub fn pack(
     inputs: &[PathBuf],
     out: &Path,
@@ -76,12 +81,16 @@ pub fn pack(
 
     let io_error = |source| Error::Io { path: out.to_path_buf(), source };
     let (part, file) = PartFile::create(part_path).map_err(io_error)?;
+    let folder = std::path::absolute(out).map_err(io_error)?;
+    let folder = folder.parent().unwrap_or(&folder);
+    let io_error = |source| io_error(source).or_gone(folder, out);
     let mut file = BufWriter::with_capacity(1 << 20, file);
     write_header(&mut file).map_err(io_error)?;
 
     let total = scan.total_bytes;
-    let Packed { blocks, chunks, entries, skipped } =
-        run_pipeline(scan, &mut file, opts, progress).map_err(|e| e.at(out))?;
+    let Packed { blocks, chunks, entries, skipped, unreadable } =
+        run_pipeline(scan, &mut file, opts, progress)
+            .map_err(|e| e.at(out).or_gone(folder, out))?;
     let index_offset = blocks.last().map_or(16, |b| b.offset + u64::from(b.packed_len));
     let index = Index { blocks, chunks, entries };
     write_index(&mut file, &index, index_offset).map_err(io_error)?;
@@ -90,7 +99,9 @@ pub fn pack(
     let packed_bytes = file.metadata().map_err(io_error)?.len();
     drop(file);
 
-    part.rename_to(out, opts.overwrite)?;
+    let keep_old = unreadable && opts.overwrite && out.exists();
+    let path = if keep_old { another_name(out) } else { out.to_path_buf() };
+    part.rename_to(&path, opts.overwrite).map_err(|e| e.or_gone(folder, out))?;
     progress.update(total, total, packed_bytes);
 
     let sizes = index.entries.iter().filter_map(|e| match e.kind {
@@ -98,7 +109,7 @@ pub fn pack(
         _ => None,
     });
     let (files, raw_bytes) = sizes.fold((0, 0), |(n, sum), size| (n + 1, sum + size));
-    Ok(PackReport { files, raw_bytes, packed_bytes, skipped })
+    Ok(PackReport { path, files, raw_bytes, packed_bytes, skipped })
 }
 
 fn part_path(out: &Path) -> PathBuf {
@@ -154,6 +165,7 @@ struct Packed {
     chunks: Vec<ChunkRef>,
     entries: Vec<Entry>,
     skipped: Vec<Skipped>,
+    unreadable: bool,
 }
 
 struct Job {
@@ -235,8 +247,7 @@ fn run_pipeline(
         let written = writer.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         // When writing fails, reading stops too; the writer knows the real reason.
         let blocks = written?;
-        let (chunks, entries, skipped) = read?;
-        Ok(Packed { blocks, chunks, entries, skipped })
+        Ok(Packed { blocks, ..read? })
     })
 }
 
@@ -286,7 +297,7 @@ fn read_files(
     jobs: Sender<Job>,
     permits: Receiver<()>,
     stop: Stop,
-) -> Result<(Vec<ChunkRef>, Vec<Entry>, Vec<Skipped>)> {
+) -> Result<Packed> {
     let read = Cell::new(0);
     let mut before = 0;
     let mut emit = |block: RawBlock| {
@@ -300,7 +311,7 @@ fn read_files(
     };
     let mut builder = BlockBuilder::new(mode.block_size(), scan.total_bytes);
     let mut entries = Vec::with_capacity(scan.items.len());
-    let mut skipped = scan.skipped;
+    let (mut skipped, mut unreadable) = (scan.skipped, scan.unreadable);
     let mut group = None;
     for item in scan.items {
         if stop() {
@@ -323,6 +334,7 @@ fn read_files(
                     Ok((size, runs)) => EntryKind::File { size, runs },
                     Err(_) if stop() => return Err(Error::Cancelled),
                     Err(e) => {
+                        unreadable = true;
                         skipped.push(Skipped { path: item.source, reason: e.to_string() });
                         continue;
                     }
@@ -338,7 +350,7 @@ fn read_files(
         });
     }
     let chunks = builder.finish(&mut emit)?;
-    Ok((chunks, entries, skipped))
+    Ok(Packed { blocks: Vec::new(), chunks, entries, skipped, unreadable })
 }
 
 /// Adds up the bytes read from every file, and stops reading when asked to.

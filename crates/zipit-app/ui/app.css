@@ -90,6 +90,7 @@ h1 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; 
 .themes button[aria-pressed="true"] { font-weight: 600; }
 .themes button[aria-pressed="true"]::after { content: "✓" / ""; margin-left: auto; }
 .themes i { width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--line); background: linear-gradient(90deg, var(--bg) 50%, var(--accent) 50%); }
+.themes p:not(:empty) { padding: 7px 10px; }
 .themes .about { margin-top: 6px; padding: 10px 10px 7px 36px; border-top: 1px solid var(--line); border-radius: 0 0 5px 5px; }
 
 /* "Stop packing?" and "About zipit" */

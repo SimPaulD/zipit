@@ -1,7 +1,7 @@
 //! Finds what to pack, recognises file kinds by content, and picks the order.
 
 use std::fs::{self, File, Metadata};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -43,6 +43,8 @@ pub struct ScanItem {
 pub struct Scan {
     pub items: Vec<ScanItem>,
     pub skipped: Vec<Skipped>,
+    /// Whether some of `skipped` could have been packed if Windows had let us read it.
+    pub unreadable: bool,
     pub excluded: Vec<PathBuf>,
     pub total_bytes: u64,
 }
@@ -155,6 +157,11 @@ fn input_name(input: &Path) -> Option<String> {
 }
 
 impl Scan {
+    fn unreadable(&mut self, path: &Path, error: impl ToString) {
+        self.unreadable = true;
+        self.skip(path, &error.to_string());
+    }
+
     fn skip(&mut self, path: &Path, reason: &str) {
         self.skipped.push(Skipped { path: path.to_path_buf(), reason: reason.to_owned() });
     }
@@ -175,7 +182,7 @@ impl Scan {
                 Ok(entry) => entry,
                 Err(e) => {
                     let path = e.path().unwrap_or(root).to_path_buf();
-                    self.skip(&path, &e.to_string());
+                    self.unreadable(&path, e);
                     continue;
                 }
             };
@@ -210,8 +217,9 @@ impl Scan {
                 continue;
             }
             match read_item(entry.path(), stored, entry.depth() == 0) {
-                Ok(item) => self.items.push(item),
-                Err(reason) => self.skip(entry.path(), &reason),
+                Ok(Ok(item)) => self.items.push(item),
+                Ok(Err(reason)) => self.skip(entry.path(), reason),
+                Err(e) => self.unreadable(entry.path(), e),
             }
         }
         Ok(())
@@ -254,20 +262,21 @@ fn stored_name(prefix: &str, relative: &Path) -> Option<String> {
     Some(name)
 }
 
-/// An input that is itself a link is packed as what it points to.
+/// The item, or why it can't be packed even though it can be read. An input that is itself
+/// a link is packed as what it points to.
 fn read_item(
     source: &Path,
     stored: String,
     is_input: bool,
-) -> std::result::Result<ScanItem, String> {
-    let meta = if is_input { fs::metadata(source) } else { fs::symlink_metadata(source) };
-    let meta = meta.map_err(|e| e.to_string())?;
+) -> io::Result<std::result::Result<ScanItem, &'static str>> {
+    let meta = if is_input { fs::metadata(source)? } else { fs::symlink_metadata(source)? };
     let kind = if meta.is_symlink() {
-        let target = fs::read_link(source).map_err(|e| e.to_string())?;
-        let target =
-            target.to_str().ok_or("the link's target isn't valid Unicode")?.replace('\\', "/");
+        let target = fs::read_link(source)?;
+        let Some(target) = target.to_str().map(|target| target.replace('\\', "/")) else {
+            return Ok(Err("the link's target isn't valid Unicode"));
+        };
         if !link_stays_inside(&stored, &target) {
-            return Err("link points outside the folder".to_owned());
+            return Ok(Err("link points outside the folder"));
         }
         ItemKind::Link { target, is_dir: meta.file_type().is_symlink_dir() }
     } else if meta.is_dir() {
@@ -276,14 +285,14 @@ fn read_item(
         ItemKind::File { size: meta.len(), kind: FileKind::Other }
     };
     let flags = meta.file_attributes();
-    Ok(ScanItem {
+    Ok(Ok(ScanItem {
         source: source.to_path_buf(),
         stored,
         kind,
         modified_ns: modified_ns(&meta),
         readonly: flags & winfs::READONLY != 0,
         hidden: flags & winfs::HIDDEN != 0,
-    })
+    }))
 }
 
 /// Nanoseconds since 1970. Dates outside 1677 to 2262 don't fit and become 1970.

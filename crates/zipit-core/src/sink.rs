@@ -18,6 +18,7 @@ use rayon::prelude::*;
 
 use crate::format::{Entry, EntryKind};
 use crate::safe_path::{fold_case, link_stays_inside, safe_join};
+use crate::words::count;
 use crate::{Error, Progress, Result, Skipped, go_on, winfs};
 
 /// What to do with files that are already in the destination.
@@ -359,8 +360,13 @@ impl<'a> Sink<'a> {
                 );
             }
         }
+        if !self.root.is_dir() {
+            return Err(Error::Gone(self.dest.clone()));
+        }
         // From here on nothing is unfinished, whatever happens to the name.
         self.finished = true;
+        report.skipped = std::mem::take(&mut *lock(&self.skipped));
+        report.skipped.sort_by(|a, b| a.path.cmp(&b.path));
         if self.root != self.dest {
             let rename = || winfs::rename_new(&self.root, &self.dest);
             winfs::patiently(Duration::from_secs(5), rename).map_err(|e| Error::Io {
@@ -368,14 +374,16 @@ impl<'a> Sink<'a> {
                 source: io::Error::new(
                     e.kind(),
                     format!(
-                        "everything was extracted here, but the folder could not be renamed to {}: {e}",
+                        "{} extracted here, but the folder could not be renamed to {}: {e}",
+                        match report.skipped.len() as u64 {
+                            0 => "everything was".to_owned(),
+                            n => format!("all but {} were", count(n, "item")),
+                        },
                         self.dest.display()
                     ),
                 ),
             })?;
         }
-        report.skipped = std::mem::take(&mut *lock(&self.skipped));
-        report.skipped.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(report)
     }
 
@@ -392,11 +400,14 @@ impl<'a> Sink<'a> {
         Error::damaged(format!("{} has more data than its size says", self.entries[entry].path))
     }
 
-    /// A full drive stops everything; other problems only concern this file.
+    /// A drive that is full or gone stops everything; other problems only concern this file.
     fn failed(&self, entry: usize, e: io::Error) -> Result<()> {
         self.fail(entry, &e.to_string());
         if e.kind() == io::ErrorKind::StorageFull {
             return Err(Error::Io { path: self.dest.clone(), source: e });
+        }
+        if !self.root.is_dir() {
+            return Err(Error::Gone(self.dest.clone()));
         }
         Ok(())
     }
@@ -704,6 +715,29 @@ mod tests {
         let skipped = sink.finish().unwrap().skipped;
         assert_eq!(skipped.len(), 3);
         assert_eq!(listing(dir.path()), ["out", r"out\A.txt", r"out\ok", r"out\ok\b"]);
+    }
+
+    /// Someone else creates the folder during the work.
+    #[test]
+    fn if_the_name_is_taken_the_message_says_what_is_missing() {
+        for (bad, says) in [(0, "everything was"), (1, "all but 1 item"), (2, "all but 2 items")] {
+            let dir = tempfile::tempdir().unwrap();
+            let entries = [file("a", 1), file("b", 1), file("c", 1)];
+            let dest = dir.path().join("out");
+            let wanted = all(&entries);
+            let sink = Sink::prepare(&dest, &entries, &wanted, Existing::Stop, None, &()).unwrap();
+            for i in 0..3 {
+                if i < bad {
+                    sink.fail(i, "damaged");
+                } else {
+                    sink.write_at(i, 0, b"1").unwrap();
+                }
+            }
+            fs::write(&dest, "").unwrap();
+            let problem = sink.finish().unwrap_err().to_string();
+            assert!(problem.contains(says), "{problem}");
+            assert_eq!(listing(&dir.path().join("out.zipit-part")).len(), 3 - bad);
+        }
     }
 
     #[test]

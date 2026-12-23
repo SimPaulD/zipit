@@ -43,10 +43,12 @@ pub struct Position {
     pub seconds_left: Option<u64>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Summary {
     /// The new archive, or the folder with the extracted files.
     pub path: PathBuf,
+    /// How many archives were extracted.
+    pub archives: u64,
     pub files: u64,
     pub bytes: u64,
     /// The size of the new archive.
@@ -55,6 +57,10 @@ pub struct Summary {
     pub kept: u64,
     /// What was left out, and why.
     pub skipped: Vec<(String, String)>,
+    /// Archives that could not be extracted at all, and why.
+    pub failed: Vec<(String, String)>,
+    /// The old archive, if the new one was too incomplete to replace it.
+    pub not_replaced: Option<PathBuf>,
 }
 
 impl Job {
@@ -64,12 +70,13 @@ impl Job {
                 let options = PackOptions { overwrite, ..PackOptions::new(mode) };
                 match pack(&paths, &dest, &options, progress) {
                     Ok(report) => Event::Finished(Summary {
-                        path: dest,
+                        not_replaced: (report.path != dest).then_some(dest),
+                        path: report.path,
                         files: report.files,
                         bytes: report.raw_bytes,
                         packed: Some(report.packed_bytes),
-                        kept: 0,
                         skipped: in_words(report.skipped),
+                        ..Summary::default()
                     }),
                     Err(Error::OutputExists(path)) if !overwrite && path.is_file() => {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -83,11 +90,12 @@ impl Job {
                 match extract(&archive, &dest, &options, progress) {
                     Ok(report) => Event::Finished(Summary {
                         path: dest,
+                        archives: 1,
                         files: report.files,
                         bytes: report.bytes,
-                        packed: None,
                         kept: report.kept_existing,
                         skipped: in_words(report.skipped),
+                        ..Summary::default()
                     }),
                     Err(Error::WouldOverwrite(files)) => {
                         let inside = |file: &PathBuf| {

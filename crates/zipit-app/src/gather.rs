@@ -5,6 +5,7 @@
 //! lock. Whoever holds the lock takes all notes. It looks once more after letting go of the
 //! lock, so a note left at the last moment is never lost.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
@@ -18,39 +19,55 @@ use std::{process, thread};
 pub struct Gathering {
     folder: PathBuf,
     lock: File,
-    /// Older notes were left by a run that crashed.
-    since: SystemTime,
+    started: SystemTime,
 }
 
 impl Gathering {
     /// Leaves a note for the others. Returns nothing if another process is collecting.
     pub fn join(folder: &Path, paths: &[PathBuf]) -> io::Result<Option<Self>> {
         fs::create_dir_all(folder)?;
-        let since = SystemTime::now() - Duration::from_secs(60);
+        let started = SystemTime::now();
         leave_note(folder, paths)?;
         let folder = folder.to_path_buf();
-        Ok(try_lock(&folder)?.map(|lock| Self { folder, lock, since }))
+        Ok(try_lock(&folder)?.map(|lock| Self { folder, lock, started }))
     }
 
-    /// Every path, once nobody has left a note for as long as `quiet`.
+    /// Every path, once nobody has left a note for as long as `quiet`. Notes are taken as
+    /// they come: if the window is closed meanwhile, the next one must not find them.
     pub fn all(self, quiet: Duration) -> Vec<PathBuf> {
-        let Self { folder, mut lock, since } = self;
+        let Self { folder, mut lock, started } = self;
+        // Older notes were left by a run that crashed.
+        let since = started - Duration::from_secs(60);
         let start = Instant::now();
         let mut paths = Vec::new();
+        let mut taken = HashSet::new();
+        let mut newest = started;
         loop {
-            let is_new = |note: &PathBuf| age(note).is_some_and(|age| age < quiet);
-            while notes(&folder).iter().any(is_new) && start.elapsed() < LONGEST {
+            loop {
+                let mut in_use = false;
+                for note in notes(&folder) {
+                    let date = modified(&note).unwrap_or(since);
+                    if date > since && !taken.contains(&note) {
+                        let Ok(more) = read_note(&note) else {
+                            in_use = true; // perhaps by a virus scanner, for a moment
+                            continue;
+                        };
+                        paths.extend(more);
+                        newest = newest.max(date);
+                    }
+                    // If it can't be deleted, it is too old for the next run.
+                    let _ = fs::remove_file(&note);
+                    taken.insert(note);
+                }
+                let waited = newest.elapsed().unwrap_or_default();
+                if (waited >= quiet && !in_use) || start.elapsed() > LONGEST {
+                    break;
+                }
                 thread::sleep(Duration::from_millis(10));
             }
-            for note in notes(&folder) {
-                if modified(&note).is_some_and(|date| date > since) {
-                    paths.extend(read_note(&note).unwrap_or_default());
-                }
-                // If it can't be deleted, it is too old for the next run.
-                let _ = fs::remove_file(note);
-            }
             drop(lock);
-            if notes(&folder).is_empty() {
+            let is_done = notes(&folder).iter().all(|note| taken.contains(note));
+            if is_done || start.elapsed() > LONGEST {
                 break;
             }
             match try_lock(&folder) {
@@ -122,10 +139,6 @@ fn notes(folder: &Path) -> Vec<PathBuf> {
 
 fn modified(note: &Path) -> Option<SystemTime> {
     note.metadata().and_then(|meta| meta.modified()).ok()
-}
-
-fn age(note: &Path) -> Option<Duration> {
-    Some(modified(note)?.elapsed().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -200,6 +213,43 @@ mod tests {
         let start = Instant::now();
         assert_eq!(gathering.all(QUIET), paths([1]));
         assert!(start.elapsed() < QUIET / 2, "{:?}", start.elapsed());
+    }
+
+    /// Its files would be packed together with what is selected next.
+    #[test]
+    fn a_window_that_is_closed_early_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let gathering = Gathering::join(dir.path(), &paths([1])).unwrap().unwrap();
+        thread::scope(|s| {
+            let all = s.spawn(|| gathering.all(QUIET));
+            let start = Instant::now();
+            while !notes(dir.path()).is_empty() {
+                assert!(start.elapsed() < QUIET * 2 / 3, "the note is still there");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!all.is_finished());
+            assert_eq!(all.join().unwrap(), paths([1]));
+        });
+    }
+
+    /// Virus scanners like to look at new files.
+    #[test]
+    fn a_note_that_is_in_use_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let gathering = Gathering::join(dir.path(), &paths([1])).unwrap().unwrap();
+        let note = notes(dir.path()).remove(0);
+        let hold = File::options().read(true).share_mode(0).open(note).unwrap();
+        thread::scope(|s| {
+            let all = s.spawn(|| gathering.all(Duration::ZERO));
+            thread::sleep(Duration::from_millis(50));
+            // If the lock was free for a moment, another one would open a window as well.
+            for _ in 0..2000 {
+                assert!(try_lock(dir.path()).unwrap().is_none(), "nobody is collecting");
+            }
+            assert!(Gathering::join(dir.path(), &paths([2])).unwrap().is_none());
+            drop(hold);
+            assert_eq!(all.join().unwrap(), paths([1, 2]));
+        });
     }
 
     #[test]

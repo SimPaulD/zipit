@@ -161,14 +161,17 @@ fn run_pack(
         }
         other => explain(other, &out),
     })?;
-    let name = out.file_name().map_or(&*out, Path::new);
+    let name_of = |path: &Path| shown(path.file_name().map_or(path, Path::new));
+    let name = name_of(&report.path);
     println!(
-        "{}: {}, was {} ({})",
-        shown(name),
+        "{name}: {}, was {} ({})",
         size(report.packed_bytes),
         size(report.raw_bytes),
         saving(report.raw_bytes, report.packed_bytes)
     );
+    if report.path != out {
+        eprintln!("{} was not replaced, because the new archive is incomplete.", name_of(&out));
+    }
     Ok(report.skipped)
 }
 

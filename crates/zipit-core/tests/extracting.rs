@@ -2,11 +2,11 @@ mod common;
 
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::*;
 use zipit_core::format::{EntryKind, write_index};
-use zipit_core::{Archive, Error, Existing, ExtractOptions, Mode, extract, test_archive};
+use zipit_core::{Archive, Error, Existing, ExtractOptions, Mode, Progress, extract, test_archive};
 use zipit_testkit::{clear_readonly, compare_trees, noise, sample_tree};
 
 const MODES: [Mode; 3] = [Mode::Fast, Mode::Balanced, Mode::Max];
@@ -224,6 +224,32 @@ fn cancelling_a_new_folder_leaves_nothing_behind() {
     let result = extract(&Archive::open(&out).unwrap(), &dest, &opts, &CancelSoon::default());
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(listing(dir.path()), ["a.zipit", "src"]);
+}
+
+/// Like a USB stick that is pulled out.
+#[test]
+fn a_destination_that_disappears_ends_the_work() {
+    struct PullOut(PathBuf);
+    impl Progress for PullOut {
+        fn update(&self, _: u64, _: u64, _: u64) {
+            // Files that are being written stay a moment longer.
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("src"), dir.path().join("a.zipit"));
+    fs::create_dir(&src).unwrap();
+    for i in 0..60 {
+        fs::write(src.join(format!("{i}.jpg")), noise(&i.to_string(), 500_000)).unwrap();
+    }
+    pack_to(&src, &out, Mode::Fast);
+    let archive = Archive::open(&out).unwrap();
+    let (new, existing) = (dir.path().join("new"), dir.path().join("existing"));
+    fs::create_dir(&existing).unwrap();
+    for (dest, root) in [(&new, dir.path().join("new.zipit-part")), (&existing, existing.clone())] {
+        let result = extract(&archive, dest, &options(Existing::Stop), &PullOut(root));
+        assert!(matches!(&result, Err(Error::Gone(path)) if path == dest), "{result:?}");
+    }
 }
 
 #[test]
