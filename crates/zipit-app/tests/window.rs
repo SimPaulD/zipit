@@ -1022,9 +1022,36 @@ fn about_shows_the_version_and_the_licences() {
 #[test]
 fn nothing_is_sent_anywhere() {
     let dir = Folder::new();
-    let mut app = App::start(dir.path(), &[]);
+    let app = App::start(dir.path(), &[]);
     app.screen("start");
     sleep(Duration::from_secs(2));
+    assert_eq!(asked_for(app, &dir), Vec::<String>::new());
+}
+
+#[test]
+fn opening_and_extracting_sends_nothing_anywhere() {
+    std::thread::scope(|threads| {
+        for (from, name) in [
+            ("v1-balanced.zipit", "a.zipit"),
+            ("zip/explorer.zip", "a.zip"),
+            ("7z/nanazip-lzma2.7z", "a.7z"),
+            ("rar/rar5_win32.rar", "a.rar"),
+            ("tar/windows.tar.gz", "a.tar.gz"),
+        ] {
+            threads.spawn(move || {
+                let dir = Folder::new();
+                let app = App::start(dir.path(), &[dir.sample(from, name).as_ref()]);
+                app.screen("open");
+                app.press("Enter");
+                app.screen("done");
+                assert_eq!(asked_for(app, &dir), Vec::<String>::new(), "{name}");
+            });
+        }
+    });
+}
+
+/// Closes the window and lists every address it asked for that isn't its own.
+fn asked_for(mut app: App, dir: &Folder) -> Vec<String> {
     app.click("[data-call=close]");
     until("the window to close", || app.process.try_wait().unwrap());
     // The browser component ends a moment later and completes its log.
@@ -1046,7 +1073,7 @@ fn nothing_is_sent_anywhere() {
         }
     }
     assert!(log["events"].to_string().contains("http://tauri.localhost/app.js"));
-    assert_eq!(asked, Vec::<String>::new());
+    asked
 }
 
 /// If the browser component crashes, it would send a report to Microsoft.
