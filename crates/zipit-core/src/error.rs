@@ -1,0 +1,36 @@
+use std::io;
+use std::path::PathBuf;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
+    #[error("this is not a zipit archive")]
+    NotAnArchive,
+    #[error("the archive is damaged: {0}")]
+    Damaged(String),
+    #[error("this archive was made by a newer version of zipit")]
+    NewerVersion,
+    #[error("{} already exists", .0.display())]
+    OutputExists(PathBuf),
+    #[error("{} existing files would be overwritten", .0.len())]
+    WouldOverwrite(Vec<PathBuf>),
+    #[error("not enough free space: {needed} bytes needed, {free} available")]
+    NotEnoughSpace { needed: u64, free: u64 },
+    #[error("the archive has no file or folder named {0}")]
+    NoSuchEntry(String),
+    #[error("there is nothing to pack")]
+    NothingToPack,
+    #[error("compression failed: {0}")]
+    Compression(String),
+    #[error("cancelled")]
+    Cancelled,
+}
+
+impl Error {
+    pub(crate) fn damaged(what: impl Into<String>) -> Self {
+        Error::Damaged(what.into())
+    }
+}
