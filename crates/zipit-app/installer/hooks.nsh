@@ -21,6 +21,20 @@ SetCompressorDictSize 32
   !insertmacro ${DO} "bz2" "BZ2 archive"
   !insertmacro ${DO} "xz" "XZ archive"
   !insertmacro ${DO} "zst" "ZST archive"
+  !insertmacro ${DO} "lz4" "LZ4 archive"
+  !insertmacro ${DO} "br" "Brotli archive"
+  !insertmacro ${DO} "lz" "LZ archive"
+  !insertmacro ${DO} "lzma" "LZMA archive"
+  !insertmacro ${DO} "z" "Z archive"
+  !insertmacro ${DO} "iso" "Disc image"
+  !insertmacro ${DO} "cab" "Cabinet"
+  !insertmacro ${DO} "wim" "Windows image"
+  !insertmacro ${DO} "cpio" "CPIO archive"
+  !insertmacro ${DO} "deb" "Debian package"
+  !insertmacro ${DO} "rpm" "RPM package"
+  !insertmacro ${DO} "lzh" "LZH archive"
+  !insertmacro ${DO} "lha" "LHA archive"
+  !insertmacro ${DO} "arj" "ARJ archive"
 !macroend
 
 ; An entry of the right-click menu for the files of KIND.

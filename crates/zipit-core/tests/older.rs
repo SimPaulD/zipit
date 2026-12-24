@@ -513,6 +513,7 @@ fn make_samples() {
     let write = |name: &str, bytes: Vec<u8>| fs::write(fixtures("unix").join(name), bytes).unwrap();
     write("octal.cpio.xz", xz(&cpio("cpio")));
     write("binary.cpio.xz", xz(&cpio("bin")));
+    write("notes.txt.lzma", lzma(&small_tree()["notes.txt"]));
     write("package.deb", deb("data.tar.xz", &xz(&windows_tar(&["--format", "pax"]))));
     write("package.rpm", rpm(&gz(&cpio("newc"))));
 }

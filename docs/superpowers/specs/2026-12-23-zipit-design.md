@@ -178,7 +178,8 @@ Asked for while stage 2b was being built: "add all the features NanaZip has but 
 | Splits archives, makes self-extracting ones, deletes the originals afterwards | The same. Originals go to the recycle bin, and only after the archive was tested | 2c |
 | Adds, deletes and renames inside an archive | The same, and the old archive stays until the new one is complete | 2d |
 | Checksums in the right-click menu | SHA-256 and the others people publish, with a field to compare | 2d |
-| Opens about 50 more types, such as `.iso`, `.cab`, `.wim` and disk images | Those people meet: `.iso`, `.cab`, `.wim`, `.lzh`, `.arj`, `.cpio`, `.deb`, `.rpm`, `.dmg`, `.vhd` and `.vhdx`, `.lz4`, `.br`, `.lz` | 2d |
+| Opens about 50 more types, such as `.iso`, `.cab`, `.wim` and disk images | Those people meet: `.iso`, `.cab`, `.wim`, `.lzh`, `.arj`, `.cpio`, `.deb`, `.rpm`, `.lz4`, `.br`, `.lz`, `.lzma`, `.Z`, and self-extracting archives | 2d |
+| Disk images | `.dmg`, `.vhd` and `.vhdx`, after the release | 2f |
 
 **Left out (call):** sending by email, the benchmark, formats nobody else reads (`lizard`, `lz5`), and looking inside program files. Everything new follows the window's rules: one main button per screen, and technical settings only on the command line. Stages 2c and 2d each get a plan to approve first, because passwords and changing archives can lose data if done wrong.
 

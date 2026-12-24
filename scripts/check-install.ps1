@@ -44,7 +44,8 @@ public static string[] OpenWith(string type) {
 $Setup = (Resolve-Path $Setup).Path
 if ($Old) { $Old = (Resolve-Path $Old).Path }
 # What zipit can open besides its own files.
-$types = 'zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst'
+$newer = 'lz4', 'br', 'lz', 'lzma', 'z', 'iso', 'cab', 'wim', 'cpio', 'deb', 'rpm', 'lzh', 'lha', 'arj'
+$types = @('zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst') + $newer
 $app = "$env:LOCALAPPDATA\zipit"
 $settings = "$env:APPDATA\zipit"
 $work = Join-Path $env:TEMP ("zipit check " + [guid]::NewGuid().ToString('N').Substring(0, 6))
@@ -92,6 +93,12 @@ function Get-State {
     }
 }
 function Get-Handlers { foreach ($type in $types) { "$type $([Zipit.Native]::Default(".$type"))" } }
+# The types that had an app before and have another one now. Windows itself opens a type that
+# had none with the only app that knows it.
+function Get-Changed {
+    $now = @(Get-Handlers)
+    $handlers | Where-Object { $now -notcontains $_ -and $_ -notlike '*| Unknown' }
+}
 # The types that "Open with" doesn't offer zipit for.
 function Get-NotOffered { $types | Where-Object { [Zipit.Native]::OpenWith(".$_") -notcontains "$app\zipit-app.exe" } }
 
@@ -184,7 +191,7 @@ try {
     }
     $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\zipit.lnk"
     Test-That 'Start menu entry' (Test-Path $link)
-    $changed = @(Compare-Object $handlers @(Get-Handlers) | ForEach-Object InputObject)
+    $changed = @(Get-Changed)
     Test-That 'other archive types keep their app' ($changed.Count -eq 0) ($changed -join "`n        ")
     $not = @(Get-NotOffered)
     Test-That '"Open with" offers zipit for all of them' ($not.Count -eq 0) "$not"
@@ -287,6 +294,38 @@ try {
         Test-That "zipit.test works for .$kind" (Wait-Window 'Everything in this archive is fine')
         Close-Windows
     }
+
+    # One of each newer type. Windows' tar.exe makes two of them, the others are the project's samples.
+    $samples = "$PSScriptRoot\..\crates\zipit-core\tests\fixtures"
+    $from = @{ lz4 = 'tar\notes.txt.lz4'; br = 'tar\notes.txt.br'; lz = 'tar\windows.tar.lz'
+        lzma = 'unix\notes.txt.lzma'; z = 'tar\windows.tar.Z'; cab = 'cab\mszip.cab'; wim = 'wim\nanazip.wim'
+        deb = 'unix\package.deb'; rpm = 'unix\package.rpm'; lzh = 'lzh\level1.lzh'; lha = 'lzh\level1.lzh'
+        arj = 'arj\method1.arj' }
+    Set-Content "$work\a.txt" 'hello'
+    foreach ($kind in $newer) {
+        $place = "$work\newer $kind"
+        New-Item -ItemType Directory $place | Out-Null
+        if ($from[$kind]) { Copy-Item "$samples\$($from[$kind])" "$place\sample.$kind" }
+        else {
+            $format = $(if ($kind -eq 'iso') { 'iso9660' } else { $kind })
+            & "$env:SystemRoot\System32\tar.exe" --format $format -c -f "$place\sample.$kind" -C $work a.txt
+        }
+        $menu = Get-Menu "$place\sample.$kind"
+        $missing = @('Extract here', 'Extract to folder', 'Test' | Where-Object { $menu -notcontains $_ })
+        Test-That ".$kind has the menu entries" ($missing.Count -eq 0) "missing: $missing"
+        if ($missing) { continue }
+        Invoke-Menu $place "*.$kind" 'zipit.here'
+        Test-That "and can be extracted" (Wait-For 'a file' {
+            Get-ChildItem $place -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+                $_.Name -ne "sample.$kind" -and $_.FullName -notlike '*.zipit-part*' }
+        })
+        Close-Windows
+    }
+
+    & "$app\zipit.exe" add "$kinds\one.zip" "$samples\README.md" | Out-Null
+    $list = & "$app\zipit.exe" list "$kinds\one.zip" | Out-String
+    Test-That 'a .zip can be changed' ($LASTEXITCODE -eq 0 -and $list -match 'README.md' -and $list -match 'a.txt') $list
+    Remove-Item "$work\a.txt"
 
     Invoke-Menu $kinds '*.zip' 'zipit.checksum'
     Test-That 'Checksum works' (Wait-Window 'Checksum')
