@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::SystemTime;
 
@@ -334,6 +335,14 @@ fn decompressed<'a>(
         _ => return Err(Error::NotAnArchive),
     };
     Ok(Watched { decoder, position, total: parts.len(), progress, counts })
+}
+
+/// Unpacks a single compressed file, which checks it, and returns its size.
+pub(crate) fn unpacked_size(path: &Path, progress: &dyn Progress) -> Result<u64> {
+    let mut parts = Parts::open(path)?;
+    let kind = Kind::of_parts(&mut parts).map_err(problem)?.ok_or(Error::NotAnArchive)?;
+    let mut data = decompressed(&parts, kind, memory_limit(), progress, true)?;
+    io::copy(&mut data, &mut io::sink()).map_err(problem)
 }
 
 struct Watched<'a> {

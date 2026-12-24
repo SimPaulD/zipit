@@ -3,14 +3,17 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Seek, SeekFrom};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::names::another_name;
-use crate::scan::{Scan, scan};
+use crate::other::unpacked_size;
+use crate::scan::{ItemKind, Scan, ScanItem, scan};
 use crate::write::{self, PackKind, Target, Written};
-use crate::{Archive, Error, Kind, Mode, Password, Progress, Result, Skipped, test_archive, winfs};
+use crate::{
+    Archive, Error, Kind, Mode, Password, Progress, Result, Skipped, go_on, test_archive, winfs,
+};
 
 #[derive(Clone, Debug)]
 pub struct PackOptions {
@@ -86,6 +89,10 @@ fn pack_with(
     // It would be replaced without being packed. An older archive in one of the folders
     // may be: it is what `overwrite` is for.
     let is_archive = |path: &PathBuf| Kind::of(path).is_ok_and(|kind| kind.is_some());
+    let is_file = |item: &ScanItem| matches!(item.kind, ItemKind::File { .. });
+    if opts.kind.is_single() && !(scan.items.len() == 1 && scan.items.iter().all(is_file)) {
+        return Err(Error::SingleFile(opts.kind.ending()));
+    }
     if out.exists() && scan.excluded.iter().any(|path| inputs.contains(path) || !is_archive(path)) {
         return Err(Error::OutputIsInput(out.to_path_buf()));
     }
@@ -135,17 +142,45 @@ fn check(
         }
     }
     let progress = &Checking(progress);
+    let incomplete = || Error::damaged("the new archive doesn't hold everything");
+    if opts.kind.is_single() {
+        let size = unpacked_size(path, progress)?;
+        return if size == written.raw_bytes { Ok(()) } else { Err(incomplete()) };
+    }
     let archive = Archive::open_with(path, opts.password.as_ref(), progress)?;
     let files = archive.entries().iter().filter(|entry| entry.file_size().is_some()).count();
     let found = (archive.entries().len() as u64, files as u64, archive.total_size());
     if found != (written.entries, written.files, written.raw_bytes) {
-        return Err(Error::damaged("the new archive doesn't hold everything"));
+        return Err(incomplete());
+    }
+    if let Some(hash) = written.hash {
+        return if hash_of(path, progress)? == hash { Ok(()) } else { Err(incomplete()) };
+    }
+    if !matches!(opts.kind, PackKind::Zip | PackKind::SevenZip) {
+        return Ok(()); // A compressed tar has to be read completely to open it.
     }
     match test_archive(&archive, progress)?.first() {
         Some(Skipped { path, reason }) => {
             Err(Error::damaged(format!("{} in the new archive: {reason}", path.display())))
         }
         None => Ok(()),
+    }
+}
+
+fn hash_of(path: &Path, progress: &dyn Progress) -> Result<blake3::Hash> {
+    let io_error = |source| Error::Io { path: path.to_path_buf(), source };
+    let mut file = File::open(path).map_err(io_error)?;
+    let total = file.metadata().map_err(io_error)?.len();
+    let (mut hash, mut done, mut buffer) = (blake3::Hasher::new(), 0, vec![0; 1 << 20]);
+    loop {
+        go_on(progress)?;
+        let n = file.read(&mut buffer).map_err(io_error)?;
+        if n == 0 {
+            return Ok(hash.finalize());
+        }
+        hash.update(&buffer[..n]);
+        done += n as u64;
+        progress.update(done, total, 0);
     }
 }
 

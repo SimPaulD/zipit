@@ -16,10 +16,10 @@ use sevenz_rust2::{
 };
 
 use super::pipeline::{self, Emit, Part, Stop};
-use super::{Target, Written, read_all, seems_to_shrink};
+use super::{Target, Written, lzma_settings, read_all, seems_to_shrink};
 use crate::codec::shrinks;
 use crate::scan::{FileKind, ItemKind, Scan, ScanItem};
-use crate::{Error, Mode, PackOptions, Progress, Result, Skipped, winfs};
+use crate::{Error, PackOptions, Progress, Result, Skipped, winfs};
 
 pub(super) fn write(
     mut scan: Scan,
@@ -133,11 +133,7 @@ struct How {
 
 impl How {
     fn new(opts: &PackOptions) -> Self {
-        let (level, window, block): (u32, u32, u64) = match opts.mode {
-            Mode::Fast => (1, 16 << 20, 16 << 20),
-            Mode::Balanced => (5, 32 << 20, 64 << 20),
-            Mode::Max => (9, 64 << 20, 256 << 20),
-        };
+        let (level, window, block) = lzma_settings(opts.mode);
         // The block, its compressed form, and the tables, which are 12 times the window.
         let per_worker = 2 * block + 12 * u64::from(window);
         let fits = usize::try_from(opts.memory_limit / per_worker).unwrap_or(usize::MAX);

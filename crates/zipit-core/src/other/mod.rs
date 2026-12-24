@@ -8,6 +8,8 @@ pub(crate) mod parts;
 mod rar;
 mod seven;
 mod tar;
+
+pub(crate) use tar::unpacked_size;
 mod zip;
 
 use std::fmt;

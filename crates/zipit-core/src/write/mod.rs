@@ -5,6 +5,7 @@ mod aes;
 mod deflate;
 mod pipeline;
 mod seven;
+mod tar;
 mod zip;
 mod zipit;
 
@@ -15,7 +16,7 @@ use std::path::Path;
 
 use crate::codec::shrinks;
 use crate::scan::Scan;
-use crate::{Error, PackOptions, Progress, Result, Skipped};
+use crate::{Mode, PackOptions, Progress, Result, Skipped};
 
 /// The types zipit creates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +107,8 @@ pub(crate) struct Written {
     pub skipped: Vec<Skipped>,
     /// Whether some of `skipped` could have been packed if Windows had let us read it.
     pub unreadable: bool,
+    /// Of the whole archive, if it has no checksums of its own.
+    pub hash: Option<blake3::Hash>,
 }
 
 impl Written {
@@ -137,7 +140,16 @@ pub(crate) fn write(
         PackKind::Zipit => zipit::write(scan, out, opts, progress),
         PackKind::Zip => zip::write(scan, out, opts, progress),
         PackKind::SevenZip => seven::write(scan, out, opts, progress),
-        kind => Err(Error::CantCreate(kind.ending().to_owned())),
+        _ => tar::write(scan, out, opts, progress),
+    }
+}
+
+/// How strong LZMA is, how far back it looks, and how many bytes are packed together.
+fn lzma_settings(mode: Mode) -> (u32, u32, u64) {
+    match mode {
+        Mode::Fast => (1, 16 << 20, 16 << 20),
+        Mode::Balanced => (5, 32 << 20, 64 << 20),
+        Mode::Max => (9, 64 << 20, 256 << 20),
     }
 }
 
@@ -171,6 +183,65 @@ fn seems_to_shrink(file: &File, size: u64) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::EntryKind;
+    use crate::scan::{ItemKind, ScanItem};
+    use crate::{Archive, Password};
+    use std::io::Cursor;
+    use std::process::Command;
+
+    impl Target for Cursor<Vec<u8>> {
+        fn cut(&mut self, len: u64) -> io::Result<()> {
+            self.get_mut().truncate(len as usize);
+            self.set_position(len);
+            Ok(())
+        }
+    }
+
+    pub fn item(stored: &str, kind: ItemKind) -> ScanItem {
+        ScanItem {
+            source: env!("CARGO_MANIFEST_DIR").into(),
+            stored: stored.into(),
+            kind,
+            modified_ns: 1_614_834_368_000_000_000,
+            readonly: false,
+            hidden: false,
+        }
+    }
+
+    /// What Windows lets this user make on the disk doesn't matter here.
+    #[test]
+    fn links_are_stored_as_links() {
+        let link = |target: &str, is_dir| ItemKind::Link { target: target.into(), is_dir };
+        for (kind, password) in
+            [(PackKind::Zip, None), (PackKind::Zip, Some("secret")), (PackKind::Tar, None)]
+        {
+            let items = vec![
+                item("folder", ItemKind::Dir),
+                item("to folder", link("folder", true)),
+                item("folder/up", link("../ünï.txt", false)),
+            ];
+            let scan = Scan { items, ..Default::default() };
+            let mut out = Cursor::new(Vec::new());
+            let password = password.map(|text: &str| Password::new(text.into()));
+            let opts = PackOptions { kind, password, ..PackOptions::new(Mode::Fast) };
+            let written = write(scan, &mut out, &opts, &()).unwrap();
+            assert_eq!((written.entries, written.files), (3, 0));
+            out.flush().unwrap();
+            assert_eq!(out.stream_position().unwrap(), out.get_ref().len() as u64);
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.zip");
+            std::fs::write(&path, out.into_inner()).unwrap();
+            let archive = Archive::open(&path).unwrap();
+            let kinds: Vec<_> = archive.entries().iter().map(|e| e.kind.clone()).collect();
+            let link = |target: &str, is_dir| EntryKind::Link { target: target.into(), is_dir };
+            let want = [EntryKind::Dir, link("folder", true), link("../ünï.txt", false)];
+            assert_eq!(kinds, want);
+            let list = Command::new("7z").args(["l", "-slt", "-sccUTF-8"]).arg(&path).output();
+            let list = String::from_utf8(list.unwrap().stdout).unwrap();
+            assert_eq!(list.matches("lrwxrwxrwx").count(), 2, "{list}");
+        }
+    }
 
     #[test]
     fn the_name_says_which_type() {

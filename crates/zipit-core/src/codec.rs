@@ -34,11 +34,11 @@ pub fn compress_block(raw: &[u8], mode: Mode, step: Step) -> Result<PackedBlock>
     if !shrinks(raw)? {
         return Ok(store_block(raw));
     }
+    let (level, window) = mode.zstd();
     let packed = match mode {
-        Mode::Fast => zstd_compress(raw, 3, 22, step),
-        Mode::Balanced => zstd_compress(raw, 17, 24, step),
         // Max compresses twice.
-        Mode::Max => zstd_compress(raw, 22, 26, &|bytes| step(bytes / 2)),
+        Mode::Max => zstd_compress(raw, level, window, false, &|bytes| step(bytes / 2)),
+        _ => zstd_compress(raw, level, window, false, step),
     }?;
     let zstd_len = packed.len();
     let mut candidates = vec![(Method::Zstd, packed)];
@@ -49,6 +49,17 @@ pub fn compress_block(raw: &[u8], mode: Mode, step: Step) -> Result<PackedBlock>
         }
     }
     Ok(choose(raw, candidates))
+}
+
+impl Mode {
+    /// The level, and how far back it looks as a power of 2.
+    pub(crate) fn zstd(self) -> (i32, u32) {
+        match self {
+            Mode::Fast => (3, 22),
+            Mode::Balanced => (17, 24),
+            Mode::Max => (22, 26),
+        }
+    }
 }
 
 /// For a block that couldn't be compressed.
@@ -121,9 +132,16 @@ pub(crate) fn shrinks(raw: &[u8]) -> Result<bool> {
     saves(raw)
 }
 
-fn zstd_compress(raw: &[u8], level: i32, window_log: u32, step: Step) -> Result<Vec<u8>> {
+pub(crate) fn zstd_compress(
+    raw: &[u8],
+    level: i32,
+    window_log: u32,
+    checksum: bool,
+    step: Step,
+) -> Result<Vec<u8>> {
     let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), level).map_err(failed)?;
     encoder.window_log(window_log).map_err(failed)?;
+    encoder.include_checksum(checksum).map_err(failed)?;
     encoder.set_pledged_src_size(Some(raw.len() as u64)).map_err(failed)?;
     feed(&mut encoder, raw, step)?;
     encoder.finish().map_err(failed)
@@ -138,7 +156,7 @@ fn lzma_compress(raw: &[u8], step: Step) -> Result<Vec<u8>> {
 }
 
 /// Compresses in small steps, so that a slow block can be followed, and cancelled halfway.
-fn feed(compressor: &mut impl Write, raw: &[u8], step: Step) -> Result<()> {
+pub(crate) fn feed(compressor: &mut impl Write, raw: &[u8], step: Step) -> Result<()> {
     let mut finished = 0;
     for piece in raw.chunks(128 << 10) {
         if step(finished) {

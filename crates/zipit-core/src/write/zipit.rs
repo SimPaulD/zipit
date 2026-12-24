@@ -28,7 +28,7 @@ pub(super) fn write(
     let sizes = index.entries.iter().filter_map(Entry::file_size);
     let (files, raw_bytes) = sizes.fold((0, 0), |(n, sum), size| (n + 1, sum + size));
     let entries = index.entries.len() as u64;
-    Ok(Written { entries, files, raw_bytes, skipped, unreadable })
+    Ok(Written { entries, files, raw_bytes, skipped, unreadable, hash: None })
 }
 
 type Packed = (Index, Vec<Skipped>, bool);

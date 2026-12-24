@@ -521,29 +521,10 @@ impl Container<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::EntryKind;
+    use crate::write::tests::item;
     use crate::{Archive, Mode, PackKind};
-    use std::io::{Cursor, Seek, Write};
+    use std::io::Cursor;
     use std::process::Command;
-
-    impl Target for Cursor<Vec<u8>> {
-        fn cut(&mut self, len: u64) -> io::Result<()> {
-            self.get_mut().truncate(len as usize);
-            self.set_position(len);
-            Ok(())
-        }
-    }
-
-    fn item(stored: &str, kind: ItemKind) -> ScanItem {
-        ScanItem {
-            source: env!("CARGO_MANIFEST_DIR").into(),
-            stored: stored.into(),
-            kind,
-            modified_ns: 1_614_834_368_000_000_000,
-            readonly: false,
-            hidden: false,
-        }
-    }
 
     #[test]
     fn there_can_be_more_files_than_the_old_format_could_count() {
@@ -568,40 +549,6 @@ mod tests {
             let python = Command::new("python").args(["-I", "-c", script]).arg(&path).output();
             let text = String::from_utf8(python.unwrap().stdout).unwrap();
             assert_eq!(text.trim(), count.to_string());
-        }
-    }
-
-    /// What Windows lets this user make on the disk doesn't matter here.
-    #[test]
-    fn links_are_stored_as_links() {
-        let link = |target: &str, is_dir| ItemKind::Link { target: target.into(), is_dir };
-        for password in [None, Some("secret")] {
-            let items = vec![
-                item("folder", ItemKind::Dir),
-                item("to folder", link("folder", true)),
-                item("folder/up", link("../ünï.txt", false)),
-            ];
-            let scan = Scan { items, ..Default::default() };
-            let mut out = Cursor::new(Vec::new());
-            let password = password.map(|text: &str| Password::new(text.into()));
-            let opts =
-                PackOptions { kind: PackKind::Zip, password, ..PackOptions::new(Mode::Fast) };
-            let written = write(scan, &mut out, &opts, &()).unwrap();
-            assert_eq!((written.entries, written.files), (3, 0));
-            out.flush().unwrap();
-            assert_eq!(out.stream_position().unwrap(), out.get_ref().len() as u64);
-
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("a.zip");
-            std::fs::write(&path, out.into_inner()).unwrap();
-            let archive = Archive::open(&path).unwrap();
-            let kinds: Vec<_> = archive.entries().iter().map(|e| e.kind.clone()).collect();
-            let link = |target: &str, is_dir| EntryKind::Link { target: target.into(), is_dir };
-            let want = [EntryKind::Dir, link("folder", true), link("../ünï.txt", false)];
-            assert_eq!(kinds, want);
-            let list = Command::new("7z").args(["l", "-slt", "-sccUTF-8"]).arg(&path).output();
-            let list = String::from_utf8(list.unwrap().stdout).unwrap();
-            assert_eq!(list.matches("lrwxrwxrwx").count(), 2, "{list}");
         }
     }
 }
