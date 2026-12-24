@@ -3,6 +3,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use zeroize::Zeroizing;
 use zip::result::{ZipError, ZipResult};
 use zip::{CompressionMethod, ZipArchive};
 
@@ -19,10 +20,12 @@ pub(crate) fn open(mut parts: Parts, progress: &dyn Progress) -> Result<Opened> 
     let mut archive = ZipArchive::new(parts.clone()).map_err(list_problem)?;
     let mut list = List::new();
     let (mut files, mut locked) = (Vec::new(), Vec::new());
+    let (mut numbers, mut nameless) = (Vec::new(), Vec::new());
     for number in 0..archive.len() {
         go_on(progress)?;
         let item = Item::read(&archive, number, &mut parts).map_err(list_problem)?;
         if item.path.is_empty() {
+            nameless.push(number);
             continue;
         }
         let mut entry = Entry {
@@ -51,6 +54,9 @@ pub(crate) fn open(mut parts: Parts, progress: &dyn Progress) -> Result<Opened> 
                 files.push(place);
             }
         }
+        if numbers.len() < list.entries.len() {
+            numbers.push(number);
+        }
     }
     list.find_link_types();
     locked.sort_unstable();
@@ -60,7 +66,7 @@ pub(crate) fn open(mut parts: Parts, progress: &dyn Progress) -> Result<Opened> 
     let locked = locked.into_iter().filter(|&(is_empty, ..)| is_empty == only_empty);
     let locked = locked.map(|(.., number)| number).take(50).collect();
     let encoding = AtomicUsize::new(0);
-    let reader = Box::new(ZipReader { parts, archive, files, locked, encoding });
+    let reader = Box::new(ZipReader { parts, archive, files, numbers, nameless, locked, encoding });
     Ok(Opened {
         size: None,
         entries: list.entries,
@@ -116,7 +122,7 @@ fn split() -> Error {
     Error::NotSupported("archives that are split this way".into())
 }
 
-fn list_problem(e: ZipError) -> Error {
+pub(crate) fn list_problem(e: ZipError) -> Error {
     match e {
         ZipError::Io(e) => problem(e),
         e => Error::damaged(e.to_string()),
@@ -251,11 +257,15 @@ struct Place {
     start: u64,
 }
 
-struct ZipReader {
-    parts: Parts,
-    archive: ZipArchive<Parts>,
+pub(crate) struct ZipReader {
+    pub parts: Parts,
+    pub archive: ZipArchive<Parts>,
     /// In the order of the entries.
     files: Vec<Place>,
+    /// The number of each entry in the archive's own list.
+    pub numbers: Vec<usize>,
+    /// Those that have no entry, because their name is nothing or `/`.
+    pub nameless: Vec<usize>,
     /// Some files that need a password, starting with the small ones.
     locked: Vec<usize>,
     /// Which one of [`encodings`] the password is in.
@@ -351,6 +361,12 @@ fn memory_needed(archive: &ZipArchive<Parts>, number: usize) -> u64 {
 }
 
 impl ZipReader {
+    /// The bytes that this password stands for in this archive.
+    pub fn password_bytes(&self, password: &Password) -> Zeroizing<Vec<u8>> {
+        let mut all = encodings(password);
+        Zeroizing::new(all.swap_remove(self.encoding.load(Ordering::Relaxed).min(all.len() - 1)))
+    }
+
     /// Files with AES have no checksum of their content, and the library ignores what
     /// follows after the size in the list. But that size also stands before the data.
     fn is_cut(&self, archive: &mut ZipArchive<Parts>, place: &Place) -> bool {

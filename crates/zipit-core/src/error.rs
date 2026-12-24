@@ -1,6 +1,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::CantChange;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +53,13 @@ pub enum Error {
     SingleFile(&'static str),
     #[error("that would be more than 9,999 parts. Choose larger ones")]
     TooManyParts,
+    /// It is taken, or Windows doesn't allow it.
+    #[error("{0:?} can't be used as a name here")]
+    BadName(String),
+    #[error("{0}")]
+    CantChange(CantChange),
+    #[error("{} was changed by another program since it was opened", .0.display())]
+    ChangedMeanwhile(PathBuf),
     #[error("there is nothing to pack")]
     NothingToPack,
     #[error("compression failed: {0}")]

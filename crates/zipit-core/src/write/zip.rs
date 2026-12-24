@@ -13,7 +13,7 @@ use super::deflate::{self, WINDOW, deflate};
 use super::pipeline::{self, Emit, Part, Stop};
 use super::{GREW, Target, Written, read_all, seems_to_shrink};
 use crate::scan::{FileKind, ItemKind, Scan, ScanItem};
-use crate::{Error, PackOptions, Password, Progress, Result, Skipped, winfs};
+use crate::{Error, PackOptions, Progress, Result, Skipped, winfs};
 
 /// Files up to this size are read and compressed by one worker, larger ones in pieces.
 const PIECE: usize = 1 << 20;
@@ -22,9 +22,24 @@ const STORED: u16 = 0;
 const DEFLATED: u16 = 8;
 
 pub(super) fn write(
-    mut scan: Scan,
+    scan: Scan,
     out: &mut dyn Target,
     opts: &PackOptions,
+    progress: &dyn Progress,
+) -> Result<Written> {
+    let mut zip = Container::new(out);
+    let password = opts.password.as_ref().map(|password| password.as_str().as_bytes());
+    let written = add_files(&mut zip, scan, opts, password, progress)?;
+    zip.finish()?;
+    Ok(written)
+}
+
+/// Compresses these files and puts them behind what is there.
+pub(crate) fn add_files(
+    zip: &mut Container,
+    mut scan: Scan,
+    opts: &PackOptions,
+    password: Option<&[u8]>,
     progress: &dyn Progress,
 ) -> Result<Written> {
     /// More than enough for what is read and compressed around one worker.
@@ -32,9 +47,8 @@ pub(super) fn write(
     let total = scan.total_bytes;
     let fits = usize::try_from(opts.memory_limit / PER_WORKER).unwrap_or(usize::MAX);
     let workers = fits.clamp(1, opts.threads.max(1));
-    let (level, password) = (deflate::level(opts.mode), opts.password.as_ref());
+    let level = deflate::level(opts.mode);
     let mut written = Written::new(&mut scan);
-    let mut zip = Container { out, at: 0, list: Vec::new(), count: 0 };
     let mut large: Option<Large> = None;
     pipeline::run(
         (total, workers),
@@ -56,17 +70,17 @@ pub(super) fn write(
                 }
                 Done::Start(head) => {
                     let lock = password.map(Lock::new).transpose()?;
-                    large = Some(Large::start(&mut zip, *head, lock)?);
+                    large = Some(Large::start(zip, *head, lock)?);
                 }
                 Done::Piece { data, crc, len } => {
                     if let Some(large) = &mut large {
-                        large.add(&mut zip, data, &crc, len)?;
+                        large.add(zip, data, &crc, len)?;
                     }
                 }
                 Done::End => {
                     if let Some(large) = large.take() {
                         let start = large.head.at;
-                        let head = large.finish(&mut zip)?;
+                        let head = large.finish(zip)?;
                         if head.fits() {
                             written.add(head.file_size());
                             zip.finish_file(head)?;
@@ -90,7 +104,6 @@ pub(super) fn write(
             Ok(())
         },
     )?;
-    zip.finish()?;
     Ok(written)
 }
 
@@ -192,7 +205,7 @@ fn read_large(
     }
 }
 
-fn compress(job: Job, level: u32, password: Option<&Password>, part: &Part) -> Result<Done> {
+fn compress(job: Job, level: u32, password: Option<&[u8]>, part: &Part) -> Result<Done> {
     Ok(match job {
         Job::Items(items) => {
             let size = |item: &ScanItem| match item.kind {
@@ -226,7 +239,7 @@ fn compress(job: Job, level: u32, password: Option<&Password>, part: &Part) -> R
 fn pack_item(
     item: ScanItem,
     level: u32,
-    password: Option<&Password>,
+    password: Option<&[u8]>,
 ) -> Result<std::result::Result<Packed, Skipped>> {
     /// In case it has grown since it was found.
     const MOST: u64 = 64 << 20;
@@ -328,9 +341,9 @@ struct Head {
 }
 
 /// Stands for a number that needs more than 32 bits and is somewhere else.
-const TOO_LARGE: u32 = u32::MAX;
+pub(crate) const TOO_LARGE: u32 = u32::MAX;
 
-fn short(number: u64) -> [u8; 4] {
+pub(crate) fn short(number: u64) -> [u8; 4] {
     u32::try_from(number).unwrap_or(TOO_LARGE).to_le_bytes()
 }
 
@@ -452,15 +465,22 @@ fn dos_date(ns: i64) -> (u16, u16) {
     }
 }
 
-struct Container<'a> {
+pub(crate) struct Container<'a> {
     out: &'a mut dyn Target,
-    at: u64,
-    list: Vec<u8>,
-    count: u64,
+    pub at: u64,
+    /// What comes at the end, with a line for each file.
+    pub list: Vec<u8>,
+    pub count: u64,
+    /// About the whole archive.
+    pub comment: Vec<u8>,
 }
 
-impl Container<'_> {
-    fn put(&mut self, data: &[u8]) -> Result<()> {
+impl<'a> Container<'a> {
+    pub fn new(out: &'a mut dyn Target) -> Self {
+        Self { out, at: 0, list: Vec::new(), count: 0, comment: Vec::new() }
+    }
+
+    pub fn put(&mut self, data: &[u8]) -> Result<()> {
         self.out.write_all(data)?;
         self.at += data.len() as u64;
         Ok(())
@@ -500,7 +520,7 @@ impl Container<'_> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<()> {
+    pub fn finish(mut self) -> Result<()> {
         let (at, size, count) = (self.at, self.list.len() as u64, self.count);
         let mut end = std::mem::take(&mut self.list);
         let short_count = u16::try_from(count).unwrap_or(u16::MAX);
@@ -513,7 +533,8 @@ impl Container<'_> {
         }
         let count = short_count.to_le_bytes();
         end.extend([b"PK\x05\x06", &[0; 4][..], &count, &count].concat());
-        end.extend([&short(size)[..], &short(at), &[0; 2]].concat());
+        let len = (self.comment.len() as u16).to_le_bytes();
+        end.extend([&short(size)[..], &short(at), &len, &self.comment].concat());
         self.put(&end)
     }
 }

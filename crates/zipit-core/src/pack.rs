@@ -2,7 +2,7 @@
 //! until everything is complete and checked, and the report.
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::names::another_name_if;
@@ -184,16 +184,11 @@ fn pack_up_to(
     let folder = folder.parent().unwrap_or(&folder);
     let io_error = |source| io_error(source).or_gone(folder, out);
     let starter = opts.exe.as_deref().map(read_program).transpose()?;
-    let mut file = Output::create(&archive_name, opts.split)?;
+    let file = Output::create(&archive_name, opts.split)?;
 
     let total = scan.total_bytes;
     let packed = opts.recycle.then(|| Snapshot::of(&scan));
-    let written = write(scan, &mut file, opts, progress).map_err(|e| match e {
-        Error::Io { path, source } => real_problem(source, path).at(out).or_gone(folder, out),
-        e => e,
-    })?;
-    let file = file.into_inner().map_err(|e| real_problem(e.into_error(), out.to_path_buf()))?;
-    let mut finished = file.finish().map_err(io_error)?;
+    let (mut finished, written) = filled(file, out, |file| write(scan, file, opts, progress))?;
     let mut program = None;
     if let Some(starter) = starter {
         let fits = !is_split && starter.len() as u64 + finished.len <= largest_exe;
@@ -264,6 +259,24 @@ fn pack_up_to(
     })
 }
 
+/// Lets `write` fill the unfinished archive that will be `out`, and makes sure that everything
+/// is on the disk.
+pub(crate) fn filled(
+    mut file: BufWriter<Output>,
+    out: &Path,
+    write: impl FnOnce(&mut dyn Target) -> Result<Written>,
+) -> Result<(Finished, Written)> {
+    let full = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+    let folder = full.parent().unwrap_or(&full);
+    let written = write(&mut file).map_err(|e| match e {
+        Error::Io { path, source } => real_problem(source, path).at(out).or_gone(folder, out),
+        e => e,
+    })?;
+    let file = file.into_inner().map_err(|e| real_problem(e.into_error(), out.to_path_buf()))?;
+    let finished = file.finish().map_err(|source| Error::Io { path: out.to_path_buf(), source });
+    Ok((finished.map_err(|e| e.or_gone(folder, out))?, written))
+}
+
 /// Creates the program `out`, with this archive in it if there is one.
 fn write_program(
     program: &[u8],
@@ -297,7 +310,7 @@ fn real_problem(source: io::Error, path: PathBuf) -> Error {
 }
 
 /// Reads the unfinished archive like any other, and fails unless everything is in it.
-fn check(
+pub(crate) fn check(
     path: &Path,
     opts: &PackOptions,
     written: &Written,

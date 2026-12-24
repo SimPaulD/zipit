@@ -28,8 +28,8 @@ pub(crate) fn open(parts: Parts, kind: Kind, progress: &dyn Progress) -> Result<
         let mut archive =
             tar::Archive::new(Limited { inner: parts.clone(), budget: budget.clone() });
         let entries = archive.entries_with_seek().map_err(problem)?;
-        let (list, files) = list(entries, Some(parts.len()), &budget, &parts, progress)?;
-        return Ok(opened(list, TarReader { parts, kind, files }));
+        let (list, layout) = list(entries, Some(parts.len()), &budget, &parts, progress)?;
+        return Ok(opened(list, TarReader { parts, kind, layout }));
     }
     let mut data = decompressed(&parts, kind, memory_limit(), progress, true)?;
     let mut start = vec![0; TAR_HEADER];
@@ -44,7 +44,7 @@ pub(crate) fn open(parts: Parts, kind: Kind, progress: &dyn Progress) -> Result<
     let budget = Rc::new(Cell::new(0));
     let mut archive =
         tar::Archive::new(Limited { inner: start.chain(&mut data), budget: budget.clone() });
-    let (mut list, files) =
+    let (mut list, layout) =
         list(archive.entries().map_err(problem)?, None, &budget, &parts, progress)?;
     drop(archive);
     // The checksum at the end is about everything.
@@ -57,7 +57,7 @@ pub(crate) fn open(parts: Parts, kind: Kind, progress: &dyn Progress) -> Result<
         }
     }
     drop(data);
-    Ok(opened(list, TarReader { parts, kind, files }))
+    Ok(opened(list, TarReader { parts, kind, layout }))
 }
 
 fn opened(list: List, reader: impl Reader + 'static) -> Opened {
@@ -84,6 +84,23 @@ fn single_file(parts: &Parts, size: u64) -> Entry {
 /// links make several entries for one header.
 type Files = Vec<(usize, usize)>;
 
+/// Where everything is.
+pub(crate) struct Layout {
+    files: Files,
+    /// By entry.
+    pub places: Vec<Place>,
+    /// Headers that aren't about an entry, but about the archive or its top folder.
+    pub nameless: Vec<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    pub header: u64,
+    /// The header that has the data in front of it, if it is a file. For a hard link, that is
+    /// another one.
+    pub source: Option<u64>,
+}
+
 /// `len` is the size of the tar itself, if it is known.
 fn list<R: Read>(
     entries: tar::Entries<R>,
@@ -91,14 +108,17 @@ fn list<R: Read>(
     budget: &Cell<u64>,
     parts: &Parts,
     progress: &dyn Progress,
-) -> Result<(List, Files)> {
+) -> Result<(List, Layout)> {
     /// Most bytes that may describe a single file.
     const LONGEST_HEADER: u64 = 16 << 20;
+    /// Its number, and where it is.
+    type Header = (usize, u64);
     let mut list = List::new();
     // By name, the number of its header and its entry.
-    let mut by_name: HashMap<String, (Option<usize>, usize)> = HashMap::new();
-    // For each entry, the number of the header with its data.
-    let mut sources: Vec<Option<usize>> = Vec::new();
+    let mut by_name: HashMap<String, (Option<Header>, usize)> = HashMap::new();
+    // For each entry, its header and the one with its data.
+    let mut sources: Vec<(u64, Option<Header>)> = Vec::new();
+    let mut nameless = Vec::new();
     let (mut long_name, mut long_link) = (None, None);
     let (mut end, mut is_cut) = (0, false);
     budget.set(LONGEST_HEADER);
@@ -139,10 +159,12 @@ fn list<R: Read>(
         let link = long_link.take().or_else(|| Some(item.link_name_bytes()?.into_owned()));
         let link = link.map(|name| text(&name)).unwrap_or_default();
         let details = Details::of(&mut item);
+        let header = item.raw_header_position();
         if kind.is_pax_global_extensions() || path.is_empty() {
+            nameless.push(header);
             continue;
         }
-        let mut number = Some(number);
+        let mut source = Some((number, header));
         let kind = if kind.is_dir() || (kind.is_file() && is_folder) {
             EntryKind::Dir
         } else if details.is_sparse {
@@ -159,7 +181,7 @@ fn list<R: Read>(
                 list.leave_out(&path, NO_ORIGINAL)?;
                 continue;
             };
-            number = original.and_then(|&(number, _)| number);
+            source = original.and_then(|&(source, _)| source);
             EntryKind::File { size, runs: Vec::new() }
         } else {
             list.leave_out(&path, NOT_ON_WINDOWS)?;
@@ -175,21 +197,25 @@ fn list<R: Read>(
                 old
             }
             None => {
-                sources.push(None);
+                sources.push((header, None));
                 list.add(entry.clone())?
             }
         };
-        sources[at] = number.filter(|_| is_file);
-        by_name.insert(entry.path, (number, at));
+        sources[at] = (header, source.filter(|_| is_file));
+        by_name.insert(entry.path, (source, at));
     }
     if is_cut || len.is_some_and(|len| end > len) {
         list.leave_out(parts.name(), CUT)?;
     }
     list.find_link_types();
-    let sources = sources.into_iter().enumerate();
-    let mut files: Files = sources.filter_map(|(at, number)| Some((number?, at))).collect();
+    let numbers = sources.iter().enumerate();
+    let mut files: Files =
+        numbers.filter_map(|(at, (_, source))| Some((source.as_ref()?.0, at))).collect();
     files.sort_unstable();
-    Ok((list, files))
+    let place =
+        |(header, source): (u64, Option<Header>)| Place { header, source: source.map(|s| s.1) };
+    let places = sources.into_iter().map(place).collect();
+    Ok((list, Layout { files, places, nameless }))
 }
 
 fn name_of<R: Read>(item: &tar::Entry<R>) -> Vec<u8> {
@@ -242,14 +268,14 @@ fn nanoseconds(seconds: &str) -> Option<i64> {
     whole.parse::<i64>().ok()?.checked_mul(BILLION)?.checked_add(part)
 }
 
-fn text(bytes: &[u8]) -> String {
+pub(crate) fn text(bytes: &[u8]) -> String {
     str::from_utf8(bytes).map_or_else(|_| winfs::from_oem(bytes), str::to_owned)
 }
 
-struct TarReader {
-    parts: Parts,
-    kind: Kind,
-    files: Files,
+pub(crate) struct TarReader {
+    pub parts: Parts,
+    pub kind: Kind,
+    pub layout: Layout,
 }
 
 impl Reader for TarReader {
@@ -277,7 +303,8 @@ impl TarReader {
     ) -> Result<()> {
         let mut wanted = wanted.to_vec();
         wanted.sort_unstable();
-        let files = self.files.iter().filter(|(_, entry)| wanted.binary_search(entry).is_ok());
+        let files =
+            self.layout.files.iter().filter(|(_, entry)| wanted.binary_search(entry).is_ok());
         let mut files = files.copied().collect::<Vec<_>>().into_iter().peekable();
         for (number, item) in entries.enumerate() {
             let Some(&(next, _)) = files.peek() else { break };
@@ -311,13 +338,13 @@ impl Reader for Single {
 
 /// The content of a compressed file from its start. Reading it stops when `progress` is
 /// cancelled, and reports how far it is if `counts` is set.
-fn decompressed<'a>(
+pub(crate) fn decompressed<'a>(
     parts: &Parts,
     kind: Kind,
     memory: u64,
     progress: &'a dyn Progress,
     counts: bool,
-) -> Result<Watched<'a>> {
+) -> Result<Decompressed<'a>> {
     let position = Rc::new(Cell::new(0));
     let source = Counted { inner: parts.clone(), position: position.clone() };
     let decoder: Box<dyn Read> = match kind {
@@ -334,7 +361,7 @@ fn decompressed<'a>(
         }
         _ => return Err(Error::NotAnArchive),
     };
-    Ok(Watched { decoder, position, total: parts.len(), progress, counts })
+    Ok(Decompressed { decoder, position, total: parts.len(), progress, counts })
 }
 
 /// Unpacks a single compressed file, which checks it, and returns its size.
@@ -345,7 +372,7 @@ pub(crate) fn unpacked_size(path: &Path, progress: &dyn Progress) -> Result<u64>
     io::copy(&mut data, &mut io::sink()).map_err(problem)
 }
 
-struct Watched<'a> {
+pub(crate) struct Decompressed<'a> {
     decoder: Box<dyn Read>,
     position: Rc<Cell<u64>>,
     total: u64,
@@ -353,7 +380,7 @@ struct Watched<'a> {
     counts: bool,
 }
 
-impl Read for Watched<'_> {
+impl Read for Decompressed<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         crate::go_on(self.progress).map_err(io::Error::other)?;
         let n = self.decoder.read(buffer).map_err(|e| {

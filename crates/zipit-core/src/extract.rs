@@ -1,5 +1,6 @@
 //! Reading archives: extracting files and checking for damage.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::Range;
@@ -13,7 +14,7 @@ use rayon::prelude::*;
 use crate::codec::decompress_block;
 use crate::crypt::{Key, Place};
 use crate::format::{CUT_SHORT, Entry, EntryKind, Index, read_index_with};
-use crate::other::parts::Parts;
+use crate::other::parts::{Origin, Parts};
 use crate::other::{self, Opened, Reader, Run, guarded};
 use crate::safe_path::fold_case;
 use crate::sink::{Existing, ExtractReport, Sink};
@@ -28,6 +29,7 @@ pub struct Archive {
     index: Index,
     left_out: Vec<Skipped>,
     web_mark: Option<Vec<u8>>,
+    origin: Origin,
     content: Content,
     /// Whether some files need a password.
     has_lock: bool,
@@ -59,11 +61,12 @@ impl Archive {
             None => Err(Error::NotAnArchive),
             Some(Kind::Zipit) => Self::open_zipit(path, parts, password),
             Some(kind) => {
-                let size = parts.len();
+                let (size, origin) = (parts.len(), parts.origin());
                 let opened = guarded(|| other::open(parts, kind, password, progress));
                 let opened = opened.map_err(|e| e.at(path))?;
                 let size = opened.size.unwrap_or(size);
-                let archive = Self::new_other(path, kind, size, opened);
+                let mut archive = Self::new_other(path, kind, size, opened);
+                archive.origin = origin;
                 if let Some(password) = password {
                     archive.unlock(password)?;
                 }
@@ -97,6 +100,7 @@ impl Archive {
             index,
             left_out: Vec::new(),
             web_mark: winfs::read_web_mark(path),
+            origin: parts.origin(),
             content: Content::Zipit(parts, key),
             has_lock: false,
             password: RwLock::default(),
@@ -111,10 +115,32 @@ impl Archive {
             index: Index { entries: opened.entries, ..Default::default() },
             left_out: opened.left_out,
             web_mark: winfs::read_web_mark(path),
+            origin: Origin::default(),
             content: Content::Other(opened.reader),
             has_lock: opened.locked,
             password: RwLock::default(),
         }
+    }
+
+    /// What reads this type, if it is a `T`.
+    pub(crate) fn reader<T: Reader>(&self) -> Option<&T> {
+        match &self.content {
+            Content::Other(reader) => (&**reader as &dyn Any).downcast_ref(),
+            Content::Zipit(..) => None,
+        }
+    }
+
+    pub(crate) fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    pub(crate) fn web_mark(&self) -> Option<&[u8]> {
+        self.web_mark.as_deref()
+    }
+
+    /// The one that was used, if there is one.
+    pub(crate) fn password(&self) -> Option<Password> {
+        self.password.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn kind(&self) -> Kind {
@@ -281,10 +307,10 @@ pub fn test_archive(archive: &Archive, progress: &dyn Progress) -> Result<Vec<Sk
 }
 
 /// The names that were asked for, each in a form that can be compared, and as it was given.
-struct Only<'a>(HashMap<String, &'a str>, &'a [String]);
+pub(crate) struct Only<'a>(HashMap<String, &'a str>, &'a [String]);
 
 impl<'a> Only<'a> {
-    fn new(names: &'a [String]) -> Self {
+    pub fn new(names: &'a [String]) -> Self {
         let normal = |name: &str| fold_case(&name.replace('\\', "/")).trim_matches('/').to_owned();
         Self(names.iter().map(|name| (normal(name), &**name)).collect(), names)
     }
@@ -301,7 +327,7 @@ impl<'a> Only<'a> {
     }
 
     /// Fails if there is nothing with one of the names.
-    fn find(&self, entries: &[Entry]) -> Result<Vec<usize>> {
+    pub fn find(&self, entries: &[Entry]) -> Result<Vec<usize>> {
         if self.0.is_empty() {
             return Ok((0..entries.len()).collect());
         }

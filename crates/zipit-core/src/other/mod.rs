@@ -7,12 +7,13 @@
 pub(crate) mod parts;
 mod rar;
 mod seven;
-mod tar;
+pub(crate) mod tar;
 
 pub(crate) use parts::numbered_parts;
 pub(crate) use tar::unpacked_size;
-mod zip;
+pub(crate) mod zip;
 
+use std::any::Any;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -137,7 +138,7 @@ pub(crate) struct Opened {
     pub reader: Box<dyn Reader>,
 }
 
-pub(crate) trait Reader: Send + Sync {
+pub(crate) trait Reader: Any + Send + Sync {
     /// Whether this password opens the locked files. If not, that's [`Error::WrongPassword`].
     fn check(&self, password: &Password) -> Result<()>;
 

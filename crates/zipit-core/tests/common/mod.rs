@@ -3,12 +3,16 @@
 
 use std::fs::{self, File};
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use zipit_core::format::{Index, read_index};
-use zipit_core::{Mode, PackOptions, Progress, pack};
-use zipit_testkit::noise;
+use zipit_core::{
+    Archive, ExtractOptions, Mode, PackKind, PackOptions, Password, Progress, extract, pack,
+    test_archive,
+};
+use zipit_testkit::{clear_readonly, compare_trees, noise};
 
 /// `a.txt` and `sub/c.txt` share the text block; `sub/b.bin` has one of its own.
 pub fn tiny_tree(root: &Path) {
@@ -256,4 +260,114 @@ impl SevenZip<'_> {
         let start = [&sizes[..], &crc(&header)].concat();
         [b"7z\xbc\xaf\x27\x1c\0\x04", &crc(&start)[..], &start, self.packed, &header].concat()
     }
+}
+
+pub fn password(text: &str) -> Password {
+    Password::new(text.to_owned())
+}
+
+/// Returns whether it went well, and what it said.
+pub fn run(program: &str, args: &[&str], paths: &[&Path]) -> (bool, String) {
+    let output = Command::new(program).args(args).args(paths).output();
+    let output = output.unwrap_or_else(|e| panic!("these tests need {program}: {e}"));
+    let text = [output.stdout, output.stderr].concat();
+    (output.status.success(), String::from_utf8_lossy(&text).into_owned())
+}
+
+pub fn nanazip(command: &str, archive: &Path, password: &str) -> (bool, String) {
+    // Without one it would wait for somebody to type.
+    run("7z", &[command, "-sccUTF-8", &format!("-p{password}")], &[archive])
+}
+
+/// Extracts with NanaZip, which checks everything on the way.
+pub fn nanazip_extract(archive: &Path, password: &str, dest: &Path) {
+    // It unpacks a compressed tar in two steps.
+    let is_compressed = Path::new(archive.file_stem().unwrap()).extension().is_some();
+    let step = tempfile::tempdir().unwrap();
+    let archive = &if is_compressed {
+        let options = [format!("-o{}", step.path().display())];
+        let (ok, text) = run("7z", &["x", "-y", &options[0]], &[archive]);
+        assert!(ok, "{text}");
+        step.path().join(listing(step.path()).remove(0))
+    } else {
+        archive.to_path_buf()
+    };
+    let options = [&*format!("-p{password}"), &format!("-o{}", dest.display())];
+    let (ok, text) = run("7z", &["x", "-y", options[0], options[1]], &[archive]);
+    assert!(ok, "{text}");
+}
+
+pub fn zipit_extract(archive: &Path, key: Option<&str>, dest: &Path) {
+    let archive = Archive::open_with(archive, key.map(password).as_ref(), &()).unwrap();
+    assert!(archive.left_out().is_empty(), "{:?}", archive.left_out());
+    assert_eq!(test_archive(&archive, &()).unwrap(), []);
+    let report = extract(&archive, dest, &ExtractOptions::default(), &()).unwrap();
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+}
+
+pub fn windows_extract(archive: &Path, dest: &Path) {
+    fs::create_dir(dest).unwrap();
+    let tar = r"C:\Windows\System32\tar.exe";
+    let (ok, text) = run(tar, &["-xf"], &[archive, Path::new("-C"), dest]);
+    assert!(ok, "{text}");
+}
+
+/// Compares names, bytes and dates with the folder that was packed.
+pub fn python_reads(archive: &Path, folder: &Path) {
+    const SCRIPT: &str = r#"
+import os, sys, time, zipfile
+archive, root = sys.argv[1:]
+files, folders = set(), set()
+for folder, inside, names in os.walk(root):
+    name = os.path.relpath(folder, root).replace("\\", "/") + "/" if folder != root else ""
+    folders.update(name + other + "/" for other in inside)
+    files.update(name + other for other in names)
+with zipfile.ZipFile(archive) as z:
+    names = z.namelist()
+    assert len(names) == len(set(names)), "a name is there twice"
+    assert set(names) == files | folders, set(names) ^ (files | folders)
+    for item in z.infolist():
+        path = os.path.join(root, item.filename.rstrip("/").replace("/", "\\"))
+        date = time.mktime(item.date_time + (0, 0, -1))
+        assert abs(date - os.path.getmtime(path)) <= 2, (item.filename, item.date_time)
+        if item.filename in files:
+            with z.open(item) as packed, open(path, "rb") as original:
+                while data := original.read(1 << 20):
+                    assert packed.read(len(data)) == data, item.filename
+                assert packed.read(1) == b"", item.filename
+"#;
+    // In this form, names can be longer than 260 letters.
+    let folder = fs::canonicalize(folder).unwrap();
+    let (ok, text) = run("python", &["-I", "-X", "utf8", "-c", SCRIPT], &[archive, &folder]);
+    assert!(ok, "{text}");
+}
+
+/// Reads the archive with zipit and NanaZip, and with Python if it can.
+pub fn everybody_reads(archive: &Path, key: Option<&str>, folder: &Path) {
+    let dir = tempfile::tempdir().unwrap();
+    let (ours, theirs) = (dir.path().join("zipit"), dir.path().join("nanazip"));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            zipit_extract(archive, key, &ours);
+            assert_eq!(compare_trees(folder, &ours), Ok(()), "zipit");
+        });
+        s.spawn(|| {
+            nanazip_extract(archive, key.unwrap_or(""), &theirs);
+            assert_eq!(compare_trees(folder, &theirs), Ok(()), "NanaZip");
+        });
+        match PackKind::from_name(archive) {
+            Some(PackKind::Zip) if key.is_none() => {
+                s.spawn(|| python_reads(archive, folder));
+            }
+            Some(PackKind::Zip | PackKind::SevenZip) => {}
+            _ => {
+                s.spawn(|| {
+                    let dest = dir.path().join("windows");
+                    windows_extract(archive, &dest);
+                    assert_eq!(compare_trees(folder, &dest), Ok(()), "Windows");
+                });
+            }
+        }
+    });
+    clear_readonly(dir.path());
 }

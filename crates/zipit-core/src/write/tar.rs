@@ -16,18 +16,33 @@ use super::deflate::{self, WINDOW, deflate};
 use super::pipeline::{self, Emit, Part, Stop};
 use super::{PackKind, Target, Written, lzma_settings, read_all};
 use crate::codec::{feed, shrinks, workers_for, zstd_compress};
+use crate::other::{NO_END, problem};
 use crate::scan::{ItemKind, Scan, ScanItem};
 use crate::{Error, Mode, PackOptions, Progress, Result, Skipped};
 
 pub(super) fn write(
+    scan: Scan,
+    out: &mut dyn Target,
+    opts: &PackOptions,
+    progress: &dyn Progress,
+) -> Result<Written> {
+    write_after(0, &mut |_| Ok(()), scan, out, opts, progress)
+}
+
+/// Before the scanned files come those that `first` puts into the tar, with this many bytes.
+/// Only the scanned ones are counted in the result.
+pub(crate) fn write_after(
+    first_bytes: u64,
+    first: &mut dyn FnMut(&mut Stream) -> Result<()>,
     mut scan: Scan,
     out: &mut dyn Target,
     opts: &PackOptions,
     progress: &dyn Progress,
 ) -> Result<Written> {
     let how = How::new(opts);
-    let total = scan.total_bytes;
-    let start = how.compression.start(&scan.items);
+    let total = first_bytes.saturating_add(scan.total_bytes);
+    // A tar has names and dates of its own.
+    let start = how.compression.start(if opts.kind.is_single() { &scan.items } else { &[] });
     out.write_all(&start)?;
     let mut at = Position { len: start.len() as u64, ..Default::default() };
     // Where the file began that is being written.
@@ -42,6 +57,7 @@ pub(super) fn write(
             if is_single {
                 stream.single_file(scan.items, written)
             } else {
+                first(&mut stream)?;
                 stream.tar(scan.items, written)
             }
         },
@@ -241,7 +257,7 @@ enum Done {
 }
 
 /// Cuts everything into pieces.
-struct Stream<'a> {
+pub(crate) struct Stream<'a> {
     buffer: Vec<u8>,
     piece: usize,
     /// The end of the last piece, if that helps with the next one.
@@ -260,8 +276,21 @@ impl<'a> Stream<'a> {
         Self { buffer, piece: how.piece, last, window, read: 0, is_empty: true, emit, stop }
     }
 
+    /// Adds blocks that are complete.
+    pub fn put(&mut self, blocks: &[u8]) -> Result<()> {
+        self.buffer.extend(blocks);
+        self.send_full()
+    }
+
+    /// Adds exactly this many bytes, which end with a block.
+    pub fn copy(&mut self, data: &mut dyn Read, size: u64) -> Result<()> {
+        let read = self.content(data, size, self.read)?.map_err(problem)?;
+        self.read += read;
+        if read == size { Ok(()) } else { Err(Error::damaged(NO_END)) }
+    }
+
     fn tar(&mut self, items: Vec<ScanItem>, mut written: Written) -> Result<Written> {
-        if items.is_empty() {
+        if items.is_empty() && self.is_empty && self.buffer.is_empty() {
             // Without any file, nobody would see that this is a tar.
             self.buffer.extend(header("./", b'5', "", 0, 0, 0o755));
         }
@@ -301,7 +330,7 @@ impl<'a> Stream<'a> {
         };
         let at = |e| Error::Io { path: source.clone(), source: e };
         let file = File::open(&source).map_err(at)?;
-        let read = self.content(&file, u64::MAX, 0)?.map_err(at)?;
+        let read = self.content(&mut &file, u64::MAX, 0)?.map_err(at)?;
         self.finish()?;
         written.add(Some(read));
         Ok(written)
@@ -333,7 +362,7 @@ impl<'a> Stream<'a> {
         self.send()?;
         (self.emit)(Job::Mark, self.read)?;
         self.buffer.extend(header_of(item, size));
-        let read = self.content(&file, size, self.read)?;
+        let read = self.content(&mut &file, size, self.read)?;
         // The size stands before the content, so there must be exactly that much.
         let read = read.and_then(|read| {
             let became_shorter = || io::Error::other("it changed while it was being packed");
@@ -349,15 +378,15 @@ impl<'a> Stream<'a> {
         Ok(read)
     }
 
-    /// Adds at most `most` bytes of a file. `before` is how much was read before it.
-    fn content(&mut self, file: &File, most: u64, before: u64) -> Result<io::Result<u64>> {
+    /// Adds at most `most` bytes of this. `before` is how much was read before it.
+    fn content(&mut self, data: &mut dyn Read, most: u64, before: u64) -> Result<io::Result<u64>> {
         let mut read = 0;
         loop {
             if (self.stop)() {
                 return Err(Error::Cancelled);
             }
             let room = self.piece.saturating_sub(self.buffer.len()).max(1) as u64;
-            let n = match file.take(room.min(most - read)).read_to_end(&mut self.buffer) {
+            let n = match (&mut *data).take(room.min(most - read)).read_to_end(&mut self.buffer) {
                 Ok(n) => n as u64,
                 Err(e) => return Ok(Err(e)),
             };
@@ -413,7 +442,7 @@ impl<'a> Stream<'a> {
     }
 }
 
-const BLOCK: usize = 512;
+pub(crate) const BLOCK: usize = 512;
 const BILLION: i64 = 1_000_000_000;
 
 /// Always has the same length for the same item, if the size is below 8 GB.
@@ -439,17 +468,17 @@ fn header(name: &str, kind: u8, target: &str, size: u64, date: i64, mode: u32) -
     let mut records = Vec::new();
     for (key, name) in [("path", name), ("linkpath", target)] {
         if name.len() > LONGEST_NAME || !name.is_ascii() {
-            records.extend(record(key, name));
+            records.extend(record(key.as_bytes(), name.as_bytes()));
         }
     }
     if size > MOST {
-        records.extend(record("size", &size.to_string()));
+        records.extend(record(b"size", size.to_string().as_bytes()));
     }
     if part != 0 || !(0..=MOST as i64).contains(&seconds) {
         let sign = if date < 0 { "-" } else { "" };
         let date = date.unsigned_abs();
         let (whole, part) = (date / BILLION as u64, date % BILLION as u64);
-        records.extend(record("mtime", &format!("{sign}{whole}.{part:09}")));
+        records.extend(record(b"mtime", format!("{sign}{whole}.{part:09}").as_bytes()));
     }
     let date = u64::try_from(seconds).unwrap_or(0).min(MOST);
     let main = old_header(name, kind, target, size.min(MOST), date, mode);
@@ -464,16 +493,23 @@ fn header(name: &str, kind: u8, target: &str, size: u64, date: i64, mode: u32) -
 }
 
 /// `len key=value`, where the length counts itself.
-fn record(key: &str, value: &str) -> Vec<u8> {
-    let rest = format!(" {key}={value}\n");
+pub(crate) fn record(key: &[u8], value: &[u8]) -> Vec<u8> {
+    let rest = [b" ", key, b"=", value, b"\n"].concat();
     let mut len = rest.len();
     while len != rest.len() + len.to_string().len() {
         len = rest.len() + len.to_string().len();
     }
-    format!("{len}{rest}").into_bytes()
+    [len.to_string().as_bytes(), &rest].concat()
 }
 
-fn old_header(name: &str, kind: u8, target: &str, size: u64, date: u64, mode: u32) -> [u8; BLOCK] {
+pub(crate) fn old_header(
+    name: &str,
+    kind: u8,
+    target: &str,
+    size: u64,
+    date: u64,
+    mode: u32,
+) -> [u8; BLOCK] {
     let mut header = [0; BLOCK];
     let mut put = |at: usize, most: usize, text: &str| {
         let end = text.floor_char_boundary(most);
@@ -485,14 +521,18 @@ fn old_header(name: &str, kind: u8, target: &str, size: u64, date: u64, mode: u3
     put(116, 8, "0000000");
     put(124, 12, &format!("{size:011o}"));
     put(136, 12, &format!("{date:011o}"));
-    put(148, 8, "        ");
     put(157, 100, target);
     put(257, 6, "ustar");
     put(263, 2, "00");
     header[156] = kind;
+    set_sum(&mut header);
+    header
+}
+
+pub(crate) fn set_sum(header: &mut [u8; BLOCK]) {
+    header[148..156].fill(b' ');
     let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
     header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    header
 }
 
 #[cfg(test)]
@@ -501,9 +541,9 @@ mod tests {
 
     #[test]
     fn records_count_their_own_length() {
-        assert_eq!(record("path", "a"), b"9 path=a\n");
+        assert_eq!(record(b"path", b"a"), b"9 path=a\n");
         for len in 80..1100 {
-            let record = record("path", &"a".repeat(len));
+            let record = record(b"path", "a".repeat(len).as_bytes());
             let number = str::from_utf8(&record).unwrap().split(' ').next().unwrap();
             assert_eq!(number.parse(), Ok(record.len()));
         }

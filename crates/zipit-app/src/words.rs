@@ -97,6 +97,15 @@ pub fn explain(error: &Error) -> Message {
         }
         Error::SingleFile(_) => ("Choose another type", sentence(&error.to_string())),
         Error::TooManyParts => ("The parts are too small", sentence(&error.to_string())),
+        Error::BadName(name) => (
+            "Choose another name",
+            format!("{name:?} is taken or has something in it that Windows doesn't allow."),
+        ),
+        Error::CantChange(why) => ("This archive can't be changed", sentence(&why.to_string())),
+        Error::ChangedMeanwhile(path) => (
+            "Another program has changed this archive",
+            format!("{}\nNothing was saved. Open it again to see what is in it now.", at(path)),
+        ),
         Error::NothingToPack => ("There is nothing to pack", String::new()),
         Error::Compression(why) => ("This couldn't be packed", why.clone()),
         Error::Cancelled => ("Cancelled", String::new()),

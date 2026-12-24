@@ -188,6 +188,26 @@ impl Finished {
         self.parts.iter().filter_map(|part| part.0.as_deref())
     }
 
+    /// Replaces the file `out`, which may still be open for reading. If that fails, `out` is
+    /// what it was and this archive is deleted.
+    pub fn take_place_of(mut self, out: &Path) -> Result<()> {
+        const ACCESS_DENIED: i32 = 5;
+        let from = self.path().to_path_buf();
+        let old = [out.to_path_buf()];
+        let replaced = match winfs::replace(&from, out) {
+            // Only NTFS can replace a file that is open. All can rename it.
+            Err(e) if e.raw_os_error() == Some(ACCESS_DENIED) => {
+                swap(std::slice::from_ref(&from), &old, &old).map_err(|(_, e)| e)
+            }
+            Err(_) => patiently(|| winfs::replace(&from, out)),
+            done => done,
+        };
+        replaced.map_err(|source| Error::Io { path: out.to_path_buf(), source })?;
+        // It has another name now, so there is nothing to delete.
+        self.parts.iter_mut().for_each(|part| drop(part.0.take()));
+        Ok(())
+    }
+
     /// Gives the archive its name and deletes what it replaces. Returns the names of all
     /// parts. If that fails, everything old is still there, and the new files are kept as
     /// they are, because making them may have taken hours.
@@ -260,6 +280,21 @@ impl Drop for Unfinished {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As on a USB stick, where Windows can't replace a file that is open.
+    #[test]
+    fn an_open_file_can_be_moved_out_of_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("new"), [dir.path().join("a")]);
+        fs::write(&from, "new").unwrap();
+        fs::write(&to[0], "old").unwrap();
+        let open = File::open(&to[0]).unwrap();
+        swap(&[from], &to, &to).unwrap();
+        assert_eq!(fs::read(&to[0]).unwrap(), b"new");
+        assert_eq!(std::io::read_to_string(&open).unwrap(), "old");
+        drop(open);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     /// Like a file in memory, whatever the size of the parts.
     #[test]

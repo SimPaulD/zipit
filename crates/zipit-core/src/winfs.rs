@@ -18,10 +18,10 @@ use windows_sys::Win32::Globalization::{
     CP_ACP, CP_OEMCP, MultiByteToWideChar, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, FileBasicInfo, GetDiskFreeSpaceExW,
-    GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW,
-    SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Console::{ENABLE_ECHO_INPUT, GetConsoleMode, SetConsoleMode};
 use windows_sys::Win32::System::Power::{
@@ -211,6 +211,31 @@ pub fn free_space(folder: &Path) -> io::Result<u64> {
     // The two other results are optional.
     succeeded(unsafe { GetDiskFreeSpaceExW(name.as_ptr(), &mut free, null_mut(), null_mut()) })?;
     Ok(free)
+}
+
+/// Tells whether a file is still the same one, with the same content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId {
+    drive: u32,
+    number: u64,
+    size: u64,
+    modified: u64,
+}
+
+impl FileId {
+    pub fn of(file: &File) -> io::Result<Self> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is open as long as `file` is borrowed, and `info` is writable.
+        succeeded(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
+        let join = |high, low| u64::from(high) << 32 | u64::from(low);
+        let modified = info.ftLastWriteTime;
+        Ok(Self {
+            drive: info.dwVolumeSerialNumber,
+            number: join(info.nFileIndexHigh, info.nFileIndexLow),
+            size: join(info.nFileSizeHigh, info.nFileSizeLow),
+            modified: join(modified.dwHighDateTime, modified.dwLowDateTime),
+        })
+    }
 }
 
 /// Renames a file or folder, and fails if the new name is taken.

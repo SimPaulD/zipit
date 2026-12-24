@@ -6,7 +6,7 @@ use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use zeroize::Zeroizing;
 
-use crate::{Password, Result, random};
+use crate::{Result, random};
 
 const BLOCK: usize = 16;
 /// The definition's own number. It is why a long password matters.
@@ -24,11 +24,10 @@ pub(super) struct Lock {
 
 impl Lock {
     /// Also returns what comes before the data: random bytes, and two to check a password.
-    pub fn new(password: &Password) -> Result<(Self, [u8; 18])> {
+    pub fn new(password: &[u8]) -> Result<(Self, [u8; 18])> {
         let mut start = [0; 18];
         random(&mut start[..16])?;
         let mut keys = Zeroizing::new([0; 66]);
-        let password = password.as_str().as_bytes();
         pbkdf2::pbkdf2_hmac::<Sha1>(password, &start[..16], ROUNDS, &mut keys[..]);
         start[16..].copy_from_slice(&keys[64..]);
         let mut key = aes::cipher::Key::<Aes256>::default();

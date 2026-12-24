@@ -1,6 +1,7 @@
 //! The zipit engine: packs folders into `.zipit` archives and extracts them.
 
 pub mod builder;
+mod change;
 pub mod codec;
 mod crypt;
 mod error;
@@ -20,6 +21,7 @@ mod write;
 
 use std::path::PathBuf;
 
+pub use change::{CantChange, Changes, cant_change, change};
 pub use error::{Error, Result};
 pub use extract::{Archive, ExtractOptions, extract, test_archive};
 pub use originals::Originals;

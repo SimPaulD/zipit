@@ -1,13 +1,13 @@
 //! Creating archives. Each type has a writer that turns the scanned files into bytes;
 //! [`pack`](crate::pack) does what is the same for all.
 
-mod aes;
+pub(crate) mod aes;
 mod deflate;
 mod pipeline;
 mod seven;
 pub(crate) mod split;
-mod tar;
-mod zip;
+pub(crate) mod tar;
+pub(crate) mod zip;
 mod zipit;
 
 use std::fs::File;
@@ -119,10 +119,20 @@ impl Written {
     }
 
     /// Without a size, it is a folder or a link.
-    fn add(&mut self, file_size: Option<u64>) {
+    pub fn add(&mut self, file_size: Option<u64>) {
         self.entries += 1;
         self.files += u64::from(file_size.is_some());
         self.raw_bytes += file_size.unwrap_or(0);
+    }
+
+    /// Adds what another writer has put into the same archive.
+    pub fn include(&mut self, other: Self) {
+        self.entries += other.entries;
+        self.files += other.files;
+        self.raw_bytes += other.raw_bytes;
+        self.skipped.extend(other.skipped);
+        self.unreadable |= other.unreadable;
+        self.hash = other.hash.or(self.hash);
     }
 
     fn unreadable(&mut self, skipped: Skipped) {

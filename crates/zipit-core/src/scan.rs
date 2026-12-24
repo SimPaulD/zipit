@@ -60,23 +60,47 @@ pub fn scan(inputs: &[PathBuf], exclude: &[PathBuf], progress: &dyn Progress) ->
     Ok(scan)
 }
 
+/// Lists each input with its name in a folder of an archive that is there already. Unlike
+/// with [`scan`], a single folder keeps its name too.
+pub(crate) fn scan_into(
+    inputs: &[(PathBuf, String)],
+    exclude: &[PathBuf],
+    progress: &dyn Progress,
+) -> Result<Scan> {
+    let inputs: Vec<_> = inputs.iter().map(|(input, folder)| (&**input, Some(&**folder))).collect();
+    let mut scan = list_all(&inputs, exclude, progress)?;
+    scan.finish(progress)?;
+    Ok(scan)
+}
+
 /// Like [`scan`], but without opening every file, which takes a virus scanner much longer.
 /// The kinds are not known, and the order is the one on the disk.
 pub fn list(inputs: &[PathBuf], exclude: &[PathBuf], progress: &dyn Progress) -> Result<Scan> {
     if inputs.is_empty() {
         return Err(Error::NothingToPack);
     }
+    let single = inputs.len() == 1 && inputs.iter().all(|input| input.is_dir());
+    let folder = if single { None } else { Some("") };
+    let inputs: Vec<_> = inputs.iter().map(|input| (&**input, folder)).collect();
+    list_all(&inputs, exclude, progress)
+}
+
+/// Each input goes into this folder of the archive. Without one, its content goes to the top.
+fn list_all(
+    inputs: &[(&Path, Option<&str>)],
+    exclude: &[PathBuf],
+    progress: &dyn Progress,
+) -> Result<Scan> {
     let exclude: Vec<String> =
         exclude.iter().filter_map(|p| Some(fold_path(&real_path(p)?))).collect();
     let mut scan = Scan::default();
     let mut names = NameSet::new();
-    for input in inputs {
-        let meta =
-            fs::metadata(input).map_err(|source| Error::Io { path: input.clone(), source })?;
-        let prefix = if inputs.len() == 1 && meta.is_dir() {
-            String::new()
-        } else {
-            match input_name(input) {
+    for &(input, folder) in inputs {
+        fs::metadata(input).map_err(|source| Error::Io { path: input.to_path_buf(), source })?;
+        let prefix = if let Some(folder) = folder {
+            let in_folder =
+                |name| if folder.is_empty() { name } else { format!("{folder}/{name}") };
+            match input_name(input).map(in_folder) {
                 Some(name) if !names.contains(&name) => name,
                 Some(_) => {
                     scan.skip(input, "another item already has this name");
@@ -87,6 +111,8 @@ pub fn list(inputs: &[PathBuf], exclude: &[PathBuf], progress: &dyn Progress) ->
                     continue;
                 }
             }
+        } else {
+            String::new()
         };
         scan.walk(input, &prefix, &exclude, &mut names, progress)?;
     }

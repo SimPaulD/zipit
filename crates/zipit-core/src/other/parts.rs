@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use super::Kind;
 use crate::program::archive_start;
+use crate::winfs::FileId;
 use crate::{Error, Result};
 
 const BUFFER: usize = 64 << 10;
@@ -34,6 +35,15 @@ struct Files {
     modified: Option<SystemTime>,
     /// What the part after the last one would be called, if this is a split archive.
     next: Option<PathBuf>,
+}
+
+/// What is known about the file of an archive, apart from its content.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Origin {
+    /// As it was when the archive was opened.
+    pub id: Option<FileId>,
+    pub is_split: bool,
+    pub is_program: bool,
 }
 
 impl Parts {
@@ -70,6 +80,12 @@ impl Parts {
 
     fn new(files: Arc<Files>) -> Self {
         Self { files, at: 0, buffer: Vec::new(), buffer_at: 0 }
+    }
+
+    pub fn origin(&self) -> Origin {
+        let Files { parts, skip, next, .. } = &*self.files;
+        let id = parts.first().and_then(|(file, _)| FileId::of(file).ok());
+        Origin { id, is_split: next.is_some(), is_program: *skip > 0 }
     }
 
     pub fn len(&self) -> u64 {
