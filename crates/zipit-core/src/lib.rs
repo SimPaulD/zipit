@@ -2,6 +2,7 @@
 
 pub mod builder;
 pub mod codec;
+mod crypt;
 mod error;
 mod extract;
 pub mod format;

@@ -14,7 +14,7 @@ aes = { workspace = true, features = ["zeroize"] }
 argon2 = { workspace = true, features = ["alloc", "parallel", "zeroize"] }
 blake3.workspace = true
 bzip2.workspace = true
-chacha20poly1305 = { workspace = true, features = ["zeroize"] }
+chacha20poly1305 = { workspace = true, features = ["alloc", "zeroize"] }
 crossbeam-channel.workspace = true
 fastcdc.workspace = true
 flate2.workspace = true

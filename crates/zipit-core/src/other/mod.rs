@@ -23,6 +23,8 @@ use std::thread;
 
 use self::parts::Parts;
 pub use self::parts::is_part_of_archive;
+use zeroize::Zeroizing;
+
 use crate::extract::Piece;
 use crate::format::{self, Entry, EntryKind};
 use crate::safe_path::fold_case;
@@ -94,13 +96,13 @@ pub(crate) fn is_tar(start: &[u8]) -> bool {
     header[0] != 0 && stored == sum(&header[..148]) + 8 * u32::from(b' ') + sum(&header[156..])
 }
 
-/// Never saved, and never shown in a message.
+/// Never saved, never shown in a message, and wiped from memory when dropped.
 #[derive(Clone)]
-pub struct Password(String);
+pub struct Password(Zeroizing<String>);
 
 impl Password {
     pub fn new(password: String) -> Self {
-        Self(password)
+        Self(Zeroizing::new(password))
     }
 
     pub(crate) fn as_str(&self) -> &str {

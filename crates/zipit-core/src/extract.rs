@@ -1,10 +1,8 @@
 //! Reading archives: extracting files and checking for damage.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
@@ -13,7 +11,8 @@ use std::thread;
 use rayon::prelude::*;
 
 use crate::codec::decompress_block;
-use crate::format::{Entry, EntryKind, Index, read_index};
+use crate::crypt::{Key, Place};
+use crate::format::{Entry, EntryKind, Index, read_index_with};
 use crate::other::parts::Parts;
 use crate::other::{self, Opened, Reader, Run, guarded};
 use crate::safe_path::fold_case;
@@ -36,8 +35,11 @@ pub struct Archive {
     password: RwLock<Option<Password>>,
 }
 
+/// Where a `.zipit` is read from, and what opens its blocks.
+type Source<'a> = (&'a Parts, Option<&'a Key>);
+
 enum Content {
-    Zipit(File),
+    Zipit(Parts, Option<Key>),
     Other(Box<dyn Reader>),
 }
 
@@ -55,7 +57,7 @@ impl Archive {
         let mut parts = Parts::open(path)?;
         match Kind::of_parts(&mut parts).map_err(|e| other::problem(e).at(path))? {
             None => Err(Error::NotAnArchive),
-            Some(Kind::Zipit) => Self::open_zipit(path),
+            Some(Kind::Zipit) => Self::open_zipit(path, parts, password),
             Some(kind) => {
                 let size = parts.len();
                 let opened = guarded(|| other::open(parts, kind, password, progress));
@@ -70,11 +72,12 @@ impl Archive {
         }
     }
 
-    fn open_zipit(path: &Path) -> Result<Self> {
-        let io_error = |source| Error::Io { path: path.to_path_buf(), source };
-        let mut file = File::open(path).map_err(io_error)?;
-        let size = file.metadata().map_err(io_error)?.len();
-        let index = read_index(&mut file).map_err(|e| e.at(path))?;
+    fn open_zipit(path: &Path, mut parts: Parts, password: Option<&Password>) -> Result<Self> {
+        let size = parts.len();
+        let (index, key) = read_index_with(&mut parts, password).map_err(|e| match e {
+            Error::Io { source, .. } => other::problem(source).at(path),
+            e => e,
+        })?;
         Ok(Self {
             path: path.to_path_buf(),
             kind: Kind::Zipit,
@@ -82,7 +85,7 @@ impl Archive {
             index,
             left_out: Vec::new(),
             web_mark: winfs::read_web_mark(path),
-            content: Content::Zipit(file),
+            content: Content::Zipit(parts, key),
             has_lock: false,
             password: RwLock::default(),
         })
@@ -151,8 +154,9 @@ impl Archive {
         handle: &(dyn Fn(Piece) -> Result<()> + Sync),
     ) -> Result<()> {
         match &self.content {
-            Content::Zipit(file) => {
-                read_blocks(self, file, files, threads, memory_limit, progress, handle)
+            Content::Zipit(parts, key) => {
+                let source = (parts, key.as_ref());
+                read_blocks(self, source, files, threads, memory_limit, progress, handle)
             }
             Content::Other(reader) => {
                 let password = self.password.read().unwrap_or_else(PoisonError::into_inner);
@@ -163,15 +167,20 @@ impl Archive {
         }
     }
 
-    fn read_block(&self, file: &File, block: u32) -> Result<Vec<u8>> {
+    fn read_block(&self, (parts, key): Source, number: u32) -> Result<Vec<u8>> {
         let missing = || Error::damaged("a block is missing");
-        let block = self.index.blocks.get(block as usize).ok_or_else(missing)?;
+        let block = self.index.blocks.get(number as usize).ok_or_else(missing)?;
         if !block.filters.is_empty() {
             return Err(Error::NewerVersion);
         }
         let mut packed = vec![0; block.packed_len as usize];
-        read_exact_at(file, &mut packed, block.offset)
-            .map_err(|source| Error::Io { path: self.path.clone(), source })?;
+        read_exact_at(parts, &mut packed, block.offset)
+            .map_err(|e| other::problem(e).at(&self.path))?;
+        if let Some(key) = key
+            && !key.open(Place::Block(number.into()), &mut packed)
+        {
+            return Err(Error::damaged("a block was changed"));
+        }
         decompress_block(block.method, &packed, block.raw_len, &block.hash)
     }
 }
@@ -310,7 +319,7 @@ pub(crate) struct Piece<'a> {
 /// Decompresses each needed block once and hands its data to every file that uses it.
 fn read_blocks(
     archive: &Archive,
-    file: &File,
+    source: Source,
     files: impl Iterator<Item = usize>,
     threads: usize,
     memory_limit: u64,
@@ -361,7 +370,7 @@ fn read_blocks(
             }
             let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
             let Some(job) = job else { break };
-            let block = archive.read_block(file, job.block).map_err(|e| e.to_string());
+            let block = archive.read_block(source, job.block).map_err(|e| e.to_string());
             let write = |part: &Part| -> Result<()> {
                 if progress.cancelled() {
                     return Err(Error::Cancelled);
@@ -472,9 +481,9 @@ impl Iterator for Jobs<'_> {
     }
 }
 
-fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+fn read_exact_at(parts: &Parts, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
     while !buffer.is_empty() {
-        let n = file.seek_read(buffer, offset)?;
+        let n = parts.read_at(buffer, offset)?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }

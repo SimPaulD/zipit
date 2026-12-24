@@ -2,27 +2,39 @@
 //!
 //! | Part | Bytes |
 //! |---|---|
-//! | Header, 16 | magic 8, version u16, flags u16 (bit 0 is reserved for encryption), reserved u32 |
+//! | Header, 16 | magic 8, version u16, flags u16 (bit 0: has a password), reserved u32 |
+//! | Settings, 32 | only with a password: random 16, Argon2id memory in KB u32, passes u32, lanes u32, reserved u32 |
 //! | Blocks | packed data, back to back |
 //! | Index | postcard, compressed with zstd |
 //! | Footer, 48 | index offset u64, packed length u64, raw length u64, checksum 16, magic 8 |
 //!
 //! Numbers are little-endian. Paths use `/` and are relative.
+//!
+//! With a password, every block and the index are encrypted with XChaCha20-Poly1305, and
+//! each is 16 bytes longer. The header and the settings are authenticated with each of
+//! them. The nonce is a byte (0 for blocks, 1 for the index), 15 zeros, and the block's
+//! number as u64. The raw length of the index comes encrypted before it, as u64, and is 0
+//! in the footer. The checksum in the footer is about the header, the settings and the
+//! encrypted index.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::codec::short_hash;
-use crate::{Error, Result, winfs};
+use crate::crypt::{Key, Place, SEAL, Settings};
+use crate::{Error, Password, Result, winfs};
 
 pub const MAGIC: [u8; 8] = *b"ZIPIT\x1a\r\n";
 pub const VERSION: u16 = 1;
 pub const MAX_BLOCK_RAW: u32 = 64 << 20;
 
 pub(crate) const HEADER_LEN: u64 = 16;
+/// The header and the settings for a password.
+pub(crate) const LOCKED_START: usize = HEADER_LEN as usize + Settings::LEN;
 const FOOTER_LEN: u64 = 48;
 /// About how many bytes each item takes in memory, here and later while extracting.
 /// A tiny hostile archive could otherwise fill the memory with its lists.
@@ -99,9 +111,20 @@ pub fn looks_like_archive(path: &Path) -> bool {
 }
 
 pub fn write_header(w: &mut (impl Write + ?Sized)) -> io::Result<()> {
-    w.write_all(&MAGIC)?;
-    w.write_all(&VERSION.to_le_bytes())?;
-    w.write_all(&[0; 6])
+    w.write_all(&header(false))
+}
+
+fn header(is_locked: bool) -> [u8; HEADER_LEN as usize] {
+    let mut header = [0; HEADER_LEN as usize];
+    header[..8].copy_from_slice(&MAGIC);
+    header[8..10].copy_from_slice(&VERSION.to_le_bytes());
+    header[10] = is_locked.into();
+    header
+}
+
+/// The key for a new archive, which starts with [`Key::start`].
+pub(crate) fn new_key(password: &Password) -> Result<Key> {
+    Key::new(password, &Settings::new()?, header(true))
 }
 
 /// Writes the index and footer. `index_offset` is the current position in the archive.
@@ -110,6 +133,15 @@ pub fn write_index(
     index: &Index,
     index_offset: u64,
 ) -> io::Result<()> {
+    write_index_with(w, index, index_offset, None)
+}
+
+pub(crate) fn write_index_with(
+    w: &mut (impl Write + ?Sized),
+    index: &Index,
+    index_offset: u64,
+    key: Option<&Key>,
+) -> io::Result<()> {
     let count = u32::try_from(index.entries.len())
         .map_err(|_| io::Error::other("too many files for one archive"))?;
     let mut raw =
@@ -117,27 +149,54 @@ pub fn write_index(
     for entry in &index.entries {
         raw = postcard::to_extend(entry, raw).map_err(io::Error::other)?;
     }
-    write_raw_index(w, &raw, index_offset)
+    write_raw_index(w, &raw, index_offset, key)
 }
 
-fn write_raw_index(w: &mut (impl Write + ?Sized), raw: &[u8], index_offset: u64) -> io::Result<()> {
-    let packed = zstd::bulk::compress(raw, 9)?;
+fn write_raw_index(
+    w: &mut (impl Write + ?Sized),
+    raw: &[u8],
+    index_offset: u64,
+    key: Option<&Key>,
+) -> io::Result<()> {
+    let mut packed = zstd::bulk::compress(raw, 9)?;
+    let mut raw_len = raw.len() as u64;
+    if let Some(key) = key {
+        packed.splice(..0, raw_len.to_le_bytes());
+        key.seal(Place::Index, &mut packed).map_err(io::Error::other)?;
+        raw_len = 0;
+    }
     w.write_all(&packed)?;
-    for number in [index_offset, packed.len() as u64, raw.len() as u64] {
+    for number in [index_offset, packed.len() as u64, raw_len] {
         w.write_all(&number.to_le_bytes())?;
     }
-    w.write_all(&short_hash(&packed))?;
+    w.write_all(&index_hash(key.map_or(&[], |key| &key.start()[..]), &packed))?;
     w.write_all(&MAGIC)
+}
+
+fn index_hash(start: &[u8], packed: &[u8]) -> [u8; 16] {
+    if start.is_empty() { short_hash(packed) } else { short_hash(&[start, packed].concat()) }
 }
 
 /// Reads the index and rejects anything that could not have been written by zipit.
 ///
 /// Half of the memory is the limit for the index and what extracting it needs.
 pub fn read_index(file: &mut (impl Read + Seek)) -> Result<Index> {
-    read_index_within(file, winfs::total_ram() / 2)
+    read_index_with(file, None).map(|(index, _)| index)
 }
 
-fn read_index_within(file: &mut (impl Read + Seek), memory: u64) -> Result<Index> {
+/// Also returns the key if the archive has a password.
+pub(crate) fn read_index_with(
+    file: &mut (impl Read + Seek),
+    password: Option<&Password>,
+) -> Result<(Index, Option<Key>)> {
+    read_index_within(file, password, winfs::total_ram() / 2)
+}
+
+fn read_index_within(
+    file: &mut (impl Read + Seek),
+    password: Option<&Password>,
+    memory: u64,
+) -> Result<(Index, Option<Key>)> {
     let len = file.seek(SeekFrom::End(0))?;
     file.rewind()?;
     let mut header = Vec::new();
@@ -148,8 +207,19 @@ fn read_index_within(file: &mut (impl Read + Seek), memory: u64) -> Result<Index
     if len < HEADER_LEN + FOOTER_LEN {
         return Err(cut_short());
     }
-    if header[8..10] != VERSION.to_le_bytes() || header[10..] != [0; 6] {
+    let is_locked = header == self::header(true);
+    if !is_locked && header != self::header(false) {
         return Err(Error::NewerVersion);
+    }
+    // Everything in front of the blocks that the checksum is about.
+    let mut start = Vec::new();
+    if is_locked {
+        start = header;
+        file.by_ref().take(Settings::LEN as u64).read_to_end(&mut start)?;
+    }
+    let blocks_at = HEADER_LEN.max(start.len() as u64);
+    if len < blocks_at + FOOTER_LEN {
+        return Err(cut_short());
     }
 
     let mut footer = [0; FOOTER_LEN as usize];
@@ -158,12 +228,12 @@ fn read_index_within(file: &mut (impl Read + Seek), memory: u64) -> Result<Index
     if footer[40..] != MAGIC {
         return Err(cut_short());
     }
-    let [offset, packed_len, raw_len] = [0, 8, 16].map(|at| {
+    let [offset, packed_len, mut raw_len] = [0, 8, 16].map(|at| {
         let mut number = [0; 8];
         number.copy_from_slice(&footer[at..at + 8]);
         u64::from_le_bytes(number)
     });
-    if offset < HEADER_LEN || offset.checked_add(packed_len) != Some(len - FOOTER_LEN) {
+    if offset < blocks_at || offset.checked_add(packed_len) != Some(len - FOOTER_LEN) {
         return Err(Error::damaged("the file list is not where it should be"));
     }
     if packed_len > memory {
@@ -173,8 +243,25 @@ fn read_index_within(file: &mut (impl Read + Seek), memory: u64) -> Result<Index
     file.seek(SeekFrom::Start(offset))?;
     let mut packed = Vec::new();
     file.by_ref().take(packed_len).read_to_end(&mut packed)?;
-    if short_hash(&packed) != footer[24..40] {
+    if index_hash(&start, &packed) != footer[24..40] {
         return Err(Error::damaged("the file list does not match its checksum"));
+    }
+    let mut key = None;
+    if let Some(settings) = start.last_chunk::<{ Settings::LEN }>() {
+        if raw_len != 0 {
+            return Err(unreadable());
+        }
+        // It isn't damaged, so if it can't be opened, that's the password.
+        let settings = Settings::from_bytes(settings)?;
+        let password = password.ok_or(Error::PasswordNeeded)?;
+        let opened = Key::new(password, &settings, self::header(true))?;
+        if !opened.open(Place::Index, &mut packed) {
+            return Err(Error::WrongPassword);
+        }
+        let (len, rest) = packed.split_first_chunk().ok_or_else(unreadable)?;
+        raw_len = u64::from_le_bytes(*len);
+        packed = rest.to_vec();
+        key = Some(opened);
     }
     // Grows as data arrives, so a false length can't reserve huge memory.
     let mut raw = Vec::new();
@@ -186,8 +273,8 @@ fn read_index_within(file: &mut (impl Read + Seek), memory: u64) -> Result<Index
         return Err(unreadable());
     }
     let index = Decoder { rest: &raw, memory }.index()?;
-    index.validate(offset)?;
-    Ok(index)
+    index.validate(blocks_at..offset, if is_locked { SEAL as u32 } else { 0 })?;
+    Ok((index, key))
 }
 
 fn cut_short() -> Error {
@@ -262,13 +349,14 @@ impl<'a> Decoder<'a> {
 }
 
 impl Index {
-    fn validate(&self, index_offset: u64) -> Result<()> {
+    /// Blocks lie `within` the archive, and are at most this much longer than their data.
+    fn validate(&self, within: Range<u64>, longer: u32) -> Result<()> {
         for b in &self.blocks {
             let end = b.offset.checked_add(b.packed_len.into());
-            if b.offset < HEADER_LEN
-                || end.is_none_or(|end| end > index_offset)
+            if b.offset < within.start
+                || end.is_none_or(|end| end > within.end)
                 || b.raw_len > MAX_BLOCK_RAW
-                || b.packed_len > b.raw_len
+                || b.packed_len > b.raw_len + longer
             {
                 return Err(Error::damaged("a block has an impossible size or position"));
             }
@@ -414,7 +502,7 @@ mod tests {
 
     #[test]
     fn newer_versions_and_flags_say_so() {
-        for (at, value) in [(8, 2), (10, 1)] {
+        for (at, value) in [(8, 2), (10, 2), (10, 3), (12, 1)] {
             let mut b = bytes(&sample());
             b[at] = value;
             assert!(matches!(read(&b), Err(Error::NewerVersion)), "byte {at}");
@@ -466,7 +554,7 @@ mod tests {
         let archive = |raw: &[u8]| {
             let mut b = Vec::new();
             write_header(&mut b).unwrap();
-            write_raw_index(&mut b, raw, 16).unwrap();
+            write_raw_index(&mut b, raw, 16, None).unwrap();
             assert!(b.len() < 100_000);
             b
         };
@@ -484,8 +572,12 @@ mod tests {
             ("text", vec![0; 65 * MB]),
         ];
         for (what, raw) in lists {
-            let result = read_index_within(&mut Cursor::new(archive(&raw)), 64 << 20);
-            assert!(matches!(result, Err(Error::NotEnoughMemory)), "{what}: {:?}", result.err());
+            let result = read_index_within(&mut Cursor::new(archive(&raw)), None, 64 << 20);
+            assert!(
+                matches!(result, Err(Error::NotEnoughMemory)),
+                "{what}: {:?}",
+                result.map(|_| ()).err()
+            );
         }
         // A false length is damage, and must not reserve anything.
         for raw in [&number(usize::MAX)[..], &[&[0][..], &number(1 << 40)].concat()] {

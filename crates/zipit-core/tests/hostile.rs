@@ -18,7 +18,10 @@ use proptest::sample::{Index as Pick, select};
 use rars::{ArchiveVersion, Builder};
 use zipit_core::format::{ChunkRef, Entry, EntryKind, Index, Run, write_index};
 use zipit_core::safe_path::safe_join;
-use zipit_core::{Archive, Error, ExtractOptions, Mode, Password, Skipped, extract, test_archive};
+use zipit_core::{
+    Archive, Error, ExtractOptions, Mode, PackOptions, Password, Skipped, extract, pack,
+    test_archive,
+};
 use zipit_testkit::{compare_trees, noise};
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -38,6 +41,23 @@ fn sample() -> &'static (Vec<u8>, Files) {
         pack_to(&src, &out, Mode::Fast);
         let files = files.into_iter().map(|(name, data)| (name.to_owned(), data)).collect();
         (fs::read(&out).unwrap(), files)
+    })
+}
+
+/// The same files in an archive with the password "secret".
+fn locked_sample() -> &'static Vec<u8> {
+    static SAMPLE: OnceLock<Vec<u8>> = OnceLock::new();
+    SAMPLE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, out) = (dir.path().join("src"), dir.path().join("a.zipit"));
+        for (name, data) in &sample().1 {
+            fs::create_dir_all(src.join(name).parent().unwrap()).unwrap();
+            fs::write(src.join(name), data).unwrap();
+        }
+        let password = Some(Password::new("secret".into()));
+        let opts = PackOptions { password, ..PackOptions::new(Mode::Fast) };
+        pack(&[src], &out, &opts, &()).unwrap();
+        fs::read(&out).unwrap()
     })
 }
 
@@ -247,6 +267,24 @@ proptest! {
 
 proptest! {
     #![proptest_config(fewer_cases())]
+
+    #[test]
+    fn random_damage_with_a_password(
+        edits in vec((any::<Pick>(), any::<u8>()), 1..4),
+        spoils_list in any::<bool>(),
+    ) {
+        let mut bytes = locked_sample().clone();
+        let len = if spoils_list { bytes.len() } else { 5000 };
+        for (at, value) in edits {
+            let at = at.index(len);
+            bytes[at] = value;
+        }
+        if let Ok((files, _)) = open_and_extract_as("a.zipit", "secret", &bytes) {
+            for (name, data) in files {
+                prop_assert!(sample().1.get(&name) == Some(&data), "{name} is wrong");
+            }
+        }
+    }
 
     #[test]
     fn random_trees_survive(files in vec((name(), content()), 0..30), mode in any_mode()) {

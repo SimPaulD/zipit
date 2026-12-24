@@ -9,8 +9,10 @@ use super::pipeline::{self, Emit, Part, Stop};
 use super::{Target, Written};
 use crate::builder::{BlockBuilder, RawBlock, table_memory};
 use crate::codec::{PackedBlock, compress_block, store_block, workers_for};
+use crate::crypt::{Key, Place};
 use crate::format::{
-    BlockInfo, ChunkRef, Entry, EntryKind, HEADER_LEN, Index, write_header, write_index,
+    BlockInfo, ChunkRef, Entry, EntryKind, HEADER_LEN, Index, new_key, write_header,
+    write_index_with,
 };
 use crate::scan::{ItemKind, Scan};
 use crate::{Error, Mode, PackOptions, Progress, Result, Skipped};
@@ -21,10 +23,21 @@ pub(super) fn write(
     opts: &PackOptions,
     progress: &dyn Progress,
 ) -> Result<Written> {
-    write_header(&mut out)?;
-    let (index, skipped, unreadable) = write_blocks(scan, out, opts, progress)?;
-    let end = index.blocks.last().map_or(HEADER_LEN, |b| b.offset + u64::from(b.packed_len));
-    write_index(&mut out, &index, end)?;
+    let key = opts.password.as_ref().map(new_key).transpose()?;
+    let start = match &key {
+        Some(key) => {
+            out.write_all(key.start())?;
+            key.start().len() as u64
+        }
+        None => {
+            write_header(&mut out)?;
+            HEADER_LEN
+        }
+    };
+    let how = (opts, key.as_ref());
+    let (index, skipped, unreadable) = write_blocks(scan, out, how, start, progress)?;
+    let end = index.blocks.last().map_or(start, |b| b.offset + u64::from(b.packed_len));
+    write_index_with(&mut out, &index, end, key.as_ref())?;
     let sizes = index.entries.iter().filter_map(Entry::file_size);
     let (files, raw_bytes) = sizes.fold((0, 0), |(n, sum), size| (n + 1, sum + size));
     let entries = index.entries.len() as u64;
@@ -36,19 +49,25 @@ type Packed = (Index, Vec<Skipped>, bool);
 fn write_blocks(
     scan: Scan,
     out: &mut (impl Write + Send + ?Sized),
-    opts: &PackOptions,
+    (opts, key): (&PackOptions, Option<&Key>),
+    mut offset: u64,
     progress: &dyn Progress,
 ) -> Result<Packed> {
     let total = scan.total_bytes;
     let for_blocks = opts.memory_limit.saturating_sub(table_memory(total));
     let workers = workers_for(opts.mode, opts.threads, for_blocks);
     let mut blocks: Vec<BlockInfo> = Vec::new();
-    let mut offset = HEADER_LEN;
     let (mut index, skipped, unreadable) = pipeline::run(
         (total, workers),
         progress,
         |emit, stop| read_files(scan, opts.mode, emit, stop),
-        |block, part| compress(&block, opts.mode, part),
+        |(number, block), part| {
+            let mut packed = compress(&block, opts.mode, part)?;
+            if let Some(key) = key {
+                key.seal(Place::Block(number), &mut packed.data)?;
+            }
+            Ok(packed)
+        },
         |packed, read| {
             out.write_all(&packed.data)?;
             let packed_len = packed.data.len() as u32;
@@ -81,9 +100,13 @@ fn compress(block: &RawBlock, mode: Mode, part: &Part) -> Result<PackedBlock> {
     catch_unwind(AssertUnwindSafe(compress)).unwrap_or_else(|_| Ok(store_block(&block.data)))
 }
 
-fn read_files(scan: Scan, mode: Mode, emit: Emit<RawBlock>, stop: Stop) -> Result<Packed> {
+fn read_files(scan: Scan, mode: Mode, emit: Emit<(u64, RawBlock)>, stop: Stop) -> Result<Packed> {
     let read = Cell::new(0);
-    let mut emit = |block| emit(block, read.get());
+    let mut count = 0;
+    let mut emit = |block| {
+        count += 1;
+        emit((count - 1, block), read.get())
+    };
     let mut builder = BlockBuilder::new(mode.block_size(), scan.total_bytes);
     let mut entries = Vec::with_capacity(scan.items.len());
     let (mut skipped, mut unreadable) = (scan.skipped, scan.unreadable);
@@ -177,7 +200,7 @@ mod tests {
         for left in [0, 9_000_000] {
             let scan = scan(&[dir.path().to_path_buf()], &[], &()).unwrap();
             let opts = PackOptions::new(Mode::Fast);
-            let result = write_blocks(scan, &mut Full { left }, &opts, &());
+            let result = write_blocks(scan, &mut Full { left }, (&opts, None), 16, &());
             let Err(Error::Io { source, .. }) = result else { panic!("not an error: {left}") };
             assert_eq!(source.kind(), io::ErrorKind::StorageFull);
         }
