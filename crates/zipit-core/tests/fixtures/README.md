@@ -5,6 +5,9 @@
 | `v1-*.zipit`, `v1-tree` | zipit's own format, version 1. They must open forever. Never make them again |
 | `tar`, `zip`, `7z` | `small_tree` from `zipit-testkit`, packed by other programs. The test `make_samples` in `tests/others.rs` has the program and command for each |
 | `cab`, `wim` | Files with every method that Windows' `makecab` has, and `small_tree` in a `.wim`. The test `make_samples` in `tests/cabinets.rs` makes them |
+| `unix` | `small_tree` in a `.cpio`, `.deb` and `.rpm`. The test `make_samples` in `tests/older.rs` makes them |
+| `lzh` | Files packed with every method that is still common, by `make.py` in the same folder |
+| `arj` | Samples of [unarj-rs](https://github.com/mkrueger/unarj-rs) 0.2.1 (`tests/data`), which has the MIT licence, Copyright (c) Mike Krüger. They hold a copy of the Apache licence |
 | `iso` | Images of `small_tree`, and one with links, compressed as `.xz`. Those with `windows` are from Windows' `tar`, those with `imapi` from the part of Windows that burns discs. The test `make_samples` in `tests/images.rs` makes them |
 | `rar` | Samples of [libarchive](https://github.com/libarchive/libarchive) (commit 2d3a8539, `libarchive/test`), made with real versions of RAR. `expected.txt` has the CRC-32, size and name of every file in them, as NanaZip extracts them. A word after an archive's name is its password |
 

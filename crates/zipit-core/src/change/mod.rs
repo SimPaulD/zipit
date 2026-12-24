@@ -91,7 +91,9 @@ pub fn cant_change(archive: &Archive) -> Option<CantChange> {
         _ if archive.origin().is_split => Some(CantChange::Split),
         _ if archive.origin().is_program => Some(CantChange::Program),
         Kind::Gz | Kind::Bz2 | Kind::Xz | Kind::Zst if !is_tar() => Some(CantChange::SingleFile),
-        Kind::Lz4 | Kind::Br | Kind::Lz | Kind::Z if !is_tar() => Some(CantChange::SingleFile),
+        Kind::Lz4 | Kind::Br | Kind::Lz | Kind::Z | Kind::Lzma if !is_tar() => {
+            Some(CantChange::SingleFile)
+        }
         _ if type_of(archive.kind()).is_none() => Some(CantChange::ReadOnlyType),
         _ if !archive.left_out().is_empty() => Some(CantChange::HoldsUnknown),
         _ => None,

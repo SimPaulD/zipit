@@ -6,7 +6,7 @@ use flate2::{Decompress, FlushDecompress};
 
 use super::lzx::{FRAME, Lzx};
 use super::parts::Parts;
-use super::{List, NO_DATE, Opened, Password, Reader, Run, in_parallel, problem, tidy};
+use super::{List, Opened, Password, Reader, Run, dos_date, in_parallel, problem, tidy};
 use crate::format::{Entry, EntryKind};
 use crate::{Error, Progress, Result, go_on, winfs};
 
@@ -94,7 +94,7 @@ pub(crate) fn open(mut parts: Parts, progress: &dyn Progress) -> Result<Opened> 
         let entry = list.add(Entry {
             path: tidy(&text(name, attributes & IS_UTF8 != 0).replace('\\', "/")),
             kind: EntryKind::File { size, runs: Vec::new() },
-            modified_ns: date(u16_at(&file, 10), u16_at(&file, 12)).unwrap_or(NO_DATE),
+            modified_ns: dos_date(u16_at(&file, 10), u16_at(&file, 12)),
             readonly: u32::from(attributes) & winfs::READONLY != 0,
             hidden: u32::from(attributes) & winfs::HIDDEN != 0,
         })?;
@@ -114,14 +114,6 @@ fn text(name: Vec<u8>, is_utf8: bool) -> String {
         Ok(name) => winfs::from_ansi(name.as_bytes()),
         Err(e) => winfs::from_ansi(e.as_bytes()),
     }
-}
-
-/// As MS-DOS stored it, in the time zone of whoever made it.
-fn date(date: u16, time: u16) -> Option<i64> {
-    // Each is below 100.
-    let bits = |from: u16, at: u32, count: u32| (from >> at & ((1 << count) - 1)) as u8;
-    let day = (1980 + (date >> 9), bits(date, 5, 4), bits(date, 0, 5));
-    winfs::local_to_utc_ns(day, (bits(time, 11, 5), bits(time, 5, 6), 2 * bits(time, 0, 5)))
 }
 
 impl Reader for CabReader {

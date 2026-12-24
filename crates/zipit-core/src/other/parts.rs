@@ -17,6 +17,9 @@ const BUFFER: usize = 64 << 10;
 /// Reads `name.7z.001`, `name.7z.002` and so on like one file. A clone reads on its own.
 pub(crate) struct Parts {
     files: Arc<Files>,
+    /// Which part of it this is.
+    start: u64,
+    len: u64,
     at: u64,
     buffer: Vec<u8>,
     buffer_at: u64,
@@ -79,7 +82,16 @@ impl Parts {
     }
 
     fn new(files: Arc<Files>) -> Self {
-        Self { files, at: 0, buffer: Vec::new(), buffer_at: 0 }
+        let len = files.len;
+        Self { files, start: 0, len, at: 0, buffer: Vec::new(), buffer_at: 0 }
+    }
+
+    /// Only the part from `at` on, as if it was a file of its own with the same name.
+    pub fn section(&self, at: u64, len: u64) -> Self {
+        let at = at.min(self.len);
+        let mut section = Self::new(Arc::clone(&self.files));
+        (section.start, section.len) = (self.start + at, len.min(self.len - at));
+        section
     }
 
     pub fn origin(&self) -> Origin {
@@ -89,7 +101,7 @@ impl Parts {
     }
 
     pub fn len(&self) -> u64 {
-        self.files.len
+        self.len
     }
 
     /// The file, or the first part.
@@ -115,7 +127,9 @@ impl Parts {
 
     /// Reads a little from anywhere, without a buffer. Returns how much there was.
     pub fn read_at(&self, out: &mut [u8], at: u64) -> io::Result<usize> {
-        self.files.read_at(out, at).map_err(real)
+        let left = usize::try_from(self.len.saturating_sub(at)).unwrap_or(usize::MAX);
+        let len = out.len().min(left);
+        self.files.read_at(&mut out[..len], self.start + at).map_err(real)
     }
 
     pub fn modified(&self) -> Option<SystemTime> {
@@ -180,7 +194,7 @@ fn has_later_part(path: &Path, name: &str, after: u64) -> bool {
 
 impl Clone for Parts {
     fn clone(&self) -> Self {
-        Self { at: self.at, ..Self::new(Arc::clone(&self.files)) }
+        Self { at: self.at, ..self.section(0, self.len) }
     }
 }
 
@@ -214,15 +228,16 @@ impl Read for Parts {
         };
         if within(self).is_none() {
             if out.len() >= BUFFER {
-                let n = self.files.read_at(out, self.at).map_err(real)?;
+                let n = self.read_at(out, self.at)?;
                 self.at += n as u64;
                 return Ok(n);
             }
-            self.buffer.resize(BUFFER, 0);
-            self.buffer_at = self.at;
-            let read = self.files.read_at(&mut self.buffer, self.at);
-            self.buffer.truncate(*read.as_ref().unwrap_or(&0));
-            read.map_err(real)?;
+            let mut buffer = std::mem::take(&mut self.buffer);
+            buffer.resize(BUFFER, 0);
+            let read = self.read_at(&mut buffer, self.at);
+            buffer.truncate(*read.as_ref().unwrap_or(&0));
+            (self.buffer, self.buffer_at) = (buffer, self.at);
+            read?;
         }
         let rest = &self.buffer[self.buffer.len() - within(self).unwrap_or(0)..];
         let n = rest.len().min(out.len());
@@ -236,7 +251,7 @@ impl Seek for Parts {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let at = match to {
             SeekFrom::Start(at) => Some(at),
-            SeekFrom::End(by) => self.files.len.checked_add_signed(by),
+            SeekFrom::End(by) => self.len.checked_add_signed(by),
             SeekFrom::Current(by) => self.at.checked_add_signed(by),
         };
         self.at = at.ok_or(io::ErrorKind::InvalidInput)?;
@@ -284,6 +299,26 @@ mod tests {
             parts.seek(SeekFrom::End(5)).unwrap();
             assert_eq!(parts.read(&mut [0; 9]).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn a_section_reads_like_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = zipit_testkit::noise("section", 3 * BUFFER);
+        let path = dir.path().join("a.deb");
+        fs::write(&path, &data).unwrap();
+        let whole = Parts::open(&path).unwrap();
+        let mut section = whole.section(10, 2 * BUFFER as u64).section(5, BUFFER as u64);
+        let want = &data[15..][..BUFFER];
+        let mut all = Vec::new();
+        section.read_to_end(&mut all).unwrap();
+        assert!(all == want && section.len() == want.len() as u64);
+        assert_eq!(section.seek(SeekFrom::End(-3)).unwrap(), want.len() as u64 - 3);
+        assert_eq!(section.clone().read(&mut [0; 9]).unwrap(), 3);
+        assert_eq!(section.read_at(&mut [0; 9], want.len() as u64 - 2).unwrap(), 2);
+        assert_eq!(section.read_at(&mut [0; 9], want.len() as u64 + 2).unwrap(), 0);
+        assert!(read_at(&mut section, 100, 50) == want[100..150]);
+        assert_eq!(whole.section(3 * BUFFER as u64 + 5, 9).len(), 0);
     }
 
     #[test]

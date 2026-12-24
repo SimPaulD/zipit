@@ -4,8 +4,10 @@
 //! Everything is written by the [`Sink`](crate::sink::Sink), like the files of a
 //! `.zipit` archive.
 
+mod arj;
 mod cab;
 mod iso;
+mod lzh;
 mod lzx;
 mod old;
 pub(crate) mod parts;
@@ -13,6 +15,7 @@ mod rar;
 pub(crate) mod seven;
 pub(crate) mod tar;
 mod udf;
+mod unix;
 mod wim;
 
 pub(crate) use parts::numbered_parts;
@@ -63,6 +66,14 @@ pub enum Kind {
     Cab,
     /// Images of Windows itself.
     Wim,
+    /// Only its name says so.
+    Lzma,
+    Cpio,
+    /// Packages of Linux systems.
+    Deb,
+    Rpm,
+    Lzh,
+    Arj,
 }
 
 impl Kind {
@@ -70,7 +81,17 @@ impl Kind {
     pub fn has_checksums(self) -> bool {
         !matches!(
             self,
-            Kind::Tar | Kind::Zst | Kind::Lz4 | Kind::Br | Kind::Z | Kind::Iso | Kind::Cab
+            Kind::Tar
+                | Kind::Zst
+                | Kind::Lz4
+                | Kind::Br
+                | Kind::Z
+                | Kind::Iso
+                | Kind::Cab
+                | Kind::Lzma
+                | Kind::Cpio
+                | Kind::Deb
+                | Kind::Rpm
         )
     }
 
@@ -98,8 +119,9 @@ impl Kind {
         if is_image(|mark| parts.read_at(mark, iso::MARK_AT)) {
             return Ok(Some(Kind::Iso));
         }
-        let is_br = parts.name().to_lowercase().ends_with(".br");
-        Ok(is_br.then_some(Kind::Br))
+        let name = parts.name().to_lowercase();
+        let by_name = [(".br", Kind::Br), (".lzma", Kind::Lzma)];
+        Ok(by_name.into_iter().find(|(ending, _)| name.ends_with(ending)).map(|(_, kind)| kind))
     }
 
     fn of_start(start: &[u8]) -> Option<Kind> {
@@ -117,6 +139,13 @@ impl Kind {
             [0x1f, 0x9d, ..] => Kind::Z,
             [b'M', b'S', b'C', b'F', 0, 0, 0, 0, ..] => Kind::Cab,
             [b'M', b'S', b'W', b'I', b'M', 0, 0, 0, ..] => Kind::Wim,
+            [0xed, 0xab, 0xee, 0xdb, ..] => Kind::Rpm,
+            _ if start.starts_with(b"!<arch>\ndebian-binary") => Kind::Deb,
+            _ if unix::is_cpio(start) => Kind::Cpio,
+            [_, _, b'-', b'l', b'h' | b'z', _, b'-', ..] => Kind::Lzh,
+            [_, _, b'-', b'p', b'm', _, b'-', ..] => Kind::Lzh,
+            // The last one says that it is about the archive.
+            [0x60, 0xea, _, 0..=10, 30..=255, _, _, _, _, _, 2, ..] => Kind::Arj,
             _ if is_tar(start) => Kind::Tar,
             _ => return None,
         })
@@ -142,6 +171,15 @@ pub(crate) fn is_tar(start: &[u8]) -> bool {
     // The place of the sum itself counts as spaces.
     let sum = |bytes: &[u8]| bytes.iter().map(|&byte| u32::from(byte)).sum::<u32>();
     header[0] != 0 && stored == sum(&header[..148]) + 8 * u32::from(b' ') + sum(&header[156..])
+}
+
+/// A date as MS-DOS stored it, in the time zone of whoever made the archive.
+fn dos_date(date: u16, time: u16) -> i64 {
+    // Each is below 100.
+    let bits = |from: u16, at: u32, count: u32| (from >> at & ((1 << count) - 1)) as u8;
+    let day = (1980 + (date >> 9), bits(date, 5, 4), bits(date, 0, 5));
+    let time = (bits(time, 11, 5), bits(time, 5, 6), 2 * bits(time, 0, 5));
+    winfs::local_to_utc_ns(day, time).unwrap_or(NO_DATE)
 }
 
 /// Never saved, never shown in a message, and wiped from memory when dropped.
@@ -371,7 +409,12 @@ pub(crate) fn open(
         Kind::Zip => zip::open(parts, progress),
         Kind::SevenZip => seven::open(parts, password, progress),
         Kind::Tar | Kind::Gz | Kind::Bz2 | Kind::Xz | Kind::Zst => tar::open(parts, kind, progress),
-        Kind::Lz4 | Kind::Br | Kind::Lz | Kind::Z => tar::open(parts, kind, progress),
+        Kind::Lz4 | Kind::Br | Kind::Lz | Kind::Z | Kind::Lzma => tar::open(parts, kind, progress),
+        Kind::Cpio => unix::open_cpio(parts, None, progress),
+        Kind::Deb => unix::open_deb(parts, progress),
+        Kind::Rpm => unix::open_rpm(parts, progress),
+        Kind::Lzh => lzh::open(parts, progress),
+        Kind::Arj => arj::open(parts, progress),
         Kind::Rar => rar::open(parts, password, progress),
         Kind::Iso => iso::open(parts, progress),
         Kind::Cab => cab::open(parts, progress),
@@ -807,6 +850,15 @@ mod tests {
             (b"\x1f\x9d\x90".to_vec(), Some(Kind::Z)),
             (b"MSCF\0\0\0\0".to_vec(), Some(Kind::Cab)),
             (b"MSWIM\0\0\0".to_vec(), Some(Kind::Wim)),
+            (b"070701".to_vec(), Some(Kind::Cpio)),
+            (b"070708".to_vec(), None),
+            (b"!<arch>\ndebian-binary".to_vec(), Some(Kind::Deb)),
+            (b"!<arch>\nlibrary".to_vec(), None),
+            (b"\xed\xab\xee\xdb".to_vec(), Some(Kind::Rpm)),
+            (b"\x20\x00-lh5-".to_vec(), Some(Kind::Lzh)),
+            (b"\x20\x00-lx5-".to_vec(), None),
+            (b"\x60\xea\x29\0\x1e\x0b\x01\0\x10\0\x02".to_vec(), Some(Kind::Arj)),
+            (b"\x60\xea\x29\0\x1e\x0b\x01\0\x10\0\x01".to_vec(), None),
             (tar, Some(Kind::Tar)),
             (posix, Some(Kind::Tar)),
             (wrong_sum, None),

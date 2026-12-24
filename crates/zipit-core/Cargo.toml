@@ -45,7 +45,6 @@ sha1.workspace = true
 sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
-unarj-rs.workspace = true
 walkdir.workspace = true
 windows-sys = { workspace = true, features = [
     "Wdk_System_SystemServices",

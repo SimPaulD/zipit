@@ -13,18 +13,28 @@ use std::time::SystemTime;
 use bzip2::read::MultiBzDecoder;
 use flate2::bufread::GzDecoder;
 use lz4_flex::frame::FrameDecoder;
-use lzma_rust2::{LzipReader, XzReader};
+use lzma_rust2::{LzipReader, LzmaReader, XzReader};
 
 use super::old::Unix;
 use super::parts::Parts;
 use super::{
     CUT, Kind, List, NO_DATE, NO_END, NO_ORIGINAL, NOT_ON_WINDOWS, NOT_READABLE_YET, Opened,
-    Password, Reader, Run, TAR_HEADER, fill, is_tar, memory_limit, problem, tidy,
+    Password, Reader, Run, TAR_HEADER, fill, memory_limit, problem, tidy,
 };
 use crate::format::{Entry, EntryKind};
 use crate::{Error, Progress, Result, winfs};
 
 pub(crate) fn open(parts: Parts, kind: Kind, progress: &dyn Progress) -> Result<Opened> {
+    open_as(parts, kind, false, progress)
+}
+
+/// `is_tar` means that this must be one, even if it is empty.
+pub(crate) fn open_as(
+    parts: Parts,
+    kind: Kind,
+    is_tar: bool,
+    progress: &dyn Progress,
+) -> Result<Opened> {
     if kind == Kind::Tar {
         let budget = Rc::new(Cell::new(0));
         let mut archive =
@@ -37,7 +47,7 @@ pub(crate) fn open(parts: Parts, kind: Kind, progress: &dyn Progress) -> Result<
     let mut start = vec![0; TAR_HEADER];
     let len = fill(&mut data, &mut start).map_err(problem)?;
     start.truncate(len);
-    if !is_tar(&start) {
+    if !is_tar && !super::is_tar(&start) {
         let size = len as u64 + io::copy(&mut data, &mut io::sink()).map_err(problem)?;
         let mut list = List::new();
         list.add(single_file(&parts, size))?;
@@ -364,6 +374,11 @@ pub(crate) fn decompressed<'a>(
         // This needs less than 9 MB, and the next two at most 16 MB and 512 MB.
         Kind::Lz4 => Box::new(Lz4::new(source)),
         Kind::Br => Box::new(Br::new(source)),
+        Kind::Lzma => {
+            let limit = u32::try_from(memory / 1024).unwrap_or(u32::MAX - 1);
+            let source = BufReader::new(source);
+            Box::new(LzmaReader::new_mem_limit(source, limit, None).map_err(problem)?)
+        }
         Kind::Lz => Box::new(LzipReader::new(BufReader::new(source))),
         Kind::Z => Box::new(Unix::new(BufReader::new(source)).map_err(problem)?),
         _ => return Err(Error::NotAnArchive),

@@ -52,7 +52,6 @@ tauri-plugin-opener = "2.7"
 tauri-winres = "0.3"
 tempfile = "3"
 thiserror = "2"
-unarj-rs = "0.2"
 walkdir = "3"
 # The same versions as Tauri's.
 webview2-com = "0.39"

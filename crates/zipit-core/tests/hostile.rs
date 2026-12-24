@@ -399,9 +399,21 @@ const UNCHECKED: &[Sample] = &[
     ("cab/mszip.cab", ""),
     ("cab/lzx15.cab", ""),
     ("cab/lzx21.cab", ""),
+    ("lzh/level0.lzh", ""),
+    ("lzh/level1.lzh", ""),
+    ("lzh/level2.lzh", ""),
+    ("unix/octal.cpio.xz", ""),
+    ("unix/binary.cpio.xz", ""),
+    ("unix/package.deb", ""),
+    ("unix/package.rpm", ""),
 ];
-/// The hashes in a `.wim` are only about contents and lists as a whole.
-const WIMS: &[Sample] = &[("wim/nanazip.wim", "")];
+/// These have good checksums, but not of everything, so what is missing isn't always noticed.
+const PARTLY: &[Sample] = &[
+    ("wim/nanazip.wim", ""),
+    ("arj/stored.arj", ""),
+    ("arj/method1.arj", ""),
+    ("arj/method4.arj", ""),
+];
 const ZIPS: &[Sample] = &[
     ("zip/explorer.zip", ""),
     ("zip/nanazip-bzip2.zip", ""),
@@ -568,7 +580,7 @@ proptest! {
     }
 
     #[test]
-    fn damaged_wim_files(sample in select(WIMS), changes in changes(false), cut in maybe_cut()) {
+    fn what_comes_out_is_right(sample in select(PARTLY), changes in changes(false), cut in maybe_cut()) {
         for (name, data) in damaged(sample, changes, cut).unwrap_or_default().0 {
             prop_assert!(good(sample).1.get(&name) == Some(&data), "{name} is wrong");
         }
