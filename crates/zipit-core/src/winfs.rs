@@ -229,6 +229,17 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
+/// Deletes a file, even if it is read-only.
+#[allow(clippy::permissions_set_readonly_false)] // that lint is about Unix
+pub fn remove(path: &Path) -> io::Result<()> {
+    let mut permissions = path.symlink_metadata()?.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+    fs::remove_file(path)
+}
+
 /// Tries again for a while if something, usually a virus scanner, has the file open.
 pub fn patiently(limit: Duration, mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     const ACCESS_DENIED: i32 = 5;

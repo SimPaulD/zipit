@@ -99,17 +99,36 @@ pub fn another_name(path: &Path) -> PathBuf {
             stem = Path::new(stem.file_stem().unwrap_or_default());
         }
     }
-    let numbered = |n: u32| {
+    // Nor may there be parts with that name.
+    first_free(path, |n| {
         let mut name = stem.as_os_str().to_owned();
         name.push(format!(" ({n})"));
         name.push(&ending);
-        path.with_file_name(name)
-    };
+        name
+    })
+}
+
+/// This name, or one with a number at its end if it is taken.
+pub(crate) fn free_name(path: &Path) -> PathBuf {
+    if path.symlink_metadata().is_err() {
+        return path.to_path_buf();
+    }
+    let name = path.file_name().unwrap_or_default();
+    first_free(path, |n| [name, OsStr::new(&format!("-{n}"))].into_iter().collect())
+}
+
+fn first_free(path: &Path, name: impl Fn(u32) -> OsString) -> PathBuf {
     let mut n = 2;
-    while numbered(n).symlink_metadata().is_ok() {
+    loop {
+        let mut part = name(n);
+        let free = path.with_file_name(&part);
+        part.push(".001");
+        let is_free = |path: &Path| path.symlink_metadata().is_err();
+        if is_free(&free) && is_free(&path.with_file_name(part)) {
+            return free;
+        }
         n += 1;
     }
-    numbered(n)
 }
 
 /// Windows reads the last two characters of `"D:\\"` as a quote that belongs to the name.

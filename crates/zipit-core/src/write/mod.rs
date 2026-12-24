@@ -5,6 +5,7 @@ mod aes;
 mod deflate;
 mod pipeline;
 mod seven;
+pub(crate) mod split;
 mod tar;
 mod zip;
 mod zipit;

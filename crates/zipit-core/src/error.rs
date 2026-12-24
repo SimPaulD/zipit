@@ -46,6 +46,8 @@ pub enum Error {
     /// The ending of its name.
     #[error("a .{0} file holds a single file. Choose .tar.{0}")]
     SingleFile(&'static str),
+    #[error("that would be more than 9,999 parts. Choose larger ones")]
+    TooManyParts,
     #[error("there is nothing to pack")]
     NothingToPack,
     #[error("compression failed: {0}")]

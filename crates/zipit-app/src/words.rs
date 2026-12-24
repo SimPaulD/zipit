@@ -92,6 +92,7 @@ pub fn explain(error: &Error) -> Message {
             ("This type can't have a password", sentence(&error.to_string()))
         }
         Error::SingleFile(_) => ("Choose another type", sentence(&error.to_string())),
+        Error::TooManyParts => ("The parts are too small", sentence(&error.to_string())),
         Error::NothingToPack => ("There is nothing to pack", String::new()),
         Error::Compression(why) => ("This couldn't be packed", why.clone()),
         Error::Cancelled => ("Cancelled", String::new()),
@@ -186,6 +187,11 @@ mod tests {
                 Error::SingleFile("gz"),
                 "Choose another type",
                 "A .gz file holds a single file. Choose .tar.gz.",
+            ),
+            (
+                Error::TooManyParts,
+                "The parts are too small",
+                "That would be more than 9,999 parts. Choose larger ones.",
             ),
             (Error::NothingToPack, "There is nothing to pack", ""),
             (Error::Compression("zstd: 12".into()), "This couldn't be packed", "zstd: 12"),

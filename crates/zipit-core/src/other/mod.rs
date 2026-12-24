@@ -9,6 +9,7 @@ mod rar;
 mod seven;
 mod tar;
 
+pub(crate) use parts::numbered_parts;
 pub(crate) use tar::unpacked_size;
 mod zip;
 

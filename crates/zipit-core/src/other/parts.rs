@@ -39,7 +39,7 @@ impl Parts {
         let mut paths = vec![path.to_path_buf()];
         let mut next = None;
         if let Some((name, digits, number)) = split_name(path) {
-            let part = |n: u64| path.with_file_name(format!("{name}{n:0digits$}"));
+            let part = |n: u64| numbered(path, &name, digits, n);
             paths = (1..).map(part).take_while(|path| path.is_file()).collect();
             let missing = paths.len() as u64 + 1;
             if number > missing || has_later_part(path, &name, missing) {
@@ -105,28 +105,53 @@ impl Parts {
     }
 }
 
-/// `a.7z.` , 3 and 2 for `a.7z.002`.
+/// `a.7z.`, 3 digits at least, and number 2 for `a.7z.002`.
 fn split_name(path: &Path) -> Option<(String, usize, u64)> {
     let digits = path.extension()?.to_str()?;
     let is_number = digits.len() >= 3 && digits.bytes().all(|byte| byte.is_ascii_digit());
     let number = digits.parse().ok().filter(|&number| is_number && number > 0)?;
     let name = path.file_name()?.to_str()?;
-    Some((name[..name.len() - digits.len()].to_owned(), digits.len(), number))
+    let before = name[..name.len() - digits.len()].to_owned();
+    // `a.1000` follows `a.999`, unless there is an `a.0001`.
+    let mut width = digits.len();
+    if width > 3 && !digits.starts_with('0') && !numbered(path, &before, width, 1).is_file() {
+        width = 3;
+    }
+    Some((before, width, number))
+}
+
+fn numbered(path: &Path, name: &str, digits: usize, number: u64) -> PathBuf {
+    path.with_file_name(format!("{name}{number:0digits$}"))
+}
+
+/// All files that look like parts of `path`, in no particular order.
+pub(crate) fn numbered_parts(path: &Path) -> Vec<PathBuf> {
+    let Some(name) = path.file_name() else { return Vec::new() };
+    let name = name.to_string_lossy().to_lowercase() + ".";
+    let mut parts = files_beside(path);
+    parts.retain(|file| split_name(file).is_some_and(|(other, ..)| other.to_lowercase() == name));
+    parts
+}
+
+fn files_beside(path: &Path) -> Vec<PathBuf> {
+    let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
+    let Ok(files) = fs::read_dir(folder.unwrap_or(Path::new("."))) else { return Vec::new() };
+    // With the path as it was given.
+    files.filter_map(|file| Some(path.with_file_name(file.ok()?.file_name()))).collect()
 }
 
 /// Whether this is a numbered file, like `a.002`, whose first part starts like an archive.
 pub fn is_part_of_archive(path: &Path) -> bool {
     split_name(path).is_some_and(|(name, digits, _)| {
-        let first = path.with_file_name(format!("{name}{:0digits$}", 1));
+        let first = numbered(path, &name, digits, 1);
         Kind::of(&first).is_ok_and(|kind| kind.is_some())
     })
 }
 
 fn has_later_part(path: &Path, name: &str, after: u64) -> bool {
-    let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
-    let Ok(files) = fs::read_dir(folder.unwrap_or(Path::new("."))) else { return false };
-    files
-        .filter_map(|file| split_name(&file.ok()?.path()))
+    files_beside(path)
+        .iter()
+        .filter_map(|file| split_name(file))
         .any(|(other, _, number)| number > after && other.to_lowercase() == name.to_lowercase())
 }
 

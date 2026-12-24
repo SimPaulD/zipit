@@ -1,15 +1,14 @@
 //! What is the same for archives of every type: finding the files, writing under another name
 //! until everything is complete and checked, and the report.
 
-use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::names::another_name;
+use crate::other::parts::{Parts, is_part_of_archive};
 use crate::other::unpacked_size;
 use crate::scan::{ItemKind, Scan, ScanItem, scan};
+use crate::write::split::{Output, UNFINISHED, existing, unfinished};
 use crate::write::{self, PackKind, Target, Written};
 use crate::{
     Archive, Error, Kind, Mode, Password, Progress, Result, Skipped, go_on, test_archive, winfs,
@@ -24,6 +23,9 @@ pub struct PackOptions {
     pub threads: usize,
     pub memory_limit: u64,
     pub overwrite: bool,
+    /// The size of each part, if there should be several: `a.7z.001`, `a.7z.002` and so on.
+    /// An archive that fits into one becomes an ordinary file.
+    pub split: Option<u64>,
 }
 
 impl PackOptions {
@@ -36,6 +38,7 @@ impl PackOptions {
             threads: crate::all_cores(),
             memory_limit: winfs::total_ram() / 2,
             overwrite: false,
+            split: None,
         }
     }
 }
@@ -44,7 +47,10 @@ impl PackOptions {
 pub struct PackReport {
     /// The archive. Not the one that was asked for if that one would have been replaced by
     /// an incomplete one.
+    ///
+    /// If there are several parts, this is the first one.
     pub path: PathBuf,
+    pub parts: usize,
     pub files: u64,
     pub raw_bytes: u64,
     pub packed_bytes: u64,
@@ -81,47 +87,63 @@ fn pack_with(
     if opts.password.is_some() && !opts.kind.can_have_password() {
         return Err(Error::NoPasswordPossible);
     }
-    if out.is_dir() || (out.exists() && !opts.overwrite) {
-        return Err(Error::OutputExists(out.to_path_buf()));
+    let is_split = opts.split.is_some();
+    let old = existing(out, is_split);
+    let in_the_way = if opts.overwrite { old.iter().find(|old| old.is_dir()) } else { old.first() };
+    if let Some(path) = in_the_way {
+        return Err(Error::OutputExists(path.clone()));
     }
-    let part_path = part_path(out);
-    let scan = scan(inputs, &[out.to_path_buf(), part_path.clone()], progress)?;
+    let unfinished = existing(&unfinished(out), is_split);
+    let scan = scan(inputs, &[&old[..], &unfinished].concat(), progress)?;
     // It would be replaced without being packed. An older archive in one of the folders
     // may be: it is what `overwrite` is for.
-    let is_archive = |path: &PathBuf| Kind::of(path).is_ok_and(|kind| kind.is_some());
+    let is_archive =
+        |path: &Path| Kind::of(path).is_ok_and(|kind| kind.is_some()) || is_part_of_archive(path);
+    // What a crashed run left is worth nothing.
+    let is_left = |path: &Path| path.to_string_lossy().contains(UNFINISHED);
+    let would_be_lost =
+        |path: &&PathBuf| inputs.contains(path) || !(is_archive(path) || is_left(path));
     let is_file = |item: &ScanItem| matches!(item.kind, ItemKind::File { .. });
     if opts.kind.is_single() && !(scan.items.len() == 1 && scan.items.iter().all(is_file)) {
         return Err(Error::SingleFile(opts.kind.ending()));
     }
-    if out.exists() && scan.excluded.iter().any(|path| inputs.contains(path) || !is_archive(path)) {
-        return Err(Error::OutputIsInput(out.to_path_buf()));
+    if !old.is_empty()
+        && let Some(path) = scan.excluded.iter().find(would_be_lost)
+    {
+        return Err(Error::OutputIsInput(path.clone()));
     }
 
     let io_error = |source| Error::Io { path: out.to_path_buf(), source };
-    let (part, file) = PartFile::create(part_path.clone()).map_err(io_error)?;
     let folder = std::path::absolute(out).map_err(io_error)?;
     let folder = folder.parent().unwrap_or(&folder);
     let io_error = |source| io_error(source).or_gone(folder, out);
-    let mut file = BufWriter::with_capacity(1 << 20, file);
+    let mut file = Output::create(out, opts.split)?;
 
     let total = scan.total_bytes;
-    let written =
-        write(scan, &mut file, opts, progress).map_err(|e| e.at(out).or_gone(folder, out))?;
-    let file = file.into_inner().map_err(|e| io_error(e.into_error()))?;
-    file.sync_all().map_err(io_error)?;
-    let packed_bytes = file.metadata().map_err(io_error)?.len();
-    drop(file);
+    let written = write(scan, &mut file, opts, progress).map_err(|e| match e {
+        Error::Io { path, source } => real_problem(source, path).at(out).or_gone(folder, out),
+        e => e,
+    })?;
+    let file = file.into_inner().map_err(|e| real_problem(e.into_error(), out.to_path_buf()))?;
+    let finished = file.finish().map_err(io_error)?;
+    let packed_bytes = finished.len;
     // Its blocks were checked one by one while packing.
     if opts.kind != PackKind::Zipit {
-        check(&part_path, opts, &written, progress).map_err(|e| e.or_gone(folder, out))?;
+        check(finished.path(), opts, &written, progress).map_err(|e| e.or_gone(folder, out))?;
     }
 
-    let keep_old = written.unreadable && opts.overwrite && out.exists();
+    let keep_old = written.unreadable && opts.overwrite && !existing(out, is_split).is_empty();
     let path = if keep_old { another_name(out) } else { out.to_path_buf() };
-    part.rename_to(&path, opts.overwrite).map_err(|e| e.or_gone(folder, out))?;
+    let parts = finished.rename_to(&path, opts.overwrite).map_err(|e| e.or_gone(folder, out))?;
+    let path = parts.first().cloned().unwrap_or(path);
     progress.update(total, total, packed_bytes);
     let Written { files, raw_bytes, skipped, .. } = written;
-    Ok(PackReport { path, files, raw_bytes, packed_bytes, skipped })
+    Ok(PackReport { path, parts: parts.len(), files, raw_bytes, packed_bytes, skipped })
+}
+
+/// The output reports its own problems as I/O errors.
+fn real_problem(source: io::Error, path: PathBuf) -> Error {
+    source.downcast::<Error>().unwrap_or_else(|source| Error::Io { path, source })
 }
 
 /// Reads the unfinished archive like any other, and fails unless everything is in it.
@@ -169,8 +191,8 @@ fn check(
 
 fn hash_of(path: &Path, progress: &dyn Progress) -> Result<blake3::Hash> {
     let io_error = |source| Error::Io { path: path.to_path_buf(), source };
-    let mut file = File::open(path).map_err(io_error)?;
-    let total = file.metadata().map_err(io_error)?.len();
+    let mut file = Parts::open(path)?;
+    let total = file.len();
     let (mut hash, mut done, mut buffer) = (blake3::Hasher::new(), 0, vec![0; 1 << 20]);
     loop {
         go_on(progress)?;
@@ -184,64 +206,29 @@ fn hash_of(path: &Path, progress: &dyn Progress) -> Result<blake3::Hash> {
     }
 }
 
-impl Target for BufWriter<File> {
-    fn cut(&mut self, len: u64) -> io::Result<()> {
-        self.seek(SeekFrom::Start(len))?;
-        self.get_ref().set_len(len)
-    }
-}
-
-fn part_path(out: &Path) -> PathBuf {
-    let mut name = OsString::from(out);
-    name.push(".zipit-part");
-    name.into()
-}
-
-/// The unfinished archive. Dropping it deletes the file.
-struct PartFile(Option<PathBuf>);
-
-impl PartFile {
-    /// Replaces what a crashed run may have left, but not a file another zipit is writing.
-    fn create(path: PathBuf) -> io::Result<(Self, File)> {
-        use std::os::windows::fs::OpenOptionsExt;
-        let file =
-            File::options().write(true).create(true).truncate(true).share_mode(0).open(&path)?;
-        Ok((Self(Some(path)), file))
-    }
-
-    /// Gives the finished archive its name. If that fails, it is kept as it is, because
-    /// making it may have taken hours.
-    fn rename_to(mut self, out: &Path, overwrite: bool) -> Result<()> {
-        let Some(part) = self.0.take() else { return Ok(()) };
-        let rename = || {
-            if overwrite && out.exists() {
-                winfs::replace(&part, out)
-            } else {
-                winfs::rename_new(&part, out)
-            }
-        };
-        winfs::patiently(Duration::from_secs(5), rename).map_err(|e| {
-            let problem = format!(
-                "the archive is complete, but could not be renamed to {}: {e}",
-                out.display()
-            );
-            Error::Io { path: part, source: io::Error::new(e.kind(), problem) }
-        })
-    }
-}
-
-impl Drop for PartFile {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            // Nothing more can be done if this fails; the name shows it is unfinished.
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_full_drive_leaves_no_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::write(&src, "1").unwrap();
+        let opts = PackOptions { split: Some(1000), ..PackOptions::new(Mode::Fast) };
+        let out = dir.path().join("a.zipit");
+        let seen = std::cell::Cell::new(0);
+        let result = pack_with(&[src], &out, &opts, &(), &|_, file, _, _| {
+            file.write_all(&[1; 2500])?;
+            file.flush()?;
+            seen.set(fs::read_dir(dir.path()).unwrap().count());
+            Err(io::Error::from_raw_os_error(112).into())
+        });
+        assert!(matches!(result, Err(Error::Io { path, .. }) if path == out));
+        assert_eq!(seen.get(), 4, "three parts were begun");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     /// Whatever a library does wrong must be noticed before anybody relies on the archive.
     #[test]
