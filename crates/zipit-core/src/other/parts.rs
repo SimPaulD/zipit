@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use super::Kind;
-use crate::program::archive_start;
+use crate::program::{archive_start, find_other};
 use crate::winfs::FileId;
 use crate::{Error, Result};
 
@@ -23,13 +23,16 @@ pub(crate) struct Parts {
     at: u64,
     buffer: Vec<u8>,
     buffer_at: u64,
+    /// What was found behind a program.
+    behind: Option<Kind>,
 }
 
 struct Files {
     /// Each part and where it starts.
     parts: Vec<(File, u64)>,
-    /// How long the program in front of the archive is.
+    /// How much of the program in front of the archive to leave out.
     skip: u64,
+    is_program: bool,
     len: u64,
     /// The first part.
     path: PathBuf,
@@ -66,24 +69,33 @@ impl Parts {
         let first = paths.first().cloned().unwrap_or_default();
         let name = first.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let (mut parts, mut len, mut modified) = (Vec::new(), 0, None);
-        let mut skip = 0;
+        let (mut skip, mut behind) = (0, None);
         for path in paths {
             let io_error = |source| Error::Io { path: path.clone(), source };
             let file = File::open(&path).map_err(io_error)?;
             let meta = file.metadata().map_err(io_error)?;
             modified = modified.or(meta.modified().ok());
             if next.is_none() {
-                skip = archive_start(&file).map_err(io_error)?.unwrap_or(0);
+                skip = match archive_start(&file).map_err(io_error)? {
+                    Some(start) => start,
+                    None => {
+                        let found = find_other(&file).map_err(io_error)?;
+                        behind = found.map(|(kind, _)| kind);
+                        found.map_or(0, |(_, start)| start)
+                    }
+                };
             }
             parts.push((file, len));
             len += meta.len().saturating_sub(skip);
         }
-        Ok(Self::new(Files { parts, skip, len, path: first, name, modified, next }.into()))
+        let is_program = skip > 0 || behind.is_some();
+        let files = Files { parts, skip, is_program, len, path: first, name, modified, next };
+        Ok(Self { behind, ..Self::new(files.into()) })
     }
 
     fn new(files: Arc<Files>) -> Self {
         let len = files.len;
-        Self { files, start: 0, len, at: 0, buffer: Vec::new(), buffer_at: 0 }
+        Self { files, start: 0, len, at: 0, buffer: Vec::new(), buffer_at: 0, behind: None }
     }
 
     /// Only the part from `at` on, as if it was a file of its own with the same name.
@@ -95,9 +107,14 @@ impl Parts {
     }
 
     pub fn origin(&self) -> Origin {
-        let Files { parts, skip, next, .. } = &*self.files;
+        let Files { parts, is_program, next, .. } = &*self.files;
         let id = parts.first().and_then(|(file, _)| FileId::of(file).ok());
-        Origin { id, is_split: next.is_some(), is_program: *skip > 0 }
+        Origin { id, is_split: next.is_some(), is_program: *is_program }
+    }
+
+    /// The type of an archive with another program in front, which was found out already.
+    pub fn behind(&self) -> Option<Kind> {
+        self.behind
     }
 
     pub fn len(&self) -> u64 {

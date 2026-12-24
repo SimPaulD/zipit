@@ -181,8 +181,15 @@ fn volumes(parts: &Parts, options: ArchiveReadOptions) -> Result<(Vec<Archive>, 
         })
     };
     let path = parts.path();
-    let mut first = volume_name::find_first(path).unwrap_or_else(|| path.to_owned());
-    let mut archive = read(&first)?;
+    let is_program = parts.origin().is_program;
+    let find_first = || volume_name::find_first(path).filter(|_| !is_program);
+    let mut first = find_first().unwrap_or_else(|| path.to_owned());
+    // The library would also find marks in the program.
+    let mut archive = if is_program {
+        ArchiveReader::read_reader_with_options(parts.clone(), options).map_err(real_problem)?
+    } else {
+        read(&first)?
+    };
     if !archive.is_volume() && first != path {
         // The name only looks like the name of a part.
         first = path.to_owned();
@@ -202,6 +209,8 @@ fn volumes(parts: &Parts, options: ArchiveReadOptions) -> Result<(Vec<Archive>, 
     let size = |path: &Path| fs::metadata(path).map_or(0, |meta| meta.len());
     let mut total = size(&first);
     let mut volumes = vec![archive];
+    // Only the first part can be a program.
+    let first = if is_program { first.with_extension("rar") } else { first };
     while let [start, ..] = &volumes[..]
         && let Some(last) = volumes.last()
         && last.has_next_volume() != Some(false)

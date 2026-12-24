@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::short_hash;
 use crate::crypt::{Key, Place, SEAL, Settings};
-use crate::program::archive_start;
+use crate::program::{archive_start, find_other};
 use crate::{Error, Password, Result, winfs};
 
 pub const MAGIC: [u8; 8] = *b"ZIPIT\x1a\r\n";
@@ -107,7 +107,9 @@ pub struct Index {
 
 /// Whether the file at `path` starts like an archive, or is a self-extracting one.
 pub fn looks_like_archive(path: &Path) -> bool {
-    File::open(path).and_then(|file| archive_start(&file)).is_ok_and(|start| start.is_some())
+    let is_archive =
+        |file: File| Ok(archive_start(&file)?.is_some() || find_other(&file)?.is_some());
+    File::open(path).and_then(is_archive).unwrap_or(false)
 }
 
 pub fn write_header(w: &mut (impl Write + ?Sized)) -> io::Result<()> {

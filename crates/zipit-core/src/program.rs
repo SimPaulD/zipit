@@ -6,6 +6,7 @@ use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::format::MAGIC;
+use crate::other::Kind;
 use crate::{Error, Result};
 
 /// The program that belongs in front of an archive. It is installed beside this one.
@@ -31,6 +32,128 @@ fn find_archive(file: &File) -> io::Result<Option<u64>> {
         Some(end) if is_archive_at(end)? => Ok(Some(end)),
         _ => Ok(None),
     }
+}
+
+/// What another program's self-extracting archive holds, and where that starts.
+///
+/// It is behind the program, so marks in the program itself mean nothing. What is there also has
+/// to make sense, because installers have all kinds of data behind them.
+pub(crate) fn find_other(file: &File) -> io::Result<Option<(Kind, u64)>> {
+    let found = find_behind(file);
+    (&*file).rewind()?;
+    found
+}
+
+fn find_behind(file: &File) -> io::Result<Option<(Kind, u64)>> {
+    /// How much there can be in between, such as the settings of an installer.
+    const FURTHEST: u64 = 4 << 20;
+    let end = match find_end(file)? {
+        Some(end) => end,
+        None => match dos_end(file)? {
+            Some(end) => end,
+            None => return Ok(None),
+        },
+    };
+    let len = file.metadata()?.len();
+    let zip = find_zip(file, end, len)?.filter(|zip| zip.first - end <= FURTHEST);
+    // An archive that isn't compressed can have others in it, so the first one counts.
+    let last = zip.as_ref().map_or(len, |zip| zip.first).min(end + FURTHEST);
+    let data = read_some(file, end, (last + 64).min(len).saturating_sub(end))?;
+    let marks = data.iter().enumerate().filter(|&(_, byte)| matches!(byte, b'7' | b'R'));
+    let kinds = marks.filter_map(|(at, _)| Some((kind_of(&data[at..])?, end + at as u64)));
+    let first = { kinds }.next().filter(|&(_, at)| at <= last);
+    Ok(first.or(zip.map(|zip| (Kind::Zip, zip.start))))
+}
+
+/// Looks at a mark, and whether the checksum behind it is right.
+fn kind_of(data: &[u8]) -> Option<Kind> {
+    let number = |at: usize| {
+        let bytes = data.get(at..)?.first_chunk()?;
+        Some(u32::from_le_bytes(*bytes))
+    };
+    let sum = |from, to| data.get(from..to).map(crc32fast::hash);
+    let (is_right, kind) = match data {
+        [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => (sum(12, 32) == number(8), Kind::SevenZip),
+        [b'R', b'a', b'r', b'!', 0x1a, 7, 0, _, _, _, _, _, len, high, ..] => {
+            let len = usize::from(u16::from_le_bytes([*len, *high]));
+            // Only half of it is stored.
+            let stored = number(7)? as u16;
+            (sum(9, 7 + len).is_some_and(|sum| sum as u16 == stored), Kind::Rar)
+        }
+        // Its first header is always shorter than 128 bytes, so its length is a single one.
+        [b'R', b'a', b'r', b'!', 0x1a, 7, 1, 0, _, _, _, _, len @ ..=0x7f, ..] => {
+            (sum(12, 13 + usize::from(*len)) == number(8), Kind::Rar)
+        }
+        _ => return None,
+    };
+    is_right.then_some(kind)
+}
+
+struct FoundZip {
+    /// Where to read from. The list of a `.zip` says where the files are, and some programs
+    /// count from the start of the program.
+    start: u64,
+    /// Where its first file is.
+    first: u64,
+}
+
+/// A `.zip` has its list at its end.
+fn find_zip(file: &File, end: u64, len: u64) -> io::Result<Option<FoundZip>> {
+    /// Its own end with the longest comment, and a signature.
+    const FURTHEST: u64 = 22 + 0xffff + 100;
+    let from = len.saturating_sub(FURTHEST).max(end);
+    let tail = read_some(file, from, len.saturating_sub(from))?;
+    let Some(at) = tail.windows(22).rposition(|end| end.starts_with(b"PK\x05\x06")) else {
+        return Ok(None);
+    };
+    let short =
+        |at: usize| tail[at..].first_chunk().map_or(0, |n| u64::from(u32::from_le_bytes(*n)));
+    let long = |at: usize| tail[at..].first_chunk().map_or(0, |n| u64::from_le_bytes(*n));
+    let (mut size, mut list, mut list_end) = (short(at + 12), short(at + 16), from + at as u64);
+    // Large ones have two more records before it.
+    if let Some(big) = at.checked_sub(20 + 56)
+        && tail[big..].starts_with(b"PK\x06\x06")
+    {
+        (size, list, list_end) = (long(big + 40), long(big + 48), from + big as u64);
+    }
+    // Where the list is, and where that should be.
+    let Some(start) = list_end.checked_sub(size).and_then(|at| at.checked_sub(list)) else {
+        return Ok(None);
+    };
+    let Some(line) = read::<46>(file, start + list)? else { return Ok(None) };
+    let first = start + u64::from(u32::from_le_bytes([line[42], line[43], line[44], line[45]]));
+    let is_zip = line.starts_with(b"PK\x01\x02")
+        && first >= end
+        && read(file, first)? == Some(*b"PK\x03\x04");
+    Ok(is_zip.then_some(FoundZip { start, first }))
+}
+
+/// How long a program for MS-DOS is. It says so in blocks of 512 bytes.
+fn dos_end(file: &File) -> io::Result<Option<u64>> {
+    Ok(match read(file, 0)? {
+        Some([b'M', b'Z', last, last_high, blocks, high]) => {
+            let blocks = u64::from(u16::from_le_bytes([blocks, high]));
+            match u64::from(u16::from_le_bytes([last, last_high])) {
+                0 => Some(blocks * 512),
+                last => (blocks * 512).checked_sub(512).map(|len| len + last),
+            }
+        }
+        _ => None,
+    })
+}
+
+/// Up to `len` bytes, or less if the file ends before.
+fn read_some(file: &File, at: u64, len: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; len as usize];
+    let mut done = 0;
+    while done < bytes.len() {
+        match file.seek_read(&mut bytes[done..], at + done as u64)? {
+            0 => break,
+            n => done += n,
+        }
+    }
+    bytes.truncate(done);
+    Ok(bytes)
 }
 
 /// The program at `path`, ready for an archive behind it. A signature is left out, because it
@@ -113,7 +236,9 @@ mod tests {
         let path = dir.path().join("a.exe");
         let start = |bytes: &[u8]| {
             fs::write(&path, bytes).unwrap();
-            archive_start(&File::open(&path).unwrap()).unwrap()
+            let file = File::open(&path).unwrap();
+            assert_eq!(find_other(&file).unwrap(), None);
+            archive_start(&file).unwrap()
         };
         let program = |sections: u16, optional: u16, at: u32, len: u32| {
             let mut bytes = vec![0; 0x40];

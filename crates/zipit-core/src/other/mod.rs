@@ -110,6 +110,9 @@ impl Kind {
     /// Like [`of`](Self::of), and goes back to the start. This also finds types that have no
     /// mark but a name.
     pub(crate) fn of_parts(parts: &mut Parts) -> io::Result<Option<Kind>> {
+        if let Some(kind) = parts.behind() {
+            return Ok(Some(kind));
+        }
         let mut start = Vec::new();
         parts.take(TAR_HEADER as u64).read_to_end(&mut start)?;
         parts.rewind()?;
