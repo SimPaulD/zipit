@@ -245,7 +245,7 @@ try {
     Close-Windows
 
     $menu = Get-Menu "$work\My Game.zipit"
-    foreach ($entry in 'Extract here', 'Extract to folder', 'Pack with zipit', 'Pack as .zip') {
+    foreach ($entry in 'Extract here', 'Extract to folder', 'Pack with zipit', 'Pack as .zip', 'Checksum') {
         Test-That "menu entry: $entry" ($menu -contains $entry) ($menu -join ', ')
     }
     $menu = Get-Menu "$work\My Game"
@@ -287,6 +287,10 @@ try {
         Test-That "zipit.test works for .$kind" (Wait-Window 'Everything in this archive is fine')
         Close-Windows
     }
+
+    Invoke-Menu $kinds '*.zip' 'zipit.checksum'
+    Test-That 'Checksum works' (Wait-Window 'Checksum')
+    Close-Windows
 
     New-Item -ItemType Directory "$work\archives" | Out-Null
     1..5 | ForEach-Object { Copy-Item "$work\My Game.zipit" "$work\archives\$_.zipit" }

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fs, mem, slice, thread};
 
 use serde::{Deserialize, Serialize};
+use zipit_core::checksum::Checksums;
 use zipit_core::format::Entry;
 use zipit_core::names::{another_name, default_folder};
 use zipit_core::safe_path::fold_case;
@@ -21,8 +22,8 @@ use crate::options::{Choices, Options, Problems, Type};
 use crate::picks::Picks;
 use crate::several::Several;
 use crate::start::Start;
-use crate::view::{self, ArchiveView, Row, Screen, describe, title, to_pack};
-use crate::words::{Message, cant_be_opened, explain, left, plain, refused};
+use crate::view::{self, ArchiveView, ChecksumView, Row, Screen, describe, title, to_pack};
+use crate::words::{Message, cant_be_opened, compared, explain, left, plain, refused};
 
 /// Everything the page can be told. All but the last four are screens.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -87,6 +88,13 @@ pub enum ToPage {
         percent: Option<f64>,
         lines: Vec<String>,
         left_out: Vec<(String, String)>,
+    },
+    /// Of one file all kinds, or of several each one's SHA-256 or why it can't be read.
+    Checksum {
+        title: String,
+        about: String,
+        sums: Vec<(String, String)>,
+        files: Vec<(String, String)>,
     },
     /// What came of looking for damage.
     Tested {
@@ -196,6 +204,8 @@ enum Task {
     Save,
     /// Show this file in the app it belongs to.
     View(String),
+    /// Of any files, not of an archive.
+    Checksum,
 }
 
 /// What the user wants to do instead of going on with the open archive.
@@ -343,6 +353,7 @@ impl Session {
             Start::ExtractHere(paths) => self.start_with(paths, Task::Extract, true),
             Start::ExtractToFolder(paths) => self.start_with(paths, Task::Extract, false),
             Start::Test(paths) => self.start_with(paths, Task::Test, false),
+            Start::Checksum(paths) => self.checksum(paths),
         }
     }
 
@@ -375,6 +386,31 @@ impl Session {
             state.several = Some(Several::new(paths, here, task == Task::Test));
             state.task = task;
             self.next(&mut state);
+        }
+    }
+
+    /// Shows the checksums of these files.
+    fn checksum(&self, paths: Vec<PathBuf>) {
+        let mut state = self.state();
+        if self.working(&state) {
+            return;
+        }
+        state.task = Task::Checksum;
+        let title = format!("Reading {}", title(&paths));
+        // Files that aren't large take only a moment.
+        self.send(ToPage::Working { title, packing: false, quick: true, note: String::new() });
+        let session = self.clone();
+        self.0.runner.start(Job::Checksums { paths }, move |event| session.heard(event, false));
+    }
+
+    /// Compares the file whose checksums are shown with a published one.
+    pub fn compare(&self, text: &str) -> String {
+        match &self.state().view {
+            Screen::Checksum(ChecksumView { files, .. }) => match &files[..] {
+                [(_, Ok(sums))] => compared(text, sums.compare(text)),
+                _ => String::new(),
+            },
+            _ => String::new(),
         }
     }
 
@@ -525,7 +561,7 @@ impl Session {
                     });
                 });
             }
-            Screen::Start | Screen::Pack(_) => {}
+            Screen::Start | Screen::Pack(_) | Screen::Checksum(_) => {}
         }
     }
 
@@ -568,6 +604,7 @@ impl Session {
     fn show_as(&self, state: &State, fresh: bool, wrong: bool) {
         self.send(match &state.view {
             Screen::Start => ToPage::Start { ask: state.ask },
+            Screen::Checksum(view) => checksum(view),
             Screen::Pack(view) => ToPage::Pack {
                 title: view.title.clone(),
                 about: format!("{} in {}", size(view.bytes), count(view.files, "file")),
@@ -841,7 +878,7 @@ impl Session {
     /// Where the result goes now, for the dialog that changes it.
     pub fn dest(&self) -> Option<Dest> {
         match &self.state().view {
-            Screen::Start | Screen::Locked(_) => None,
+            Screen::Start | Screen::Locked(_) | Screen::Checksum(_) => None,
             Screen::Pack(view) => Some(Dest::Archive(view.dest.clone())),
             Screen::Open(view) => Some(Dest::Folder(view.dest.clone())),
         }
@@ -851,7 +888,7 @@ impl Session {
     pub fn set_dest(&self, path: PathBuf) {
         let mut state = self.state();
         match &mut state.view {
-            Screen::Start | Screen::Locked(_) => return,
+            Screen::Start | Screen::Locked(_) | Screen::Checksum(_) => return,
             Screen::Pack(view) => view.dest = view.options.use_name(path),
             Screen::Open(view) => {
                 (view.dest, view.here) = (own_folder(path, &view.title), false);
@@ -937,7 +974,7 @@ impl Session {
         }
         let (mut quick, mut note) = (false, "");
         let (job, title, packing) = match &mut state.view {
-            Screen::Start | Screen::Locked(_) => return,
+            Screen::Start | Screen::Locked(_) | Screen::Checksum(_) => return,
             Screen::Pack(view) => {
                 if choice == Some(Choice::KeepBoth) {
                     view.dest = another_name(&view.dest);
@@ -971,6 +1008,7 @@ impl Session {
                     },
                 };
                 match &state.task {
+                    Task::Checksum => return,
                     Task::Extract => (extract, format!("Extracting {title}"), false),
                     Task::Test => (Job::Test { archive }, format!("Testing {title}"), false),
                     Task::Save => {
@@ -1045,6 +1083,16 @@ impl Session {
                     None => self.show(&state),
                 }
             }
+            Event::Checksums { bytes, mut files } => match &mut files[..] {
+                [(name, Err(message))] => {
+                    let detail = format!("{name}\n{}", message.detail);
+                    self.failed(Message { title: mem::take(&mut message.title), detail });
+                }
+                _ => {
+                    state.view = Screen::Checksum(ChecksumView { bytes, files });
+                    self.show(&state);
+                }
+            },
             Event::Changed(Err(message)) => {
                 state.view = Screen::Start;
                 self.failed(message);
@@ -1146,6 +1194,8 @@ impl Session {
             return may_close;
         }
         let what = match (&state.view, &state.task) {
+            // Nothing is lost.
+            (_, Task::Checksum) => return true,
             (Screen::Pack(_), _) => "packing",
             (_, Task::Extract) => "extracting",
             (_, Task::Test) => "testing",
@@ -1280,6 +1330,27 @@ fn tested(summary: Summary) -> ToPage {
         about: format!("{}, {} tested", count(files, "file"), size(bytes)),
         note: note.to_owned(),
         problems: reasons(failed, skipped),
+    }
+}
+
+fn checksum(ChecksumView { bytes, files }: &ChecksumView) -> ToPage {
+    if let [(name, Ok(sums))] = &files[..] {
+        let sums = sums.all().map(|(kind, sum)| (kind.to_owned(), sum.to_owned())).to_vec();
+        let about = format!("{name}, {}", size(*bytes));
+        return ToPage::Checksum { title: "Checksum".to_owned(), about, sums, files: Vec::new() };
+    }
+    let result = |(name, sums): &(String, Result<Checksums, Message>)| {
+        let result = match sums {
+            Ok(sums) => sums.sha256.clone(),
+            Err(message) => message.title.clone(),
+        };
+        (name.clone(), result)
+    };
+    ToPage::Checksum {
+        title: "SHA-256 checksums".to_owned(),
+        about: format!("{}, {}", count(files.len() as u64, "file"), size(*bytes)),
+        sums: Vec::new(),
+        files: files.iter().map(result).collect(),
     }
 }
 
@@ -2748,6 +2819,55 @@ mod tests {
         let shown = page.shown.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(fs::read(&shown).unwrap(), b"one");
         zipit_testkit::clear_readonly(page.looks.path());
+    }
+
+    #[test]
+    fn checksums_are_shown_and_compared() {
+        let page = Page::new();
+        let (a, b) = (page.write("a.txt", b"abc"), page.write("b.txt", b""));
+        let show = |paths: Vec<PathBuf>| {
+            page.session.begin(Start::Checksum(paths));
+            page.after_working()
+        };
+        let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        match show(vec![a.clone()]) {
+            ToPage::Checksum { title, about, sums, files } => {
+                assert_eq!((&*title, &*about, files.len()), ("Checksum", "a.txt, 3 B", 0));
+                assert_eq!((sums.len(), &*sums[0].0, &*sums[0].1), (6, "SHA-256", sha256));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(page.session.compare(sha256).starts_with("✓ The same."));
+        assert!(page.session.compare("352441c3").starts_with("✗ Different CRC-32."));
+        assert_eq!(page.session.compare(" "), "");
+        let gone = page.path("gone");
+        match show(vec![a, gone.clone(), b]) {
+            ToPage::Checksum { about, sums, files, .. } => {
+                assert_eq!((&*about, sums.len()), ("3 files, 3 B", 0));
+                assert_eq!(files[0], ("a.txt".into(), sha256.into()));
+                assert_eq!(files[1], ("gone".into(), "Something wasn't found".into()));
+            }
+            other => panic!("{other:?}"),
+        }
+        // It can be closed, and the next thing opened.
+        assert!(page.session.may_close());
+        page.session.home();
+        assert!(matches!(page.next(), ToPage::Start { .. }));
+        assert!(matches!(show(vec![gone]), ToPage::Failed { .. }));
+        page.session.back();
+        assert!(matches!(page.next(), ToPage::Start { .. }));
+    }
+
+    #[test]
+    fn reading_for_a_checksum_can_be_stopped() {
+        let page = Page::new();
+        let file = fs::File::create(page.path("huge")).unwrap();
+        file.set_len(2 << 30).unwrap();
+        page.session.begin(Start::Checksum(vec![page.path("huge")]));
+        assert!(matches!(page.next(), ToPage::Working { .. }));
+        assert!(page.session.may_close());
+        page.session.back();
+        assert!(matches!(page.next(), ToPage::Start { .. }));
     }
 
     /// What Windows does if the PC is switched off can't be tested here, but stopping can.

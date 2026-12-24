@@ -110,6 +110,16 @@ const fill = {
     $("left-out").hidden = leftOut.length === 0;
     $("left-out").replaceChildren(...leftOut.map(([name, reason]) => line("li", name, reason)));
   },
+  checksum({ sums, files: list }) {
+    const one = list.length === 0;
+    for (const part of [$("sums"), $("comparing"), $("more-sums-line")]) part.hidden = !one;
+    $("sum-list").hidden = one;
+    $("sum-list").toggleAttribute("data-first", !one);
+    $("sum-list").replaceChildren(...list.map(([name, sum]) => line("li", name, sum)));
+    $("sums").replaceChildren(...sums.map(sumElement));
+    $("compare").value = "";
+    $("match").textContent = "";
+  },
   tested({ problems }) {
     $("problems").hidden = problems.length === 0;
     $("problems").replaceChildren(...problems.map(([name, reason]) => line("li", name, reason)));
@@ -124,6 +134,40 @@ function line(tag, name, size) {
   element.title = name;
   return element;
 }
+
+function sumElement([kind, sum], i) {
+  const element = Object.assign(document.createElement("div"), { hidden: i > 0 });
+  const text = (className, textContent) => Object.assign(document.createElement("span"), { className, textContent });
+  const button = Object.assign(document.createElement("button"), { className: "link", textContent: "Copy" });
+  button.setAttribute("aria-label", `Copy ${kind}`);
+  button.dataset.copy = sum;
+  element.append(text("muted", kind), text("sum", sum), button);
+  return element;
+}
+
+function showMoreSums() {
+  for (const element of $("sums").children) element.hidden = false;
+  $("more-sums-line").hidden = true;
+  $("sums").children[1].querySelector("button").focus();
+}
+
+async function copy(button) {
+  try {
+    await navigator.clipboard.writeText(button.dataset.copy);
+    button.textContent = "Copied";
+  } catch {
+    button.textContent = "Can't copy";
+  }
+  say(button.textContent);
+  setTimeout(() => (button.textContent = "Copy"), 2000);
+}
+
+let comparing = 0;
+$("compare").addEventListener("input", async () => {
+  const mine = ++comparing;
+  const answer = await call("compare", { text: $("compare").value });
+  if (mine === comparing && answer !== undefined) $("match").textContent = answer;
+});
 
 function progress({ read, packed, left, soFar }) {
   const percent = Math.floor(read);
@@ -213,7 +257,8 @@ async function more(select) {
   [loading, complete] = [false, rows.length < 500];
   const first = files.childElementCount;
   files.append(...rows.map((row, i) => rowElement(row, first + i)));
-  if (select !== undefined) choose(select);
+  // The list starts at the top, and the screen must not move under the pointer.
+  if (select !== undefined) choose(select, false);
   tools();
 }
 
@@ -244,7 +289,7 @@ function rowElement(row, i) {
   return element;
 }
 
-function choose(at) {
+function choose(at, visible = true) {
   const element = files.children[Math.max(0, Math.min(at, files.childElementCount - 1))];
   if (!element) return;
   const before = files.querySelector('[aria-selected="true"]');
@@ -255,7 +300,7 @@ function choose(at) {
     const undo = row?.querySelector(".undo");
     if (undo) undo.tabIndex = stop;
   }
-  element.scrollIntoView({ block: "nearest" });
+  if (visible) element.scrollIntoView({ block: "nearest" });
   files.setAttribute("aria-activedescendant", element.id);
 }
 
@@ -564,7 +609,7 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("click", ({ target }) => {
   const button = target.closest("button");
-  const { call: command, answer, mode: picked, kind, split: parts, pick: newTheme, go: main, show: file } = button?.dataset ?? {};
+  const { call: command, answer, mode: picked, kind, split: parts, pick: newTheme, go: main, show: file, copy: sum } = button?.dataset ?? {};
   if (button === $("settings")) return menu($("themes").hidden);
   if (!target.closest("#themes")) menu(false);
   if (command) call(command);
@@ -592,6 +637,8 @@ document.addEventListener("click", ({ target }) => {
   else if (button === $("choose-default")) defaultApp(true, $("ask-text"));
   else if (button === $("no-default")) defaultApp(false, $("ask-text"));
   else if (file) showFile(file);
+  else if (sum) copy(button);
+  else if (button === $("more-sums")) showMoreSums();
   else if (newTheme) pickTheme(newTheme);
   else if (picked) {
     mode = picked;

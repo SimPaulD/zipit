@@ -509,3 +509,43 @@ fn changing_a_locked_archive_asks_for_the_password() {
         assert!(code == 0 && out.starts_with("OK: 1 file,"), "{out}");
     }
 }
+
+/// Of "abc".
+const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+#[test]
+fn checksums_are_printed_like_sha256sum_does() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("a b.txt"), "abc").unwrap();
+    fs::write(dir.path().join("sub/empty"), "").unwrap();
+    let (code, out, err) = zipit(dir.path(), &["checksum", "a b.txt", r"sub\empty"]);
+    assert_eq!((code, &*err), (0, ""));
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    // Programs from Linux only find files whose folders are written like this.
+    assert_eq!(out, format!("{SHA256}  a b.txt\n{empty}  sub/empty\n"));
+    let (code, out, _) = zipit(dir.path(), &["checksum", "--kind", "md5", "a b.txt"]);
+    assert_eq!((code, &*out), (0, "900150983cd24fb0d6963f7d28e17f72  a b.txt\n"));
+
+    // One that is missing doesn't stop the others.
+    let (code, out, err) = zipit(dir.path(), &["checksum", "no", "a b.txt", "sub"]);
+    assert_eq!((code, out), (3, format!("{SHA256}  a b.txt\n")));
+    assert!(err.starts_with("2 items skipped or damaged:\n  no: "), "{err}");
+    assert_eq!(zipit(dir.path(), &["checksum", "no"]).0, 1);
+}
+
+#[test]
+fn a_file_is_compared_with_a_published_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a"), "abc").unwrap();
+    let compare = |text: &str| zipit(dir.path(), &["checksum", "a", "--compare", text]);
+    let (code, out, err) = compare(&format!("SHA256: {}", SHA256.to_uppercase()));
+    assert_eq!((code, &*out, &*err), (0, "The same SHA-256.\n", ""));
+    let (code, out, err) = compare("900150983cd24fb0d6963f7d28e17f73");
+    let want = "Different: the MD5 of this file is 900150983cd24fb0d6963f7d28e17f72.\n";
+    assert_eq!((code, &*out, &*err), (1, "", want));
+    let (code, _, err) = compare("hello");
+    assert_eq!((code, &*err), (2, "\"hello\" isn't a complete checksum\n"));
+    fs::write(dir.path().join("b"), "abc").unwrap();
+    assert_eq!(zipit(dir.path(), &["checksum", "a", "b", "--compare", SHA256]).0, 2);
+}

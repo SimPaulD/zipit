@@ -173,6 +173,12 @@ fn add(app: State<App>, window: WebviewWindow) {
     }
 }
 
+/// Says whether this is a checksum of the file that is shown.
+#[tauri::command]
+fn compare(app: State<App>, text: &str) -> String {
+    app.session.compare(text)
+}
+
 /// The answer to whether the changes should be saved before something else is done.
 #[tauri::command]
 fn leave(app: State<App>, window: WebviewWindow, save: bool, password: Option<String>) {
@@ -402,6 +408,7 @@ fn main() {
             discard,
             add,
             leave,
+            compare,
             view,
             test,
             answer,

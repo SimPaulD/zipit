@@ -937,6 +937,70 @@ fn an_archive_that_cant_be_changed_says_why() {
     assert_eq!(app.eval("document.querySelectorAll('.undo, .new-name').length"), 0);
 }
 
+const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+#[test]
+fn a_checksum_is_shown_copied_and_compared() {
+    let dir = Folder::new();
+    let file = dir.path().join("setup.exe");
+    fs::write(&file, "abc").unwrap();
+    let app = App::start(dir.path(), &["--checksum".as_ref(), file.as_ref()]);
+    app.screen("checksum");
+    assert_eq!(app.text("#checksum h1"), "Checksum");
+    assert_eq!(app.text("#checksum [data-text=about]"), "setup.exe, 3 B");
+    let sums = "[...document.querySelectorAll('#sums .sum')].filter((e) => e.offsetParent).map((e) => e.innerText).join()";
+    assert_eq!(app.string(sums), SHA256);
+    assert_eq!(app.eval("document.activeElement.id"), "compare");
+    // The clipboard belongs to the user of this PC. A page may only use it if it is secure.
+    app.eval("navigator.clipboard.writeText = async (text) => { window.copied = text; }");
+    assert_eq!(app.eval("window.isSecureContext"), true);
+    app.click("#sums button");
+    app.wait("window.copied !== undefined");
+    assert_eq!(app.string("window.copied"), SHA256);
+    app.wait("document.querySelector('#said').textContent === 'Copied'");
+
+    app.eval("document.querySelector('#compare').focus()");
+    app.type_in(&SHA256[..63]);
+    app.wait("document.querySelector('#match').textContent !== ''");
+    assert_eq!(app.text("#match"), "This isn't a complete checksum.");
+    app.type_in(&SHA256[63..]);
+    app.wait("document.querySelector('#match').textContent.includes('The same')");
+    assert_eq!(app.text("#match"), "✓ The same. This is exactly the file it should be.");
+    assert_eq!(app.eval("document.querySelector('#match').getAttribute('role')"), "status");
+    app.eval("document.querySelector('#compare').select()");
+    app.type_in("900150983cd24fb0d6963f7d28e17f73");
+    app.wait("document.querySelector('#match').textContent.includes('Different')");
+    assert_eq!(app.text("#match"), "✗ Different MD5. The file is damaged, or it is another one.");
+    app.eval("document.querySelector('#compare').select()");
+    app.type_in("900150983cd24fb0d6963f7d28e17f72");
+    app.wait("document.querySelector('#match').textContent.includes('same')");
+    let weak = "✓ The same MD5. The file isn't damaged, but MD5 can't show if someone changed it on purpose.";
+    assert_eq!(app.text("#match"), weak);
+
+    assert_eq!(app.text("#more-sums"), "Show SHA-1, MD5, SHA-512, CRC-32 and BLAKE3");
+    app.click("#more-sums");
+    assert_eq!(app.eval(&format!("{sums}.split(',').length")), 6);
+    assert_eq!(app.focus(), "Copy SHA-1");
+    app.press("Escape");
+    app.screen("start");
+}
+
+#[test]
+fn several_checksums_are_a_list() {
+    let dir = Folder::new();
+    let files = ["a.txt", "b.txt"].map(|name| dir.path().join(name));
+    fs::write(&files[0], "abc").unwrap();
+    let app =
+        App::start(dir.path(), &["--checksum".as_ref(), files[0].as_ref(), files[1].as_ref()]);
+    app.screen("checksum");
+    assert_eq!(app.text("#checksum [data-text=about]"), "2 files, 3 B");
+    let list = app.text("#sum-list");
+    assert!(list.starts_with(&format!("a.txt\n{SHA256}\nb.txt\n")), "{list}");
+    assert_eq!(app.eval("!!document.querySelector('#compare').offsetParent"), false);
+    app.click("#checksum .primary");
+    app.screen("start");
+}
+
 /// Real files can't be dropped here, so this only pretends that the question came.
 #[test]
 fn the_safe_answer_is_the_main_button() {
@@ -1549,6 +1613,10 @@ fn everything_fits_with_very_large_text() {
         json!({ "width": 280, "height": 210, "deviceScaleFactor": 2, "mobile": false }),
     );
     app.screen("open");
+    // The page stays where it is when the list appears. Otherwise, a click could miss.
+    app.eval("openFolder('')");
+    app.wait("document.querySelector('#files > *') !== null");
+    assert_eq!(app.eval("document.querySelector('#open').scrollTop"), 0);
     app.click("#open .primary");
     app.wait("document.querySelector('#wrong').innerText !== ''");
     assert_eq!(app.eval(wide), true);
@@ -1613,6 +1681,14 @@ fn pictures() {
         ("left-out", r"hear({ is: 'done', big: '31.8 GB', about: 'was 48.2 GB, now 34% smaller', percent: 66,
                         lines: ['Finished, but 1 file was left out'],
                         leftOut: [['D:\\Games\\MyGame\\save.lock', 'The process cannot access the file because it is being used by another process.']] })"),
+        ("checksum", r"hear({ is: 'checksum', title: 'Checksum', about: 'zipit-setup.exe, 5.3 MB', files: [],
+                         sums: [['SHA-256', 'fc90764f7d554604f0ae1332f887c57de20dc74d439e7eec597fab833b66a52f'], ['SHA-1', 'a9993e364706816aba3e25717850c26c9cd0d89d'],
+                                ['MD5', '900150983cd24fb0d6963f7d28e17f72'], ['SHA-512', 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f'],
+                                ['CRC-32', '352441c2'], ['BLAKE3', '6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85']] });
+                         $('compare').value = 'FC90764F 7D554604 F0AE1332 F887C57D E20DC74D 439E7EEC'; $('match').textContent = '✓ The same. This is exactly the file it should be.'"),
+        ("all sums", "$('more-sums').click()"),
+        ("sum list", r"hear({ is: 'checksum', title: 'SHA-256 checksums', about: '2 files, 5.3 MB', sums: [],
+                         files: [['zipit-setup.exe', 'fc90764f7d554604f0ae1332f887c57de20dc74d439e7eec597fab833b66a52f'], ['notes.txt', 'Windows doesn\'t allow this']] })"),
         ("asking", r"hear({ is: 'asking', title: '3 files already exist', choices: ['keepMine', 'replace'],
                         examples: ['data\\levels\\1.dat', 'data\\sound.ogg', 'readme.txt'] })"),
         ("tested", "hear({ is: 'tested', title: 'Everything in this archive is fine', about: '12,418 files, 48.2 GB tested', note: '', problems: [] })"),

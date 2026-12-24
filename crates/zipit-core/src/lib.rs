@@ -2,6 +2,7 @@
 
 pub mod builder;
 mod change;
+pub mod checksum;
 pub mod codec;
 mod crypt;
 mod error;

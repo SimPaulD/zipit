@@ -1,5 +1,7 @@
 * { box-sizing: border-box; margin: 0; }
 [hidden] { display: none !important; }
+/* For scroll bars */
+[data-theme="dark"], [data-theme="midnight"], [data-theme="pine"] { color-scheme: dark; }
 html, body { height: 100%; }
 body { position: relative; display: flex; flex-direction: column; overflow: hidden; cursor: default; user-select: none;
        background: var(--bg); color: var(--text); font: .875rem/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
@@ -102,6 +104,13 @@ h1 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; 
 .secret input::-ms-reveal { display: none; }
 .secret p { flex-basis: 100%; font-weight: 600; }
 .secret p:empty { display: none; }
+
+/* Checksums */
+.sums { display: grid; grid-template-columns: 7em minmax(0, 1fr) auto; gap: 10px 12px; margin-top: 24px; }
+.sums > * { display: contents; }
+.sum, #sum-list .size { overflow-wrap: anywhere; user-select: text; font-size: .8125rem; line-height: 1.6; font-variant-numeric: tabular-nums; }
+.sums button { align-self: start; }
+#comparing label { width: 6.6em; }
 
 /* What is in an archive, what exists already, and what was left out */
 .screen > .list { flex: 1 1 120px; min-height: 120px; overflow: auto; margin-top: 18px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }

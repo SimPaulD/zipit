@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Serialize, Serializer};
+use zipit_core::checksum::Checksums;
 use zipit_core::format::{Entry, EntryKind, looks_like_archive};
 use zipit_core::names::{another_name, default_archive, default_folder, has_archive_name};
 use zipit_core::other::is_part_of_archive;
@@ -25,6 +26,13 @@ pub enum Screen {
     Open(ArchiveView),
     /// Even the names in it are secret.
     Locked(LockedView),
+    Checksum(ChecksumView),
+}
+
+/// The names of the files, with why one can't be read if so.
+pub struct ChecksumView {
+    pub bytes: u64,
+    pub files: Vec<(String, Result<Checksums, Message>)>,
 }
 
 pub struct PackView {
@@ -374,7 +382,7 @@ mod tests {
             Ok(Screen::Pack(view)) => view,
             Ok(Screen::Open(view)) => panic!("opened {}", view.title),
             Ok(Screen::Locked(view)) => panic!("{} is locked", view.title),
-            Ok(Screen::Start) => panic!("start screen"),
+            Ok(Screen::Start | Screen::Checksum(_)) => panic!("another screen"),
             Err(message) => panic!("{message:?}"),
         }
     }

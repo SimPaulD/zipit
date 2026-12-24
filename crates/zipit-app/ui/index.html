@@ -148,6 +148,20 @@
   <div class="foot"><button class="quiet" data-call="home" data-escape>Back to start</button><button class="primary" data-call="show_result" data-first>Show in folder</button></div>
 </section>
 
+<section class="screen" id="checksum" hidden>
+  <h1 data-text="title"></h1>
+  <p class="muted num" data-text="about"></p>
+  <div class="sums" id="sums"></div>
+  <div class="secret" id="comparing">
+    <label class="muted" for="compare">Compare with</label>
+    <input id="compare" autocomplete="off" spellcheck="false" placeholder="A checksum from the website" aria-describedby="match" data-first>
+    <p id="match" role="status"></p>
+  </div>
+  <p class="gap" id="more-sums-line"><button class="link" id="more-sums">Show SHA-1, MD5, SHA-512, CRC-32 and BLAKE3</button></p>
+  <ul class="list reasons" id="sum-list" tabindex="0" aria-label="Checksums"></ul>
+  <div class="foot"><button class="primary" data-call="home" data-escape>Done</button></div>
+</section>
+
 <section class="screen" id="tested" hidden>
   <h1 data-text="title"></h1>
   <p class="muted num" data-text="about"></p>

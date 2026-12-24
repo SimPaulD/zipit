@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
+use zipit_core::checksum::{Checksums, checksums};
 use zipit_core::format::{Entry, EntryKind};
 use zipit_core::names::has_double_folder;
 use zipit_core::{
@@ -51,6 +52,9 @@ pub enum Job {
         name: String,
         folder: PathBuf,
     },
+    Checksums {
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug)]
@@ -66,6 +70,11 @@ pub enum Event {
     View(PathBuf),
     /// Everything is saved, and this is the archive now. If it can't be opened, that says why.
     Changed(Result<Archive, Message>),
+    /// The name of each file, and why it can't be read if so.
+    Checksums {
+        bytes: u64,
+        files: Vec<(String, Result<Checksums, Message>)>,
+    },
     Failed(Message),
     Cancelled,
 }
@@ -215,7 +224,41 @@ impl Job {
                 Ok(Err(why)) => Event::Failed(cant_be_opened(why)),
                 Err(error) => error.into(),
             },
+            Job::Checksums { paths } => {
+                let size = |path: &PathBuf| fs::metadata(path).map_or(0, |about| about.len());
+                let total = paths.iter().map(size).sum();
+                let mut before = 0;
+                let mut found = Vec::new();
+                for path in paths {
+                    let name = path.file_name().unwrap_or(path.as_os_str()).display().to_string();
+                    let sums = match checksums(&path, &OneOf { all: progress, before, total }) {
+                        Err(Error::Cancelled) => return Event::Cancelled,
+                        sums => sums.map_err(|error| explain(&error)),
+                    };
+                    before += size(&path);
+                    found.push((name, sums));
+                }
+                Event::Checksums { bytes: total, files: found }
+            }
         }
+    }
+}
+
+/// The progress of one of several files.
+struct OneOf<'a> {
+    all: &'a dyn Progress,
+    before: u64,
+    total: u64,
+}
+
+impl Progress for OneOf<'_> {
+    fn update(&self, done: u64, _total: u64, _packed: u64) {
+        let done = self.before + done;
+        self.all.update(done, self.total.max(done), 0);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.all.cancelled()
     }
 }
 
@@ -287,7 +330,7 @@ impl Runner {
                 })
             });
             let mut shown = report.shown();
-            if matches!(last, Event::Finished(_) | Event::Changed(_)) {
+            if matches!(last, Event::Finished(_) | Event::Changed(_) | Event::Checksums { .. }) {
                 shown.finish();
             }
             // First, so that the next job can start as soon as the window hears of it.

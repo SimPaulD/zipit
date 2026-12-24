@@ -3,7 +3,7 @@
 //! Exit codes: 0 done, 1 failed, 2 wrong usage, 3 done, but something was skipped or
 //! is damaged.
 
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
+use zipit_core::checksum::{Checksums, Match, checksums};
 use zipit_core::format::{Entry, EntryKind};
 use zipit_core::names::{default_archive, default_folder, from_shell, has_double_folder};
 use zipit_core::winfs::read_hidden_line;
@@ -94,6 +95,16 @@ enum Command {
         #[arg(required = true)]
         paths: Vec<String>,
     },
+    /// Show the checksums of files, or compare a file with a published one
+    Checksum {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(short, long, value_enum, default_value_t)]
+        kind: KindArg,
+        /// Say whether this is a checksum of the file. Its kind is recognised
+        #[arg(long, value_name = "CHECKSUM", conflicts_with = "kind")]
+        compare: Option<String>,
+    },
     /// Rename or move a file or folder in an archive
     Rename {
         archive: PathBuf,
@@ -113,6 +124,30 @@ enum ModeArg {
     Balanced,
     /// Smallest, but slow to pack
     Max,
+}
+
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum KindArg {
+    #[default]
+    Sha256,
+    Sha1,
+    Md5,
+    Sha512,
+    Crc32,
+    Blake3,
+}
+
+impl KindArg {
+    fn of(self, sums: Checksums) -> String {
+        match self {
+            KindArg::Sha256 => sums.sha256,
+            KindArg::Sha1 => sums.sha1,
+            KindArg::Md5 => sums.md5,
+            KindArg::Sha512 => sums.sha512,
+            KindArg::Crc32 => sums.crc32,
+            KindArg::Blake3 => sums.blake3,
+        }
+    }
 }
 
 /// What goes to the user when a command can't be carried out.
@@ -171,6 +206,11 @@ fn main() -> ExitCode {
             let delete = paths.iter().map(|path| path_in_archive(path)).collect();
             run_change(&from_shell(archive), &Changes { delete, ..Default::default() })
         }
+        Command::Checksum { files, compare: Some(text), .. } => match &files[..] {
+            [file] => run_compare(&from_shell(file.clone()), &text),
+            _ => Err(Failure::WrongUsage("--compare needs exactly one file".into())),
+        },
+        Command::Checksum { files, kind, .. } => run_checksum(files, kind),
         Command::Rename { archive, old, new } => {
             let rename = vec![(path_in_archive(&old), path_in_archive(&new))];
             run_change(&from_shell(archive), &Changes { rename, ..Default::default() })
@@ -496,6 +536,60 @@ fn run_test(path: &Path) -> Outcome {
         println!("OK: {}", contents(&archive));
     }
     Ok(damaged)
+}
+
+/// Prints lines that `sha256sum -c` and similar programs understand.
+fn run_checksum(files: Vec<PathBuf>, kind: KindArg) -> Outcome {
+    let mut skipped = Vec::new();
+    let all = files.len();
+    for file in files.into_iter().map(from_shell) {
+        match read_checksums(&file) {
+            Ok(sums) => {
+                // They take \ for a part of the name.
+                let name = shown(&file).replace('\\', "/");
+                let written = writeln!(io::stdout(), "{}  {name}", kind.of(sums));
+                match written {
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(Vec::new()),
+                    written => written.map_err(|e| Failure::Failed(e.to_string()))?,
+                }
+            }
+            Err(Error::Io { path, source }) if all > 1 => {
+                skipped.push(Skipped { path, reason: source.to_string() });
+            }
+            Err(error) => return Err(explain(error, &file)),
+        }
+    }
+    if skipped.len() == all { Err(nothing_read(&skipped)) } else { Ok(skipped) }
+}
+
+fn nothing_read(skipped: &[Skipped]) -> Failure {
+    let line = |item: &Skipped| format!("{}: {}", shown(&item.path), item.reason);
+    Failure::Failed(skipped.iter().map(line).collect::<Vec<_>>().join("\n"))
+}
+
+fn run_compare(file: &Path, text: &str) -> Outcome {
+    let sums = read_checksums(file).map_err(|e| explain(e, file))?;
+    match sums.compare(text) {
+        Match::Same(kind) => {
+            println!("The same {kind}.");
+            Ok(Vec::new())
+        }
+        Match::Different(kind) => {
+            let own = sums.all().into_iter().find(|(name, _)| *name == kind);
+            let own = own.map_or("", |(_, sum)| sum);
+            Err(Failure::Failed(format!("Different: the {kind} of this file is {own}.")))
+        }
+        Match::NotAChecksum => {
+            Err(Failure::WrongUsage(format!("{text:?} isn't a complete checksum")))
+        }
+    }
+}
+
+fn read_checksums(file: &Path) -> zipit_core::Result<Checksums> {
+    let bar = Bar::new();
+    let sums = checksums(file, &bar);
+    bar.0.finish_and_clear();
+    sums
 }
 
 /// `path` is the archive the command was about.

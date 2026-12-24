@@ -4,6 +4,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::Serialize;
+use zipit_core::checksum::Match;
 use zipit_core::safe_path::safe_join;
 use zipit_core::words::{count, size};
 use zipit_core::{CantChange, Error};
@@ -133,6 +134,24 @@ pub fn refused(error: &Error) -> String {
         }
         Error::BadName(_) => "Windows doesn't allow this name.".to_owned(),
         error => explain(error).title,
+    }
+}
+
+/// What came of comparing a file with a checksum, or nothing if there is none.
+pub fn compared(text: &str, found: Match) -> String {
+    match found {
+        _ if text.trim().is_empty() => String::new(),
+        Match::Same(kind) if Match::is_safe(kind) => {
+            "✓ The same. This is exactly the file it should be.".to_owned()
+        }
+        Match::Same(kind) => format!(
+            "✓ The same {kind}. The file isn't damaged, but {kind} can't show if someone changed \
+             it on purpose."
+        ),
+        Match::Different(kind) => {
+            format!("✗ Different {kind}. The file is damaged, or it is another one.")
+        }
+        Match::NotAChecksum => "This isn't a complete checksum.".to_owned(),
     }
 }
 
