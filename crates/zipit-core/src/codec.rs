@@ -119,7 +119,7 @@ fn lzma_is_worth_it(zstd: usize, lzma: usize) -> bool {
 pub(crate) fn shrinks(raw: &[u8]) -> Result<bool> {
     let saves = |data: &[u8]| -> Result<bool> {
         let packed = zstd::bulk::compress(data, 1).map_err(failed)?;
-        Ok(packed.len() * 100 < data.len() * 97)
+        Ok(saves_enough(packed.len(), data.len()))
     };
     if raw.len() > 3 * SAMPLE {
         let middle = raw.len() / 2;
@@ -130,6 +130,33 @@ pub(crate) fn shrinks(raw: &[u8]) -> Result<bool> {
         }
     }
     saves(raw)
+}
+
+/// Like `shrinks`, but also notices what repeats far away, such as two equal pictures.
+pub(crate) fn shrinks_far(raw: &[u8]) -> Result<bool> {
+    if shrinks(raw)? {
+        return Ok(true);
+    }
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut encoder = zstd::stream::write::Encoder::new(Count(0), 1).map_err(failed)?;
+    // As far back as the start, but at most 128 MB.
+    encoder.window_log((raw.len().max(1).ilog2() + 1).clamp(20, 27)).map_err(failed)?;
+    encoder.long_distance_matching(true).map_err(failed)?;
+    encoder.write_all(raw).map_err(failed)?;
+    Ok(saves_enough(encoder.finish().map_err(failed)?.0, raw.len()))
+}
+
+fn saves_enough(packed: usize, raw: usize) -> bool {
+    packed * 100 < raw * 97
 }
 
 pub(crate) fn zstd_compress(

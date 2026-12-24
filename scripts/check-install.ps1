@@ -245,10 +245,11 @@ try {
     Close-Windows
 
     $menu = Get-Menu "$work\My Game.zipit"
-    foreach ($entry in 'Extract here', 'Extract to folder', 'Pack with zipit') {
+    foreach ($entry in 'Extract here', 'Extract to folder', 'Pack with zipit', 'Pack as .zip') {
         Test-That "menu entry: $entry" ($menu -contains $entry) ($menu -join ', ')
     }
-    Test-That 'folders can be packed' ((Get-Menu "$work\My Game") -contains 'Pack with zipit')
+    $menu = Get-Menu "$work\My Game"
+    Test-That 'folders can be packed' ($menu -contains 'Pack with zipit' -and $menu -contains 'Pack as .zip')
 
     Remove-Item "$work\My Game" -Recurse
     Invoke-Menu $work '*.zipit' 'zipit.folder'

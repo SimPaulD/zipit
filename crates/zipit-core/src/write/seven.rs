@@ -17,7 +17,7 @@ use sevenz_rust2::{
 
 use super::pipeline::{self, Emit, Part, Stop};
 use super::{Target, Written, lzma_settings, read_all, seems_to_shrink};
-use crate::codec::shrinks;
+use crate::codec::shrinks_far;
 use crate::scan::{FileKind, ItemKind, Scan, ScanItem};
 use crate::{Error, PackOptions, Progress, Result, Skipped, winfs};
 
@@ -254,7 +254,7 @@ fn pack_block(block: Block, how: &How, part: &Part) -> Result<Packed> {
         return Ok(packed);
     }
     let size = data.len() as u64;
-    let methods = how.methods(block.kind, shrinks(&data)?, how.lzma(size));
+    let methods = how.methods(block.kind, shrinks_far(&data)?, how.lzma(size));
     // Reading goes on as fast as the compression does.
     let done = RefCell::new((0, false));
     let step = |n: usize| {

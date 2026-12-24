@@ -13,7 +13,7 @@ pub(super) const END: [u8; 2] = [3, 0];
 pub(super) fn level(mode: Mode) -> u32 {
     match mode {
         Mode::Fast => 2,
-        Mode::Balanced => 6,
+        Mode::Balanced => 8,
         Mode::Max => 9,
     }
 }
@@ -58,7 +58,7 @@ mod tests {
             (0..60_000u32).flat_map(|i| (i % 7919).to_string().into_bytes()).collect();
         let whole = deflate(&text, 0, 6, true).unwrap();
         for data in [text, zipit_testkit::noise("pieces", 300_000), vec![0; 300_000], vec![7]] {
-            for level in [2, 6, 9] {
+            for level in [2, 8, 9] {
                 let mut packed = Vec::new();
                 for at in (0..data.len()).step_by(100_000) {
                     let from = at.saturating_sub(WINDOW);
@@ -69,7 +69,7 @@ mod tests {
                 let mut back = Vec::new();
                 flate2::read::DeflateDecoder::new(&packed[..]).read_to_end(&mut back).unwrap();
                 assert!(back == data, "{} at {level}", data.len());
-                if data.len() == 60_000 * 4 && level == 6 {
+                if data.len() == 60_000 * 4 && level == 8 {
                     assert!(packed.len() < whole.len() * 101 / 100);
                 }
             }

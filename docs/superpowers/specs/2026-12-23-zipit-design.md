@@ -36,6 +36,8 @@ These are starting goals, not promises. The first benchmark may show that the SS
 
 First results: [benchmark after stage 1](../../benchmarks/2026-12-stage-1.md). Packing is far beyond its target. Extraction to disk is limited by Windows, not by zipit, so its target is proposed to become: at least 3x faster when testing an archive, and at least as fast as NanaZip when writing files, once signed.
 
+Creating other types: [benchmark after stage 2c](../../benchmarks/2026-12-stage-2c.md). A `.zip` is made 2.4 to 4.3 times faster than in NanaZip and is 2 to 2.7% larger.
+
 Opening other types: [benchmark after stage 2b](../../benchmarks/2026-12-stage-2b.md). A `.zip` with larger files extracts 2.3x faster than in NanaZip, but thousands of small files take almost twice as long, most likely because zipit isn't signed yet.
 
 ### What would make this a failure

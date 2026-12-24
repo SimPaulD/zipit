@@ -558,3 +558,18 @@ fn cancelling_leaves_nothing() {
         }
     }
 }
+
+/// They don't shrink alone, so a look at a few pieces isn't enough.
+#[test]
+fn a_7z_stores_equal_pictures_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("src"), dir.path().join("a.7z"));
+    fs::create_dir(&src).unwrap();
+    for (name, seed, len) in [("1.jpg", "a", 5 << 20), ("2.jpg", "b", 3 << 20)] {
+        fs::write(src.join(name), zipit_testkit::noise(seed, len)).unwrap();
+    }
+    fs::copy(src.join("1.jpg"), src.join("3.jpg")).unwrap();
+    let opts = PackOptions { kind: PackKind::SevenZip, ..PackOptions::new(Mode::Fast) };
+    let report = pack(&[src], &out, &opts, &()).unwrap();
+    assert!(report.packed_bytes < 9 << 20, "{}", report.packed_bytes);
+}

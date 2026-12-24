@@ -149,7 +149,7 @@ pub(crate) fn write(
 fn lzma_settings(mode: Mode) -> (u32, u32, u64) {
     match mode {
         Mode::Fast => (1, 16 << 20, 16 << 20),
-        Mode::Balanced => (5, 32 << 20, 64 << 20),
+        Mode::Balanced => (5, 64 << 20, 128 << 20),
         Mode::Max => (9, 64 << 20, 256 << 20),
     }
 }

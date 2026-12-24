@@ -39,6 +39,9 @@ struct Args {
     /// Only measure how fast both open archives of these types, like zip,7z,tar.zst
     #[arg(long, value_delimiter = ',')]
     open: Vec<String>,
+    /// Only measure how fast both create archives of these types, like zip,7z,tar.zst
+    #[arg(long, value_delimiter = ',', conflicts_with = "open")]
+    create: Vec<String>,
 }
 
 enum Tool {
@@ -77,9 +80,10 @@ fn run(args: &Args) -> Result<()> {
         .filter(|t| args.only.is_empty() || args.only.iter().any(|only| t.name().contains(only)))
         .collect();
     for folder in &args.folders {
-        let table = match &args.open[..] {
-            [] => bench_folder(folder, args, &zipit, &tools)?,
-            types => bench_opening(folder, args, &zipit, types)?,
+        let table = match (&args.open[..], &args.create[..]) {
+            ([], []) => bench_folder(folder, args, &zipit, &tools)?,
+            ([], types) => bench_creating(folder, args, &zipit, &tools, types)?,
+            (types, _) => bench_opening(folder, args, &zipit, types)?,
         };
         println!("{table}");
     }
@@ -136,6 +140,54 @@ fn bench_opening(folder: &Path, args: &Args, zipit: &Path, types: &[String]) -> 
         let columns = [ours.extract, theirs.extract, ours.test, theirs.test];
         writeln!(table, "| .{kind} | {size} | {} |", columns.map(|t| speed(t, bytes)).join(" | "))?;
         work.close()?;
+    }
+    Ok(table)
+}
+
+/// Both programs pack the folder, and NanaZip tests what zipit made.
+fn bench_creating(
+    folder: &Path,
+    args: &Args,
+    zipit: &Path,
+    tools: &[Tool],
+    types: &[String],
+) -> Result<String> {
+    let (folder, name, files, bytes) = prepare(folder, args)?;
+    let mut table = format!("### {}: {}, {files} files\n\n", name.display(), size(bytes));
+    table += "| Type | Tool | Size | Pack |\n|---|---|---|---|\n";
+    for kind in types {
+        let mut times: Vec<_> = tools.iter().map(|_| Times::default()).collect();
+        for run in 0..args.runs as usize {
+            for i in 0..tools.len() {
+                let at = (i + run) % tools.len();
+                let (tool, times) = (&tools[at], &mut times[at]);
+                let of = args.runs;
+                eprintln!("{}, {kind}: run {} of {of}, {}", name.display(), run + 1, tool.name());
+                let work =
+                    tempfile::Builder::new().prefix("zipit-bench-").tempdir_in(&args.work)?;
+                let archive = work.path().join(format!("a.{kind}"));
+                let outer = kind.strip_prefix("tar.").filter(|_| !tool.is_zipit());
+                let mut pack = tool.pack(args, zipit, &folder, &archive);
+                let mut first = Duration::ZERO;
+                if let Some(outer) = outer {
+                    let tar = work.path().join("a.tar");
+                    first = time(tool.pack(args, zipit, &folder, &tar))?;
+                    let outer = if outer == "zst" { "zstd" } else { outer };
+                    pack = tool.pack(args, zipit, &tar, &archive);
+                    pack.arg(format!("-t{outer}"));
+                }
+                times.pack.push(first + time(pack)?);
+                times.size = fs::metadata(&archive)?.len();
+                if tool.is_zipit() {
+                    time(Tool::NanaZip { level: 5 }.test(args, zipit, &archive))?;
+                }
+                work.close()?;
+            }
+        }
+        for (tool, times) in tools.iter().zip(times) {
+            let (name, size, pack) = (tool.name(), size(times.size), speed(times.pack, bytes));
+            writeln!(table, "| .{kind} | {name} | {size} | {pack} |")?;
+        }
     }
     Ok(table)
 }

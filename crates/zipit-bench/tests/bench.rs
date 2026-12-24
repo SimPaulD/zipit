@@ -69,6 +69,25 @@ fn measures_opening_other_types() {
 }
 
 #[test]
+fn measures_creating_other_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, work) = (dir.path().join("sample"), dir.path().join("work"));
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("a.txt"), "some text ".repeat(40_000)).unwrap();
+    std::fs::create_dir(&work).unwrap();
+    let (src, work_name) = (src.to_str().unwrap(), work.to_str().unwrap());
+    let args = [src, "--work", work_name, "--runs", "1", "--create", "zip,tar.zst"];
+    let (ok, out, err) =
+        bench(&[&args[..], &["--only", "balanced", "--only", "NanaZip 5"]].concat());
+    assert!(ok, "{err}");
+    let rows: Vec<_> = out.lines().filter(|line| line.starts_with("| .")).collect();
+    let starts = ["| .zip | zipit b", "| .zip | N", "| .tar.zst | zipit b", "| .tar.zst | N"];
+    assert_eq!(rows.len(), 4, "{out}");
+    assert!(rows.iter().zip(starts).all(|(row, start)| row.starts_with(start)), "{out}");
+    assert_eq!(std::fs::read_dir(work).unwrap().count(), 0, "work files were left behind");
+}
+
+#[test]
 fn a_missing_folder_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("nope");
