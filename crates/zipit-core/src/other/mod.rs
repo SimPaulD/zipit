@@ -6,7 +6,7 @@
 
 pub(crate) mod parts;
 mod rar;
-mod seven;
+pub(crate) mod seven;
 pub(crate) mod tar;
 
 pub(crate) use parts::numbered_parts;

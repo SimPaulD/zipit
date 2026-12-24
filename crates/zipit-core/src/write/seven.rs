@@ -22,15 +22,33 @@ use crate::scan::{FileKind, ItemKind, Scan, ScanItem};
 use crate::{Error, PackOptions, Progress, Result, Skipped, winfs};
 
 pub(super) fn write(
-    mut scan: Scan,
+    scan: Scan,
     out: &mut dyn Target,
     opts: &PackOptions,
     progress: &dyn Progress,
 ) -> Result<Written> {
-    let total = scan.total_bytes;
     let how = How::new(opts);
-    let mut written = Written::new(&mut scan);
     let mut archive = ArchiveWriter::new(Output(out)).map_err(failed)?;
+    let written = add_files(&mut archive, scan, &how, progress)?;
+    finish(archive, &how)?;
+    Ok(written)
+}
+
+pub(crate) fn finish(mut archive: ArchiveWriter<Output>, how: &How) -> Result<()> {
+    // Also says how the list of names is encrypted.
+    archive.set_content_methods(how.methods(FileKind::Other, true, how.lzma(0)));
+    archive.finish()?;
+    Ok(())
+}
+
+pub(crate) fn add_files(
+    archive: &mut ArchiveWriter<Output>,
+    mut scan: Scan,
+    how: &How,
+    progress: &dyn Progress,
+) -> Result<Written> {
+    let total = scan.total_bytes;
+    let mut written = Written::new(&mut scan);
     let mut files = Vec::with_capacity(scan.items.len());
     for item in scan.items {
         match item.kind {
@@ -54,7 +72,7 @@ pub(super) fn write(
         (total, how.workers),
         progress,
         |emit, stop| make_blocks(small, how.block, emit, stop),
-        |block, part| pack_block(block, &how, part),
+        |block, part| pack_block(block, how, part),
         |packed, read| {
             let Packed { block, empty, skipped } = packed;
             for file in empty {
@@ -73,7 +91,7 @@ pub(super) fn write(
     )?;
     for (item, size, kind) in large {
         let file = Large { item: &item, size, kind, before: finished, total };
-        match file.write(&mut archive, &how, progress)? {
+        match file.write(archive, how, progress)? {
             Ok((size, packed)) => {
                 written.add(Some(size));
                 packed_bytes += packed;
@@ -85,13 +103,10 @@ pub(super) fn write(
         finished += size;
         progress.update(finished, total, packed_bytes);
     }
-    // Also says how the list of names is encrypted.
-    archive.set_content_methods(how.methods(FileKind::Other, true, how.lzma(0)));
-    archive.finish()?;
     Ok(written)
 }
 
-fn failed(e: SevenError) -> Error {
+pub(crate) fn failed(e: SevenError) -> Error {
     match e {
         SevenError::Io(e, _) => e.into(),
         e => Error::Compression(e.to_string()),
@@ -99,7 +114,7 @@ fn failed(e: SevenError) -> Error {
 }
 
 /// The library goes back only to forget a file that failed, or at the end, to the start.
-struct Output<'a>(&'a mut dyn Target);
+pub(crate) struct Output<'a>(pub &'a mut dyn Target);
 
 impl Write for Output<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -121,18 +136,18 @@ impl Seek for Output<'_> {
 }
 
 /// The settings of a mode.
-struct How {
+pub(crate) struct How {
     level: u32,
     /// How far back the compression looks.
     window: u32,
     /// How many original bytes are packed together.
-    block: u64,
-    workers: usize,
+    pub block: u64,
+    pub workers: usize,
     aes: Option<AesEncoderOptions>,
 }
 
 impl How {
-    fn new(opts: &PackOptions) -> Self {
+    pub fn new(opts: &PackOptions) -> Self {
         let (level, window, block) = lzma_settings(opts.mode);
         // The block, its compressed form, and the tables, which are 12 times the window.
         let per_worker = 2 * block + 12 * u64::from(window);
@@ -253,8 +268,21 @@ fn pack_block(block: Block, how: &How, part: &Part) -> Result<Packed> {
     if entries.is_empty() {
         return Ok(packed);
     }
+    packed.block = Some(pack_data(&data, entries, &ends, block.kind, how, part)?);
+    Ok(packed)
+}
+
+/// Packs files whose content is in `data` and ends at these places.
+pub(crate) fn pack_data(
+    data: &[u8],
+    entries: Vec<ArchiveEntry>,
+    ends: &[usize],
+    kind: FileKind,
+    how: &How,
+    part: &Part,
+) -> Result<(PreparedBlock, Vec<usize>)> {
     let size = data.len() as u64;
-    let methods = how.methods(block.kind, shrinks_far(&data)?, how.lzma(size));
+    let methods = how.methods(kind, shrinks_far(data)?, how.lzma(size));
     // Reading goes on as fast as the compression does.
     let done = RefCell::new((0, false));
     let step = |n: usize| {
@@ -264,15 +292,14 @@ fn pack_block(block: Block, how: &How, part: &Part) -> Result<Packed> {
         done.1
     };
     let starts = [0].into_iter().chain(ends.iter().copied());
-    let files = starts.zip(&ends).map(|(start, &end)| &data[start..end]);
+    let files = starts.zip(ends).map(|(start, &end)| &data[start..end]);
     let sizes = files.clone().map(<[u8]>::len).collect();
     let sources = files.map(|data| SourceReader::new(Stepwise { data, step: &step })).collect();
     match prepare_block(Arc::new(methods), entries, sources) {
-        Ok(block) => packed.block = Some((block, sizes)),
-        Err(_) if done.borrow().1 => return Err(Error::Cancelled),
-        Err(e) => return Err(failed(e)),
+        Ok(block) => Ok((block, sizes)),
+        Err(_) if done.borrow().1 => Err(Error::Cancelled),
+        Err(e) => Err(failed(e)),
     }
-    Ok(packed)
 }
 
 /// Tells `step` how much was read. If that returns true, reading fails.
@@ -314,57 +341,71 @@ impl Large<'_> {
             Ok(started) => started,
             Err(e) => return Ok(Err(e)),
         };
-        let done = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut lzma = Lzma2Options::from_level_mt(how.level, how.workers as u32, how.block);
-        lzma.set_dictionary_size(how.window);
-        lzma.set_progress(Arc::clone(&done));
-        lzma.set_cancellation(Arc::clone(&stop));
-        archive.set_content_methods(how.methods(self.kind, shrinks, lzma));
-        let mut problem = None;
-        let source = Source {
-            file: BufReader::with_capacity(1 << 20, file),
-            problem: &mut problem,
-            stop: &stop,
-            // Otherwise the compression counts.
-            read: (!shrinks).then_some(&done),
-        };
-        // The library is busy for a long time without asking anybody.
-        let (tell, told) = channel::<()>();
-        let result = thread::scope(|s| {
-            s.spawn(|| {
-                let told = told;
-                while told.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout)
-                {
-                    let done = done.load(Ordering::Relaxed).min(self.size);
-                    progress.working(self.before + done, self.total);
-                    if progress.cancelled() {
-                        stop.store(true, Ordering::Relaxed);
-                    }
+        let file = BufReader::with_capacity(1 << 20, file);
+        let how = (how, self.kind, shrinks);
+        push_large(archive, entry(self.item), file, how, (self.before, self.total), progress)
+    }
+}
+
+/// Packs a file of any size. Returns that size, before and after. The inner result is about
+/// reading it.
+pub(crate) fn push_large(
+    archive: &mut ArchiveWriter<Output>,
+    entry: ArchiveEntry,
+    file: impl Read,
+    (how, kind, shrinks): (&How, FileKind, bool),
+    (before, total): (u64, u64),
+    progress: &dyn Progress,
+) -> Result<io::Result<(u64, u64)>> {
+    let done = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut lzma = Lzma2Options::from_level_mt(how.level, how.workers as u32, how.block);
+    lzma.set_dictionary_size(how.window);
+    lzma.set_progress(Arc::clone(&done));
+    lzma.set_cancellation(Arc::clone(&stop));
+    archive.set_content_methods(how.methods(kind, shrinks, lzma));
+    let mut problem = None;
+    let source = Source {
+        file,
+        problem: &mut problem,
+        stop: &stop,
+        // Otherwise the compression counts.
+        read: (!shrinks).then_some(&done),
+    };
+    // The library is busy for a long time without asking anybody.
+    let (tell, told) = channel::<()>();
+    let result = thread::scope(|s| {
+        s.spawn(|| {
+            let told = told;
+            while told.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+                let done = done.load(Ordering::Relaxed);
+                progress.working(before.saturating_add(done).min(total), total);
+                if progress.cancelled() {
+                    stop.store(true, Ordering::Relaxed);
                 }
-            });
-            let _until_the_end = tell;
-            archive
-                .push_archive_entry(entry(self.item), Some(source))
-                .map(|entry| (entry.size, entry.compressed_size))
+            }
         });
-        match (result, problem) {
-            _ if stop.load(Ordering::Relaxed) || progress.cancelled() => Err(Error::Cancelled),
-            (Err(_), Some(e)) => Ok(Err(e)),
-            (result, _) => result.map(Ok).map_err(failed),
-        }
+        let _until_the_end = tell;
+        archive
+            .push_archive_entry(entry, Some(source))
+            .map(|entry| (entry.size, entry.compressed_size))
+    });
+    match (result, problem) {
+        _ if stop.load(Ordering::Relaxed) || progress.cancelled() => Err(Error::Cancelled),
+        (Err(_), Some(e)) => Ok(Err(e)),
+        (result, _) => result.map(Ok).map_err(failed),
     }
 }
 
 /// Remembers why it couldn't be read, so that it isn't mistaken for a problem with writing.
-struct Source<'a> {
-    file: BufReader<File>,
+struct Source<'a, R> {
+    file: R,
     problem: &'a mut Option<io::Error>,
     stop: &'a AtomicBool,
     read: Option<&'a AtomicU64>,
 }
 
-impl Read for Source<'_> {
+impl<R: Read> Read for Source<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(io::Error::other("cancelled"));

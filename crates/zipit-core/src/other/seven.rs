@@ -44,6 +44,7 @@ pub(crate) fn open(
     }
     let is_locked = |block: &Block| block.coders.iter().any(|c| c.encoder_method_id() == AES);
     let locked = archive.blocks.iter().any(is_locked);
+    let locked = locked || header_password.is_some();
     let reader = Box::new(SevenReader { archive, parts, entries, header_password });
     Ok(Opened { size: None, entries: list.entries, left_out: list.left_out, locked, reader })
 }
@@ -132,13 +133,13 @@ fn real_problem(e: SevenError) -> Error {
     }
 }
 
-struct SevenReader {
-    archive: Archive,
-    parts: Parts,
+pub(crate) struct SevenReader {
+    pub archive: Archive,
+    pub parts: Parts,
     /// By file in the archive, the number of its entry.
-    entries: Vec<Option<usize>>,
+    pub entries: Vec<Option<usize>>,
     /// One that opened the names, so it is right.
-    header_password: Option<Password>,
+    pub header_password: Option<Password>,
 }
 
 impl Reader for SevenReader {
@@ -216,7 +217,7 @@ struct Wanted {
 
 /// How to read a block.
 #[derive(Debug, PartialEq)]
-struct How {
+pub(crate) struct How {
     memory: u64,
     /// In KB. The library uses a single thread if there is one.
     limit: usize,
@@ -232,7 +233,26 @@ impl SevenReader {
         wanted: &[Wanted],
         run: &Run,
     ) -> Result<()> {
-        let password = run.password.map_or("", Password::as_str).into();
+        let mut wanted = wanted.iter().peekable();
+        self.decode(block, parts, how, run.password, &mut |file, data| {
+            match wanted.next_if(|wanted| wanted.file == file) {
+                Some(wanted) => run.deliver(&[wanted.entry], data)?,
+                None => skip(data, run.progress)?,
+            }
+            Ok(wanted.peek().is_some())
+        })
+    }
+
+    /// Hands every file of a block to `each`, with its number, until that returns false.
+    pub fn decode(
+        &self,
+        block: usize,
+        parts: &mut Parts,
+        how: &How,
+        password: Option<&Password>,
+        each: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool>,
+    ) -> Result<()> {
+        let password = password.map_or("", Password::as_str).into();
         let decoder = BlockDecoder::new_with_memory_limit(
             how.threads,
             how.limit,
@@ -242,22 +262,14 @@ impl SevenReader {
             parts,
         );
         let mut files = self.archive.stream_map.block_first_file_index[block]..;
-        let mut wanted = wanted.iter().peekable();
         // The library's own error type has no room for ours.
         let mut stopped = None;
         let result = decoder.for_each_entries(&mut |_, data| {
-            let file = files.next();
-            let result = match wanted.next_if(|wanted| Some(wanted.file) == file) {
-                Some(wanted) => run.deliver(&[wanted.entry], data),
-                None => skip(data, run.progress),
-            };
-            match result {
-                Ok(()) => Ok(wanted.peek().is_some()),
-                Err(e) => {
-                    stopped = Some(e);
-                    Err(SevenError::Other("stopped".into()))
-                }
-            }
+            let Some(file) = files.next() else { return Ok(false) };
+            each(file, data).map_err(|e| {
+                stopped = Some(e);
+                SevenError::Other("stopped".into())
+            })
         });
         match stopped {
             Some(e) => Err(e),
@@ -297,7 +309,13 @@ impl SevenReader {
 
     /// Several threads can read a block if it was packed in independent chunks. But then
     /// the library holds whole chunks in memory, so there must be room for them.
-    fn how(&self, block: usize, parts: &mut Parts, threads: usize, limit: u64) -> io::Result<How> {
+    pub fn how(
+        &self,
+        block: usize,
+        parts: &mut Parts,
+        threads: usize,
+        limit: u64,
+    ) -> io::Result<How> {
         let info = &self.archive.blocks[block];
         let mut needed = 0u64;
         let mut chunked = None;
@@ -395,7 +413,7 @@ fn has_chunks(parts: &Parts, start: u64, packed: u64, size: u64) -> io::Result<b
     Ok(false)
 }
 
-fn skip(data: &mut dyn Read, progress: &dyn Progress) -> Result<()> {
+pub(crate) fn skip(data: &mut dyn Read, progress: &dyn Progress) -> Result<()> {
     let mut buffer = vec![0; PIECE];
     loop {
         go_on(progress)?;

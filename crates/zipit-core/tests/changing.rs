@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
@@ -11,14 +12,14 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use common::*;
 use rayon::prelude::*;
-use zipit_core::format::EntryKind;
+use zipit_core::format::{EntryKind, read_index};
 use zipit_core::{
     Archive, CantChange, Changes, Error, Mode, PackKind, PackOptions, PackReport, Progress, Result,
     cant_change, change, pack,
 };
 use zipit_testkit::{SMALL_TREE_DATE, hex_noise, noise};
 
-const TYPES: [&str; 6] = ["zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"];
+const TYPES: [&str; 8] = ["zip", "7z", "zipit", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"];
 
 fn options() -> PackOptions {
     PackOptions { threads: 4, memory_limit: 1 << 30, ..PackOptions::new(Mode::Fast) }
@@ -400,9 +401,196 @@ fn nothing_may_be_left() {
         pack_as(std::slice::from_ref(&src), &path, None);
         change_it(&path, None, &delete(&["a.txt", "sub"])).unwrap();
         assert_eq!(names(&path, None), [""; 0], "{ending}");
-        assert!(nanazip("t", &path, "").0, "{ending}");
+        assert!(ending == "zipit" || nanazip("t", &path, "").0, "{ending}");
         change_it(&path, None, &add(&src.join("a.txt"), "again")).unwrap();
         assert_eq!(names(&path, None), ["again/a.txt"], "{ending}");
+    }
+}
+
+/// Nor in a place that no program shows.
+#[test]
+fn what_is_deleted_is_gone() {
+    const PIECE: usize = 32;
+    TYPES.par_iter().for_each(|ending| {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, path) = (dir.path().join("src"), dir.path().join(format!("a.{ending}")));
+        fs::create_dir(&src).unwrap();
+        for name in ["1", "2", "3", "4"] {
+            fs::write(src.join(name), noise(name, 200_000)).unwrap();
+        }
+        pack_as(std::slice::from_ref(&src), &path, None);
+        let secret = noise("2", 200_000);
+        // Any 64 bytes in a row hold one of these.
+        let pieces: HashSet<&[u8]> = secret.as_chunks::<PIECE>().0.iter().map(|p| &p[..]).collect();
+        let is_there = || {
+            let bytes = fs::read(&path).unwrap();
+            bytes.windows(PIECE).any(|piece| pieces.contains(piece))
+        };
+        assert!(is_there() || ending.contains("tar."), "{ending}");
+        change_it(&path, None, &delete(&["2"])).unwrap();
+        assert!(!is_there(), "{ending}");
+        fs::remove_file(src.join("2")).unwrap();
+        same_folder_dates(&src);
+        everybody_reads(&path, None, &src);
+    });
+}
+
+#[test]
+fn hidden_names_stay_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, path) = (dir.path().join("src"), dir.path().join("a.7z"));
+    write_tree(&src);
+    let new = dir.path().join("brandnew.txt");
+    fs::write(&new, "new").unwrap();
+    let wide = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    // Also with nothing in it that could be encrypted itself.
+    let empty = src.join("Folder/empty.txt");
+    for (hidden, input) in [("on", &src), ("on", &empty), ("off", &src)] {
+        let header = format!("-mhe={hidden}");
+        assert!(run("7z", &["a", "-psecret", &header], &[&path, input]).0);
+        for changes in [add(&new, "Added"), delete(&["Added"]), add(&new, "again")] {
+            change_it(&path, Some("secret"), &changes).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            for name in ["brandnew", "Folder", "empty", "again"] {
+                assert!(!bytes.windows(2 * name.len()).any(|part| part == wide(name)), "{name}");
+            }
+            match (hidden, Archive::open(&path)) {
+                ("on", Err(Error::PasswordNeeded)) => {}
+                ("off", Ok(archive)) => assert!(archive.locked()),
+                (_, result) => panic!("{hidden}: {:?}", result.err()),
+            }
+            assert!(nanazip("t", &path, "secret").0);
+            assert!(!nanazip("t", &path, "wrong").0);
+        }
+        let everything: Vec<_> = names(&path, Some("secret"));
+        let top = everything.iter().map(|name| name.split('/').next().unwrap());
+        change_it(&path, Some("secret"), &delete(&top.collect::<Vec<_>>())).unwrap();
+        assert_eq!(names(&path, (hidden == "on").then_some("secret")), [""; 0]);
+        assert_eq!(Archive::open(&path).is_err(), hidden == "on");
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+/// The compressed data of each block.
+fn blocks(path: &Path) -> HashSet<Vec<u8>> {
+    let bytes = fs::read(path).unwrap();
+    let mut file = File::open(path).unwrap();
+    let places: Vec<(u64, u64)> = if path.extension().unwrap() == "7z" {
+        let archive = sevenz_rust2::Archive::read(&mut file, &"".into()).unwrap();
+        let starts = archive.stream_map.pack_stream_offsets().iter();
+        let starts = starts.map(|start| 32 + archive.pack_pos() + start);
+        starts.zip(archive.pack_sizes().iter().copied()).collect()
+    } else {
+        let index = read_index(&mut file).unwrap();
+        index.blocks.iter().map(|block| (block.offset, block.packed_len.into())).collect()
+    };
+    places.into_iter().map(|(at, len)| bytes[at as usize..][..len as usize].to_vec()).collect()
+}
+
+#[test]
+fn other_blocks_are_only_copied() {
+    for ending in ["7z", "zipit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, path) = (dir.path().join("src"), dir.path().join(format!("a.{ending}")));
+        fs::create_dir(&src).unwrap();
+        for number in 0..60 {
+            let data = hex_noise(&number.to_string(), 400_000);
+            fs::write(src.join(format!("{number}.txt")), data).unwrap();
+        }
+        pack_as(std::slice::from_ref(&src), &path, None);
+        let before = blocks(&path);
+        assert!(before.len() >= 2, "{ending}: {}", before.len());
+        // Another mode would compress them differently.
+        let opts = PackOptions { mode: Mode::Balanced, ..options() };
+        change(&open(&path, None), &delete(&["50.txt"]), &opts, &()).unwrap();
+        let after = blocks(&path);
+        assert_eq!(before.difference(&after).count(), 1, "{ending}");
+        assert_eq!(after.difference(&before).count(), 1, "{ending}");
+        fs::remove_file(src.join("50.txt")).unwrap();
+        same_folder_dates(&src);
+        everybody_reads(&path, None, &src);
+    }
+}
+
+#[test]
+fn a_zipit_still_stores_everything_once() {
+    for key in [None, Some("secret")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, path) = (dir.path().join("src"), dir.path().join("a.zipit"));
+        fs::create_dir(&src).unwrap();
+        let data = noise("same", 3_000_000);
+        for (name, data) in [("1", &data[..]), ("2", &data), ("3", b"another")] {
+            fs::write(src.join(name), data).unwrap();
+        }
+        pack_as(std::slice::from_ref(&src), &path, key);
+        let size = || fs::metadata(&path).unwrap().len();
+        let before = size();
+        change_it(&path, key, &delete(&["1"])).unwrap();
+        assert!(size() <= before);
+        change_it(&path, key, &add(&src.join("1"), "copy")).unwrap();
+        assert!(size() < before + 1000, "{} {before}", size());
+        let dest = dir.path().join("out");
+        zipit_extract(&path, key, &dest);
+        assert!(fs::read(dest.join("2")).unwrap() == data);
+        assert!(fs::read(dest.join("copy/1")).unwrap() == data);
+        change_it(&path, key, &delete(&["2", "copy"])).unwrap();
+        assert!(size() < 1000, "{}", size());
+    }
+}
+
+/// With the same one, the encryption of a new archive would give away what differs.
+#[test]
+fn a_changed_zipit_has_a_new_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, path) = (dir.path().join("src"), dir.path().join("a.zipit"));
+    tiny_tree(&src);
+    pack_as(std::slice::from_ref(&src), &path, Some("secret"));
+    let salt = || fs::read(&path).unwrap()[16..32].to_vec();
+    let before = salt();
+    change_it(&path, Some("secret"), &rename("a.txt", "b.txt")).unwrap();
+    assert_ne!(salt(), before);
+    assert!(matches!(Archive::open(&path), Err(Error::PasswordNeeded)));
+}
+
+/// Some 7z files have a single block that is much larger than the memory should be.
+#[test]
+fn a_7z_with_everything_in_one_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, path) = (dir.path().join("src"), dir.path().join("a.7z"));
+    write_tree(&src);
+    // Zipit's own blocks have 16 MB in this mode.
+    fs::write(src.join("huge.txt"), hex_noise("huge", 17_000_000)).unwrap();
+    fs::write(src.join("sound.bin"), noise("sound", 9_000_000)).unwrap();
+    fs::write(src.join("sound 2.bin"), noise("sound 2", 9_000_000)).unwrap();
+    same_folder_dates(&src);
+    for (method, key) in [("LZMA2", Some("secret")), ("PPMd", None)] {
+        let method = format!("-m0={method}");
+        let mut args = vec!["a", "-ms=on", "-mqs=off", "-mx=1", &method];
+        args.extend(key.map(|_| "-psecret"));
+        assert!(run("7z", &args, &[&path, &src.join("*")]).0);
+        change_it(&path, key, &delete(&["private.txt", "Folder/old/1.txt"])).unwrap();
+        let expected = dir.path().join("expected");
+        let copy = |from: &Path| {
+            let to = expected.join(from.strip_prefix(&src).unwrap());
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(from, to).unwrap();
+        };
+        for file in walkdir::WalkDir::new(&src).into_iter().map(|file| file.unwrap()) {
+            match file.file_name().to_str().unwrap() {
+                "private.txt" | "1.txt" => {}
+                "nothing here" => fs::create_dir_all(expected.join("nothing here")).unwrap(),
+                _ if file.file_type().is_file() => copy(file.path()),
+                _ => {}
+            }
+        }
+        same_folder_dates(&expected);
+        everybody_reads(&path, key, &expected);
+        let archive = sevenz_rust2::Archive::open_with_password(&path, &key.unwrap_or("").into());
+        let sizes = archive.unwrap().blocks.into_iter().map(|block| block.get_unpack_size());
+        // Only the huge file.
+        assert_eq!(sizes.filter(|&size| size > 16 << 20).count(), 1);
+        fs::remove_dir_all(expected).unwrap();
+        fs::remove_file(&path).unwrap();
     }
 }
 

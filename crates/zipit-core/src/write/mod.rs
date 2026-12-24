@@ -3,12 +3,12 @@
 
 pub(crate) mod aes;
 mod deflate;
-mod pipeline;
-mod seven;
+pub(crate) mod pipeline;
+pub(crate) mod seven;
 pub(crate) mod split;
 pub(crate) mod tar;
 pub(crate) mod zip;
-mod zipit;
+pub(crate) mod zipit;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};

@@ -11,15 +11,15 @@ use crossbeam_channel::bounded;
 use crate::{Error, Progress, Result};
 
 /// Asked regularly during long work; returning true cancels it.
-pub(super) type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+pub(crate) type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
 
 /// Hands on a job. The number says how many bytes of the input had been read by then.
-pub(super) type Emit<'a, T> = &'a mut dyn FnMut(T, u64) -> Result<()>;
+pub(crate) type Emit<'a, T> = &'a mut dyn FnMut(T, u64) -> Result<()>;
 
 /// `read` makes the jobs, `work` does them on `workers` threads, and `write` gets the results
 /// in the order of the jobs, each with the number that came with its job. At most twice as
 /// many jobs as there are workers exist at any time.
-pub(super) fn run<T: Send, R: Send, P>(
+pub(crate) fn run<T: Send, R: Send, P>(
     (total, workers): (u64, usize),
     progress: &dyn Progress,
     read: impl FnOnce(Emit<T>, Stop) -> Result<P>,
@@ -120,7 +120,7 @@ struct Working<'a> {
 }
 
 /// One job's part of the work.
-pub(super) struct Part<'a> {
+pub(crate) struct Part<'a> {
     working: &'a Working<'a>,
     share: u64,
     /// How much of `share` is counted already.

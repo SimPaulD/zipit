@@ -94,7 +94,41 @@ fn open_and_extract_as(
         (vec!["one".into()], vec!["two".into()])
     );
     let report = result?;
-    Ok((files_in(&dest), report.skipped))
+    let files = files_in(&dest);
+    fs::remove_dir_all(&dest).unwrap();
+    change_it(&archive, password.as_ref(), bytes, &files);
+    Ok((files, report.skipped))
+}
+
+/// Deletes something and adds something. That works, or the archive stays as it is. All other
+/// files must be the same.
+fn change_it(archive: &Archive, password: Option<&Password>, bytes: &[u8], files: &Files) {
+    let outer = tempfile::tempdir().unwrap();
+    let new = outer.path().join("brand new.txt");
+    fs::write(&new, "new").unwrap();
+    let entries = archive.entries();
+    let deleted = entries.get(bytes.len() % entries.len().max(1)).map(|entry| entry.path.clone());
+    let changes = zipit_core::Changes {
+        delete: deleted.into_iter().collect(),
+        add: vec![(new, String::new())],
+        ..Default::default()
+    };
+    let opts = PackOptions { threads: 2, ..PackOptions::new(Mode::Fast) };
+    let (path, dest) = (archive.path(), outer.path().join("dest"));
+    let result = zipit_core::change(archive, &changes, &opts, &());
+    assert_eq!(listing(path.parent().unwrap()).len(), 1, "{:?}", result.err());
+    if result.is_err() {
+        assert!(fs::read(path).unwrap() == bytes);
+        return;
+    }
+    let archive = Archive::open_with(path, password, &()).unwrap();
+    extract(&archive, &dest, &ExtractOptions { threads: 2, ..Default::default() }, &()).unwrap();
+    let changed = files_in(&dest);
+    assert_eq!(changed["brand new.txt"], b"new");
+    for (name, data) in &changed {
+        // What was deleted may have been in the way of another file.
+        assert!(files.get(name).is_none_or(|before| before == data), "{name}");
+    }
 }
 
 fn files_in(root: &Path) -> Files {

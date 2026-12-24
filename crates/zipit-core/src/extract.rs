@@ -13,7 +13,7 @@ use rayon::prelude::*;
 
 use crate::codec::decompress_block;
 use crate::crypt::{Key, Place};
-use crate::format::{CUT_SHORT, Entry, EntryKind, Index, read_index_with};
+use crate::format::{BlockInfo, CUT_SHORT, Entry, EntryKind, Index, read_index_with};
 use crate::other::parts::{Origin, Parts};
 use crate::other::{self, Opened, Reader, Run, guarded};
 use crate::safe_path::fold_case;
@@ -38,7 +38,7 @@ pub struct Archive {
 }
 
 /// Where a `.zipit` is read from, and what opens its blocks.
-type Source<'a> = (&'a Parts, Option<&'a Key>);
+pub(crate) type Source<'a> = (&'a Parts, Option<&'a Key>);
 
 enum Content {
     Zipit(Parts, Option<Key>),
@@ -101,9 +101,9 @@ impl Archive {
             left_out: Vec::new(),
             web_mark: winfs::read_web_mark(path),
             origin: parts.origin(),
-            content: Content::Zipit(parts, key),
             has_lock: false,
-            password: RwLock::default(),
+            password: RwLock::new(password.filter(|_| key.is_some()).cloned()),
+            content: Content::Zipit(parts, key),
         })
     }
 
@@ -127,6 +127,14 @@ impl Archive {
         match &self.content {
             Content::Other(reader) => (&**reader as &dyn Any).downcast_ref(),
             Content::Zipit(..) => None,
+        }
+    }
+
+    /// Where the blocks of a `.zipit` are.
+    pub(crate) fn own(&self) -> Option<(Source<'_>, &Index)> {
+        match &self.content {
+            Content::Zipit(parts, key) => Some(((parts, key.as_ref()), &self.index)),
+            Content::Other(_) => None,
         }
     }
 
@@ -205,12 +213,19 @@ impl Archive {
         }
     }
 
-    fn read_block(&self, (parts, key): Source, number: u32) -> Result<Vec<u8>> {
+    fn read_block(&self, source: Source, number: u32) -> Result<Vec<u8>> {
+        let (block, packed) = self.packed_block(source, number)?;
+        unpack_block(block, &packed)
+    }
+
+    /// As it is in the archive, but without the encryption.
+    pub(crate) fn packed_block(
+        &self,
+        (parts, key): Source,
+        number: u32,
+    ) -> Result<(&BlockInfo, Vec<u8>)> {
         let missing = || Error::damaged("a block is missing");
         let block = self.index.blocks.get(number as usize).ok_or_else(missing)?;
-        if !block.filters.is_empty() {
-            return Err(Error::NewerVersion);
-        }
         let mut packed = vec![0; block.packed_len as usize];
         read_exact_at(parts, &mut packed, block.offset)
             .map_err(|e| other::problem(e).at(&self.path))?;
@@ -219,8 +234,15 @@ impl Archive {
         {
             return Err(Error::damaged("a block was changed"));
         }
-        decompress_block(block.method, &packed, block.raw_len, &block.hash)
+        Ok((block, packed))
     }
+}
+
+pub(crate) fn unpack_block(block: &BlockInfo, packed: &[u8]) -> Result<Vec<u8>> {
+    if !block.filters.is_empty() {
+        return Err(Error::NewerVersion);
+    }
+    decompress_block(block.method, packed, block.raw_len, &block.hash)
 }
 
 #[derive(Clone, Debug)]

@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::pipeline::{self, Emit, Part, Stop};
 use super::{Target, Written};
-use crate::builder::{BlockBuilder, RawBlock, table_memory};
+use crate::builder::{BlockBuilder, Known, RawBlock, table_memory};
 use crate::codec::{PackedBlock, compress_block, store_block, workers_for};
 use crate::crypt::{Key, Place};
 use crate::format::{
@@ -15,99 +15,157 @@ use crate::format::{
     write_index_with,
 };
 use crate::scan::{ItemKind, Scan};
-use crate::{Error, Mode, PackOptions, Progress, Result, Skipped};
+use crate::{Error, Mode, PackOptions, Password, Progress, Result, Skipped};
 
 pub(super) fn write(
     scan: Scan,
-    mut out: &mut dyn Target,
+    out: &mut dyn Target,
     opts: &PackOptions,
     progress: &dyn Progress,
 ) -> Result<Written> {
-    let key = opts.password.as_ref().map(new_key).transpose()?;
-    let start = match &key {
-        Some(key) => {
-            out.write_all(key.start())?;
-            key.start().len() as u64
-        }
-        None => {
-            write_header(&mut out)?;
-            HEADER_LEN
-        }
-    };
-    let how = (opts, key.as_ref());
-    let (index, skipped, unreadable) = write_blocks(scan, out, how, start, progress)?;
-    let end = index.blocks.last().map_or(start, |b| b.offset + u64::from(b.packed_len));
-    write_index_with(&mut out, &index, end, key.as_ref())?;
-    let sizes = index.entries.iter().filter_map(Entry::file_size);
-    let (files, raw_bytes) = sizes.fold((0, 0), |(n, sum), size| (n + 1, sum + size));
-    let entries = index.entries.len() as u64;
-    Ok(Written { entries, files, raw_bytes, skipped, unreadable, hash: None })
+    let mut archive = Unfinished::new(out, opts.password.as_ref())?;
+    archive.add_files(scan, Known::default(), 0, opts, progress)?;
+    archive.finish()
 }
 
-type Packed = (Index, Vec<Skipped>, bool);
+/// A new archive without its list.
+pub(crate) struct Unfinished<'a, W: Write + Send + ?Sized> {
+    pub blocks: Blocks<'a, W>,
+    pub key: Option<Key>,
+    pub entries: Vec<Entry>,
+    pub chunks: Vec<ChunkRef>,
+    skipped: Vec<Skipped>,
+    unreadable: bool,
+}
 
-fn write_blocks(
-    scan: Scan,
-    out: &mut (impl Write + Send + ?Sized),
-    (opts, key): (&PackOptions, Option<&Key>),
-    mut offset: u64,
-    progress: &dyn Progress,
-) -> Result<Packed> {
-    let total = scan.total_bytes;
-    let for_blocks = opts.memory_limit.saturating_sub(table_memory(total));
-    let workers = workers_for(opts.mode, opts.threads, for_blocks);
-    let mut blocks: Vec<BlockInfo> = Vec::new();
-    let (mut index, skipped, unreadable) = pipeline::run(
-        (total, workers),
-        progress,
-        |emit, stop| read_files(scan, opts.mode, emit, stop),
-        |(number, block), part| {
-            let mut packed = compress(&block, opts.mode, part)?;
-            if let Some(key) = key {
-                key.seal(Place::Block(number), &mut packed.data)?;
+pub(crate) struct Blocks<'a, W: Write + Send + ?Sized> {
+    out: &'a mut W,
+    pub at: u64,
+    pub list: Vec<BlockInfo>,
+}
+
+impl<W: Write + Send + ?Sized> Blocks<'_, W> {
+    /// The place and the packed length of `block` are found out here.
+    pub fn put(&mut self, block: BlockInfo, packed: &[u8]) -> Result<()> {
+        self.out.write_all(packed)?;
+        let packed_len = packed.len() as u32;
+        self.list.push(BlockInfo { offset: self.at, packed_len, ..block });
+        self.at += u64::from(packed_len);
+        Ok(())
+    }
+}
+
+impl<'a, W: Write + Send + ?Sized> Unfinished<'a, W> {
+    pub fn new(out: &'a mut W, password: Option<&Password>) -> Result<Self> {
+        let key = password.map(new_key).transpose()?;
+        let at = match &key {
+            Some(key) => {
+                out.write_all(key.start())?;
+                key.start().len() as u64
             }
-            Ok(packed)
-        },
-        |packed, read| {
-            out.write_all(&packed.data)?;
-            let packed_len = packed.data.len() as u32;
-            blocks.push(BlockInfo {
-                offset,
-                packed_len,
-                raw_len: packed.raw_len,
-                method: packed.method as u8,
-                filters: Vec::new(),
-                hash: packed.hash,
-            });
-            offset += u64::from(packed_len);
-            progress.update(read.min(total), total, offset);
-            Ok(())
-        },
-    )?;
-    index.blocks = blocks;
-    Ok((index, skipped, unreadable))
+            None => {
+                write_header(out)?;
+                HEADER_LEN
+            }
+        };
+        Ok(Self {
+            blocks: Blocks { out, at, list: Vec::new() },
+            key,
+            entries: Vec::new(),
+            chunks: Vec::new(),
+            skipped: Vec::new(),
+            unreadable: false,
+        })
+    }
+
+    /// `known` is what the archive holds already, and `size` that of the files in it.
+    pub fn add_files(
+        &mut self,
+        scan: Scan,
+        known: Known,
+        size: u64,
+        opts: &PackOptions,
+        progress: &dyn Progress,
+    ) -> Result<()> {
+        let total = scan.total_bytes;
+        let all = size.saturating_add(total);
+        let for_blocks = opts.memory_limit.saturating_sub(table_memory(all));
+        let workers = workers_for(opts.mode, opts.threads, for_blocks);
+        let builder = BlockBuilder::new(opts.mode.block_size(), all, known);
+        let (key, blocks) = (self.key.as_ref(), &mut self.blocks);
+        let read = pipeline::run(
+            (total, workers),
+            progress,
+            |emit, stop| read_files(scan, builder, emit, stop),
+            |block, part| {
+                let mut packed = compress(&block.data, opts.mode, part)?;
+                if let Some(key) = key {
+                    key.seal(Place::Block(block.id.into()), &mut packed.data)?;
+                }
+                Ok(packed)
+            },
+            |packed, read| {
+                blocks.put(info(&packed), &packed.data)?;
+                progress.update(read.min(total), total, blocks.at);
+                Ok(())
+            },
+        )?;
+        self.entries.extend(read.entries);
+        self.chunks = read.chunks;
+        self.skipped.extend(read.skipped);
+        self.unreadable |= read.unreadable;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Written> {
+        let Self { blocks, key, entries, chunks, skipped, unreadable } = self;
+        let index = Index { blocks: blocks.list, chunks, entries };
+        write_index_with(blocks.out, &index, blocks.at, key.as_ref())?;
+        let mut written = Written { skipped, unreadable, ..Default::default() };
+        index.entries.iter().for_each(|entry| written.add(entry.file_size()));
+        Ok(written)
+    }
 }
 
-fn compress(block: &RawBlock, mode: Mode, part: &Part) -> Result<PackedBlock> {
+/// What the list says about a block, apart from its place.
+pub(crate) fn info(packed: &PackedBlock) -> BlockInfo {
+    BlockInfo {
+        offset: 0,
+        packed_len: 0,
+        raw_len: packed.raw_len,
+        method: packed.method as u8,
+        filters: Vec::new(),
+        hash: packed.hash,
+    }
+}
+
+pub(crate) fn compress(data: &[u8], mode: Mode, part: &Part) -> Result<PackedBlock> {
     let finished = Cell::new(0);
     let compress = || {
-        compress_block(&block.data, mode, &|bytes| {
+        compress_block(data, mode, &|bytes| {
             finished.set(finished.get() + bytes);
-            part.done(finished.get(), block.data.len() as u64)
+            part.done(finished.get(), data.len() as u64)
         })
     };
     // A block that crashes the compressor can still be stored as it is.
-    catch_unwind(AssertUnwindSafe(compress)).unwrap_or_else(|_| Ok(store_block(&block.data)))
+    catch_unwind(AssertUnwindSafe(compress)).unwrap_or_else(|_| Ok(store_block(data)))
 }
 
-fn read_files(scan: Scan, mode: Mode, emit: Emit<(u64, RawBlock)>, stop: Stop) -> Result<Packed> {
+struct Files {
+    entries: Vec<Entry>,
+    chunks: Vec<ChunkRef>,
+    skipped: Vec<Skipped>,
+    unreadable: bool,
+}
+
+fn read_files(
+    scan: Scan,
+    mut builder: BlockBuilder,
+    emit: Emit<RawBlock>,
+    stop: Stop,
+) -> Result<Files> {
     let read = Cell::new(0);
-    let mut count = 0;
-    let mut emit = |block| {
-        count += 1;
-        emit((count - 1, block), read.get())
-    };
-    let mut builder = BlockBuilder::new(mode.block_size(), scan.total_bytes);
+    let mut emit = |block| emit(block, read.get());
     let mut entries = Vec::with_capacity(scan.items.len());
     let (mut skipped, mut unreadable) = (scan.skipped, scan.unreadable);
     let mut group = None;
@@ -147,8 +205,8 @@ fn read_files(scan: Scan, mode: Mode, emit: Emit<(u64, RawBlock)>, stop: Stop) -
             hidden: item.hidden,
         });
     }
-    let chunks: Vec<ChunkRef> = builder.finish(&mut emit)?;
-    Ok((Index { blocks: Vec::new(), chunks, entries }, skipped, unreadable))
+    let chunks = builder.finish(&mut emit)?;
+    Ok(Files { entries, chunks, skipped, unreadable })
 }
 
 /// Adds up the bytes read from every file, and stops reading when asked to.
@@ -200,7 +258,9 @@ mod tests {
         for left in [0, 9_000_000] {
             let scan = scan(&[dir.path().to_path_buf()], &[], &()).unwrap();
             let opts = PackOptions::new(Mode::Fast);
-            let result = write_blocks(scan, &mut Full { left }, (&opts, None), 16, &());
+            let mut full = Full { left: left + 16 };
+            let mut archive = Unfinished::new(&mut full, None).unwrap();
+            let result = archive.add_files(scan, Known::default(), 0, &opts, &());
             let Err(Error::Io { source, .. }) = result else { panic!("not an error: {left}") };
             assert_eq!(source.kind(), io::ErrorKind::StorageFull);
         }

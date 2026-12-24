@@ -268,7 +268,14 @@ pub fn password(text: &str) -> Password {
 
 /// Returns whether it went well, and what it said.
 pub fn run(program: &str, args: &[&str], paths: &[&Path]) -> (bool, String) {
-    let output = Command::new(program).args(args).args(paths).output();
+    const INVALID_PARAMETER: i32 = 87;
+    let start = || Command::new(program).args(args).args(paths).output();
+    // Windows sometimes fails to start programs from its store, for no reason of ours.
+    let again = |e: std::io::Error| match e.raw_os_error() {
+        Some(INVALID_PARAMETER) => start(),
+        _ => Err(e),
+    };
+    let output = start().or_else(again);
     let output = output.unwrap_or_else(|e| panic!("these tests need {program}: {e}"));
     let text = [output.stdout, output.stderr].concat();
     (output.status.success(), String::from_utf8_lossy(&text).into_owned())
@@ -351,11 +358,15 @@ pub fn everybody_reads(archive: &Path, key: Option<&str>, folder: &Path) {
             zipit_extract(archive, key, &ours);
             assert_eq!(compare_trees(folder, &ours), Ok(()), "zipit");
         });
+        let kind = PackKind::from_name(archive);
+        if kind == Some(PackKind::Zipit) {
+            return;
+        }
         s.spawn(|| {
             nanazip_extract(archive, key.unwrap_or(""), &theirs);
             assert_eq!(compare_trees(folder, &theirs), Ok(()), "NanaZip");
         });
-        match PackKind::from_name(archive) {
+        match kind {
             Some(PackKind::Zip) if key.is_none() => {
                 s.spawn(|| python_reads(archive, folder));
             }

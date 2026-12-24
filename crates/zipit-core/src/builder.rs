@@ -31,7 +31,7 @@ pub fn table_memory(total_bytes: u64) -> u64 {
     total_bytes / average_chunk(total_bytes) as u64 * PER_CHUNK
 }
 
-/// A full block of original data, ready to compress. Ids count up from 0.
+/// A full block of original data, ready to compress. Ids count up.
 pub struct RawBlock {
     pub id: u32,
     pub data: Vec<u8>,
@@ -49,18 +49,28 @@ pub struct BlockBuilder {
     chunks: Vec<ChunkRef>,
 }
 
+/// What an archive holds already.
+#[derive(Default)]
+pub struct Known {
+    pub blocks: u32,
+    pub chunks: Vec<ChunkRef>,
+    /// The BLAKE3 hash of each chunk that may be used again, and its number.
+    pub seen: HashMap<[u8; 32], u32>,
+}
+
 impl BlockBuilder {
-    /// `total_bytes` is the size of all files together, as far as it is known.
-    pub fn new(block_size: usize, total_bytes: u64) -> Self {
+    /// `total_bytes` is the size of all files together, as far as it is known. The first
+    /// block gets the number after those that are `known`.
+    pub fn new(block_size: usize, total_bytes: u64, known: Known) -> Self {
         let average_chunk = average_chunk(total_bytes);
         assert!(block_size >= 4 * average_chunk, "a chunk must fit into a block");
         Self {
             block_size,
             average_chunk,
             current: Vec::new(),
-            next_block: 0,
-            seen: HashMap::new(),
-            chunks: Vec::new(),
+            next_block: known.blocks,
+            seen: known.seen,
+            chunks: known.chunks,
         }
     }
 
@@ -166,7 +176,7 @@ mod tests {
             blocks.push(b.data);
             Ok(())
         };
-        let mut builder = BlockBuilder::new(block_size, 0);
+        let mut builder = BlockBuilder::new(block_size, 0, Known::default());
         let files =
             inputs.iter().map(|i| builder.add_file(*i, &mut emit).unwrap().unwrap()).collect();
         let chunks = builder.finish(&mut emit).unwrap();
@@ -274,7 +284,7 @@ mod tests {
             blocks.push(b.data);
             Ok(())
         };
-        let mut builder = BlockBuilder::new(MIB, 0);
+        let mut builder = BlockBuilder::new(MIB, 0, Known::default());
         let broken = builder.add_file((&data[..]).chain(Broken), &mut emit).unwrap();
         assert_eq!(broken.unwrap_err().to_string(), "bad sector");
         let (size, runs) = builder.add_file(&data[..], &mut emit).unwrap().unwrap();
@@ -290,7 +300,7 @@ mod tests {
             blocks.push(b.data);
             Ok(())
         };
-        let mut builder = BlockBuilder::new(MIB, 0);
+        let mut builder = BlockBuilder::new(MIB, 0, Known::default());
         builder.add_file(&b"first"[..], &mut emit).unwrap().unwrap();
         builder.end_group(&mut emit).unwrap();
         builder.end_group(&mut emit).unwrap();

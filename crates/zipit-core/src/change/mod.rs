@@ -4,8 +4,10 @@
 //! what stays without compressing it again where the type allows that. Only when it is
 //! checked does it take the place of the old one.
 
+mod seven;
 mod tar;
 mod zip;
+mod zipit;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -96,7 +98,9 @@ pub fn cant_change(archive: &Archive) -> Option<CantChange> {
 /// The type that the new archive gets.
 fn type_of(kind: Kind) -> Option<PackKind> {
     Some(match kind {
+        Kind::Zipit => PackKind::Zipit,
         Kind::Zip => PackKind::Zip,
+        Kind::SevenZip => PackKind::SevenZip,
         Kind::Tar => PackKind::Tar,
         Kind::Gz => PackKind::TarGz,
         Kind::Bz2 => PackKind::TarBz2,
@@ -128,7 +132,9 @@ fn rewrite(
     progress: &dyn Progress,
 ) -> Result<Written> {
     match opts.kind {
+        PackKind::Zipit => zipit::rewrite(old, plan, out, opts, progress),
         PackKind::Zip => zip::rewrite(old, plan, out, opts, progress),
+        PackKind::SevenZip => seven::rewrite(old, plan, out, opts, progress),
         _ => tar::rewrite(old, plan, out, opts, progress),
     }
 }
