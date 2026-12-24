@@ -69,6 +69,8 @@ pub struct PackReport {
     pub beside: Option<PathBuf>,
     pub parts: usize,
     pub files: u64,
+    /// How many of them were put in now. All, unless an archive was changed.
+    pub added: u64,
     pub raw_bytes: u64,
     pub packed_bytes: u64,
     pub skipped: Vec<Skipped>,
@@ -251,6 +253,7 @@ fn pack_up_to(
         beside,
         parts,
         files: packed_files,
+        added: packed_files,
         raw_bytes,
         packed_bytes,
         skipped,

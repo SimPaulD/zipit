@@ -421,3 +421,91 @@ fn a_folder_with_the_archives_name_is_not_doubled() {
     assert_eq!(zipit(dir.path(), &["extract", "MyGame.tar", "-o", r"x\MyGame"]).0, 0);
     assert!(dir.path().join(r"x\MyGame\MyGame\readme.txt").is_file());
 }
+
+#[test]
+fn archives_can_be_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    game(dir.path());
+    for (name, data) in [("new.txt", "new"), ("photos/1.jpg", "one"), ("photos/2.jpg", "two")] {
+        fs::create_dir_all(dir.path().join("photos")).unwrap();
+        fs::write(dir.path().join(name), data).unwrap();
+    }
+    for archive in ["My Notes.zip", "My Notes.7z", "My Notes.zipit", "My Notes.tar.gz"] {
+        assert_eq!(zipit(dir.path(), &["pack", "MyGame", "-o", archive]).0, 0);
+        let files = || {
+            let (code, out, err) = zipit(dir.path(), &["list", archive]);
+            assert_eq!(code, 0, "{err}");
+            let lines = out.lines().filter(|line| !line.ends_with('/'));
+            let mut names: Vec<_> = lines.filter_map(|line| line.get(12..)).collect();
+            names.pop();
+            names.sort();
+            names.join(" ")
+        };
+        let run = |args: &[&str], said: &str| {
+            let (code, out, err) = zipit(dir.path(), args);
+            let size = fs::metadata(dir.path().join(archive)).unwrap().len();
+            let size = zipit_core::words::size(size);
+            assert_eq!((code, &*err), (0, ""), "{args:?}");
+            assert_eq!(out, format!("{said} {archive} is now {size}.\n"));
+        };
+        run(&["add", archive, "new.txt", r".\photos"], "Added 3 files.");
+        assert_eq!(files(), "data/level.bin new.txt photos/1.jpg photos/2.jpg readme.txt");
+        run(&["add", archive, "new.txt", "--to", r"data\deep\"], "Added 1 file.");
+        run(&["add", archive, "new.txt", "--overwrite"], "Added 1 file.");
+        run(&["delete", archive, r".\data\level.bin", "PHOTOS/"], "Deleted 3 files.");
+        assert_eq!(files(), "data/deep/new.txt new.txt readme.txt");
+        let said = "Renamed data/deep to more.";
+        run(&["rename", archive, r"data\deep\", "more"], said);
+        assert_eq!(files(), "more/new.txt new.txt readme.txt");
+        run(&["delete", archive, "data"], "Deleted 1 item.");
+    }
+}
+
+#[test]
+fn a_change_that_is_not_possible_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    game(dir.path());
+    assert_eq!(zipit(dir.path(), &["pack", "MyGame", "-o", "a.zip"]).0, 0);
+    fs::copy(sample("rar/rar.rar"), dir.path().join("a.rar")).unwrap();
+    let before = ["a.zip", "a.rar"].map(|name| fs::read(dir.path().join(name)).unwrap());
+    for (args, code, says) in [
+        (&["delete", "a.zip", "readme.txt", "none.txt"][..], 1, "none.txt"),
+        (&["rename", "a.zip", "none.txt", "b.txt"], 1, "none.txt"),
+        (&["rename", "a.zip", "readme.txt", "a:b"], 1, "a:b"),
+        (&["add", "a.zip", "not here"], 1, "not here"),
+        (&["add", "a.zip", r"MyGame\readme.txt"], 1, "--overwrite"),
+        (&["add", "a.zip"], 2, "PATHS"),
+        (&["delete", "a.zip"], 2, "PATHS"),
+        (&["delete", "none.zip", "a"], 1, "none.zip"),
+        (
+            &["delete", "a.rar", "x"],
+            1,
+            "zipit can't change .rar files, because only WinRAR may create them",
+        ),
+    ] {
+        let (got, out, err) = zipit(dir.path(), args);
+        assert_eq!((got, &*out), (code, ""), "{args:?}: {err}");
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+    let after = ["a.zip", "a.rar"].map(|name| fs::read(dir.path().join(name)).unwrap());
+    assert!(after == before);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn changing_a_locked_archive_asks_for_the_password() {
+    let dir = tempfile::tempdir().unwrap();
+    game(dir.path());
+    for archive in ["a.zip", "a.7z", "a.zipit"] {
+        let args = ["pack", "MyGame", "-o", archive, "--password"];
+        assert_eq!(zipit_with(dir.path(), &args, "secret\nsecret\n").0, 0);
+        let args = ["delete", archive, "readme.txt"];
+        let (code, _, err) = zipit_with(dir.path(), &args, "wrong\n");
+        assert_eq!(code, 1);
+        assert!(err.contains("That password is wrong."), "{err}");
+        let (code, _, err) = zipit_with(dir.path(), &args, "secret\n");
+        assert_eq!(code, 0, "{err}");
+        let (code, out, _) = zipit_with(dir.path(), &["test", archive], "secret\n");
+        assert!(code == 0 && out.starts_with("OK: 1 file,"), "{out}");
+    }
+}

@@ -19,7 +19,7 @@ use crate::format::{Entry, EntryKind};
 use crate::other::guarded;
 use crate::pack::{check, filled};
 use crate::safe_path::{fold_case, safe_join};
-use crate::scan::{ItemKind, Scan, scan_into};
+use crate::scan::{ItemKind, Scan, ScanItem, scan_into};
 use crate::write::split::{Output, left};
 use crate::write::{Target, Written};
 use crate::{
@@ -56,7 +56,7 @@ pub enum CantChange {
 impl fmt::Display for CantChange {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
-            Self::Rar => "only WinRAR may change .rar files",
+            Self::Rar => "zipit can't change .rar files, because only WinRAR may create them",
             Self::SingleFile => "this file isn't an archive, but a single compressed file",
             Self::Split => "this archive has several parts, and zipit can't change those",
             Self::Program => "zipit can't change self-extracting archives",
@@ -190,6 +190,8 @@ fn change_with(
     let kept: u64 = plan.keep.iter().filter_map(size).fold(0, u64::saturating_add);
     let total = kept.saturating_add(plan.add.total_bytes);
 
+    let is_file = |item: &&ScanItem| matches!(item.kind, ItemKind::File { .. });
+    let added = plan.add.items.iter().filter(is_file).count() as u64;
     let file = Output::create(&path, None)?;
     let (finished, written) =
         filled(file, &path, |file| guarded(|| rewrite(archive, plan, file, opts, progress)))?;
@@ -209,6 +211,7 @@ fn change_with(
         beside: None,
         parts: 1,
         files: written.files,
+        added,
         raw_bytes: written.raw_bytes,
         packed_bytes,
         skipped: written.skipped,
@@ -402,7 +405,7 @@ impl Progress for Shifted<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan::{FileKind, ScanItem};
+    use crate::scan::FileKind;
     use std::fs;
 
     fn entry(path: &str) -> Entry {

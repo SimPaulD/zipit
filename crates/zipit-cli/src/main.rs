@@ -11,13 +11,13 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
-use zipit_core::format::EntryKind;
+use zipit_core::format::{Entry, EntryKind};
 use zipit_core::names::{default_archive, default_folder, from_shell, has_double_folder};
 use zipit_core::winfs::read_hidden_line;
 use zipit_core::words::{count, part_size, saving, size};
 use zipit_core::{
-    Archive, Error, Existing, ExtractOptions, Mode, Originals, PackKind, PackOptions, Password,
-    Progress, Skipped, extract, pack, starter, test_archive,
+    Archive, Changes, Error, Existing, ExtractOptions, Mode, Originals, PackKind, PackOptions,
+    Password, Progress, Skipped, cant_change, change, extract, pack, starter, test_archive,
 };
 
 /// Packs files and folders into small archives, and extracts archives of many types.
@@ -75,6 +75,33 @@ enum Command {
     List { archive: PathBuf },
     /// Check an archive for damage without extracting it
     Test { archive: PathBuf },
+    /// Add files or folders to an archive
+    Add {
+        archive: PathBuf,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// The folder in the archive to put them into [default: the top]
+        #[arg(long, value_name = "FOLDER", default_value = "", hide_default_value = true)]
+        to: String,
+        /// Replace files that are in the archive already
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Delete files or folders from an archive
+    Delete {
+        archive: PathBuf,
+        /// As `zipit list` shows them
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Rename or move a file or folder in an archive
+    Rename {
+        archive: PathBuf,
+        /// As `zipit list` shows it
+        old: String,
+        /// The new name, together with the folder it is in
+        new: String,
+    },
 }
 
 #[derive(Clone, Copy, Default, ValueEnum)]
@@ -134,6 +161,20 @@ fn main() -> ExitCode {
         }
         Command::List { archive } => run_list(&from_shell(archive)),
         Command::Test { archive } => run_test(&from_shell(archive)),
+        Command::Add { archive, paths, to, overwrite } => {
+            let to = path_in_archive(&to);
+            let add = paths.into_iter().map(|path| (from_shell(path), to.clone())).collect();
+            let changes = Changes { add, replace: overwrite, ..Default::default() };
+            run_change(&from_shell(archive), &changes)
+        }
+        Command::Delete { archive, paths } => {
+            let delete = paths.iter().map(|path| path_in_archive(path)).collect();
+            run_change(&from_shell(archive), &Changes { delete, ..Default::default() })
+        }
+        Command::Rename { archive, old, new } => {
+            let rename = vec![(path_in_archive(&old), path_in_archive(&new))];
+            run_change(&from_shell(archive), &Changes { rename, ..Default::default() })
+        }
     };
     match outcome {
         Ok(skipped) if skipped.is_empty() => ExitCode::SUCCESS,
@@ -342,11 +383,7 @@ fn run_extract(
     let without_top = !is_named && has_double_folder(archive.entries(), &dest);
     let what = if only.is_empty() { contents(&archive) } else { only.join(", ") };
     println!("Extracting {what} to {}", shown(&absolute(&dest)));
-    let without_dot = |name: String| {
-        let name = name.replace('\\', "/");
-        name.strip_prefix("./").unwrap_or(&name).to_owned()
-    };
-    let only = only.into_iter().map(without_dot).collect();
+    let only = only.iter().map(|path| path_in_archive(path)).collect();
     let bar = Bar::new();
     let options = ExtractOptions { only, without_top, existing, ..Default::default() };
     let report = extract(&archive, &dest, &options, &bar);
@@ -368,6 +405,57 @@ fn run_extract(
         done += &format!(", and kept {}", count(report.kept_existing, "existing file"));
     }
     println!("{done}");
+    Ok(report.skipped)
+}
+
+/// The way archives write it, from the way people type it.
+fn path_in_archive(typed: &str) -> String {
+    let path = typed.replace('\\', "/");
+    let path = path.strip_prefix("./").unwrap_or(&path);
+    path.trim_end_matches('/').to_owned()
+}
+
+fn run_change(path: &Path, changes: &Changes) -> Outcome {
+    // Nobody should have to type a password for nothing.
+    let archive = open(path, false)?;
+    if let Some(why) = cant_change(&archive) {
+        return Err(explain(Error::CantChange(why), path));
+    }
+    if archive.locked() {
+        let unlocked = read_password("Password: ").and_then(|password| archive.unlock(&password));
+        unlocked.map_err(|e| explain(e, path))?;
+    }
+    let is_file = |entry: &&Entry| entry.file_size().is_some();
+    let before = archive.entries().iter().filter(is_file).count() as u64;
+    let bar = Bar::new();
+    let report = change(&archive, changes, &PackOptions::new(Mode::Balanced), &bar);
+    bar.0.finish_and_clear();
+    let report = report.map_err(|e| match e {
+        Error::WouldOverwrite(files) => {
+            let head = format!("{} already in the archive", count(files.len() as u64, "file"));
+            Failure::Failed(listed(
+                &head,
+                &files,
+                "Nothing was changed. --overwrite replaces them.",
+            ))
+        }
+        Error::OutputIsInput(_) => Failure::Failed("An archive can't be put into itself.".into()),
+        e => explain(e, path),
+    })?;
+    // Folders may hold no files.
+    let number = |files: u64, items: usize| match files {
+        0 => count(items as u64, "item"),
+        files => count(files, "file"),
+    };
+    let done = if let Some((old, new)) = changes.rename.first() {
+        format!("Renamed {} to {}", shown(Path::new(old)), shown(Path::new(new)))
+    } else if changes.delete.is_empty() {
+        format!("Added {}", number(report.added, changes.add.len()))
+    } else {
+        format!("Deleted {}", number(before.saturating_sub(report.files), changes.delete.len()))
+    };
+    let name = shown(path.file_name().map_or(path, Path::new));
+    println!("{done}. {name} is now {}.", size(report.packed_bytes));
     Ok(report.skipped)
 }
 

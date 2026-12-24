@@ -131,7 +131,7 @@ fn everything_at_once() {
             assert_eq!(listing(dir.path()), [&format!("a.{ending}"), "new", "src"]);
             assert_eq!((report.path.as_path(), report.files), (out.as_path(), 8), "{ending}");
             assert_eq!(report.packed_bytes, fs::metadata(&out).unwrap().len());
-            assert_eq!(report.skipped, []);
+            assert_eq!((report.added, report.skipped), (4, vec![]));
 
             fs::remove_file(src.join("private.txt")).unwrap();
             fs::remove_dir_all(src.join("Folder/old")).unwrap();
