@@ -7,6 +7,7 @@ mod error;
 mod extract;
 pub mod format;
 pub mod names;
+mod originals;
 pub mod other;
 mod pack;
 pub mod safe_path;
@@ -20,6 +21,7 @@ use std::path::PathBuf;
 
 pub use error::{Error, Result};
 pub use extract::{Archive, ExtractOptions, extract, test_archive};
+pub use originals::Originals;
 pub use other::{Kind, NO_DATE, Password};
 pub use pack::{PackOptions, PackReport, pack};
 pub use sink::{Existing, ExtractReport};

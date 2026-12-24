@@ -5,13 +5,15 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::names::another_name;
+use crate::originals::{Snapshot, move_away};
 use crate::other::parts::{Parts, is_part_of_archive};
 use crate::other::unpacked_size;
 use crate::scan::{ItemKind, Scan, ScanItem, scan};
 use crate::write::split::{Output, UNFINISHED, existing, unfinished};
 use crate::write::{self, PackKind, Target, Written};
 use crate::{
-    Archive, Error, Kind, Mode, Password, Progress, Result, Skipped, go_on, test_archive, winfs,
+    Archive, Error, Kind, Mode, Originals, Password, Progress, Result, Skipped, go_on,
+    test_archive, winfs,
 };
 
 #[derive(Clone, Debug)]
@@ -26,6 +28,8 @@ pub struct PackOptions {
     /// The size of each part, if there should be several: `a.7z.001`, `a.7z.002` and so on.
     /// An archive that fits into one becomes an ordinary file.
     pub split: Option<u64>,
+    /// Move what was packed to the recycle bin afterwards, if nothing can be lost by that.
+    pub recycle: bool,
 }
 
 impl PackOptions {
@@ -39,6 +43,7 @@ impl PackOptions {
             memory_limit: winfs::total_ram() / 2,
             overwrite: false,
             split: None,
+            recycle: false,
         }
     }
 }
@@ -55,6 +60,7 @@ pub struct PackReport {
     pub raw_bytes: u64,
     pub packed_bytes: u64,
     pub skipped: Vec<Skipped>,
+    pub originals: Originals,
 }
 
 /// Packs `inputs` into a new archive at `out`.
@@ -120,6 +126,7 @@ fn pack_with(
     let mut file = Output::create(out, opts.split)?;
 
     let total = scan.total_bytes;
+    let packed = opts.recycle.then(|| Snapshot::of(&scan));
     let written = write(scan, &mut file, opts, progress).map_err(|e| match e {
         Error::Io { path, source } => real_problem(source, path).at(out).or_gone(folder, out),
         e => e,
@@ -128,7 +135,11 @@ fn pack_with(
     let finished = file.finish().map_err(io_error)?;
     let packed_bytes = finished.len;
     // Its blocks were checked one by one while packing.
-    if opts.kind != PackKind::Zipit {
+    if opts.kind != PackKind::Zipit || opts.recycle {
+        if opts.recycle {
+            // The copy in the memory proves nothing about the one on the disk.
+            finished.paths().try_for_each(winfs::forget_cached).map_err(io_error)?;
+        }
         check(finished.path(), opts, &written, progress).map_err(|e| e.or_gone(folder, out))?;
     }
 
@@ -138,7 +149,18 @@ fn pack_with(
     let path = parts.first().cloned().unwrap_or(path);
     progress.update(total, total, packed_bytes);
     let Written { files, raw_bytes, skipped, .. } = written;
-    Ok(PackReport { path, parts: parts.len(), files, raw_bytes, packed_bytes, skipped })
+    let originals = match (packed, skipped.first()) {
+        (None, _) => Originals::Kept,
+        (Some(_), Some(skipped)) => {
+            let name = skipped.path.file_name().unwrap_or(skipped.path.as_os_str());
+            let reason = format!("{} couldn't be packed", name.to_string_lossy());
+            Originals::KeptBecause(reason)
+        }
+        (Some(packed), None) => {
+            move_away(inputs, packed, &parts, progress, &winfs::recycle_bin_room)
+        }
+    };
+    Ok(PackReport { path, parts: parts.len(), files, raw_bytes, packed_bytes, skipped, originals })
 }
 
 /// The output reports its own problems as I/O errors.
@@ -178,7 +200,7 @@ fn check(
     if let Some(hash) = written.hash {
         return if hash_of(path, progress)? == hash { Ok(()) } else { Err(incomplete()) };
     }
-    if !matches!(opts.kind, PackKind::Zip | PackKind::SevenZip) {
+    if !matches!(opts.kind, PackKind::Zipit | PackKind::Zip | PackKind::SevenZip) {
         return Ok(()); // A compressed tar has to be read completely to open it.
     }
     match test_archive(&archive, progress)?.first() {
@@ -228,6 +250,25 @@ mod tests {
         assert!(matches!(result, Err(Error::Io { path, .. }) if path == out));
         assert_eq!(seen.get(), 4, "three parts were begun");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Not even a `.zipit` whose blocks were all right in the memory.
+    #[test]
+    fn originals_stay_if_the_archive_is_damaged_on_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, out) = (dir.path().join("src"), dir.path().join("a.zipit"));
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("noise"), zipit_testkit::noise("disk", 100_000)).unwrap();
+        let opts = PackOptions { recycle: true, ..PackOptions::new(Mode::Fast) };
+        let result =
+            pack_with(std::slice::from_ref(&src), &out, &opts, &(), &|scan, file, o, p| {
+                let written = write::write(scan, file, o, p)?;
+                file.seek(io::SeekFrom::Start(50_000))?;
+                file.write_all(b"damaged")?;
+                Ok(written)
+            });
+        assert!(matches!(result, Err(Error::Damaged(_))), "{result:?}");
+        assert!(src.join("noise").exists() && !out.exists());
     }
 
     /// Whatever a library does wrong must be noticed before anybody relies on the archive.

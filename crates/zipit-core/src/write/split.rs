@@ -160,6 +160,10 @@ impl Finished {
         self.parts.first().and_then(|part| part.0.as_deref()).unwrap_or(Path::new(""))
     }
 
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.parts.iter().filter_map(|part| part.0.as_deref())
+    }
+
     /// Gives the archive its name and deletes what it replaces. Returns the names of all
     /// parts. If that fails, everything old is still there, and the new files are kept as
     /// they are, because making them may have taken hours.

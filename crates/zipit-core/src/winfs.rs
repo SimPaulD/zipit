@@ -1,6 +1,6 @@
 //! Every direct Windows API call in the engine lives here.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read};
 use std::marker::PhantomData;
@@ -18,17 +18,23 @@ use windows_sys::Win32::Globalization::{
     CP_ACP, CP_OEMCP, MultiByteToWideChar, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-    GetDiskFreeSpaceExW, MoveFileExW, SetFileInformationByHandle,
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_WRITE_ATTRIBUTES,
+    FileBasicInfo, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, MoveFileExW, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Console::{ENABLE_ECHO_INPUT, GetConsoleMode, SetConsoleMode};
 use windows_sys::Win32::System::Power::{
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx,
     TzSpecificLocalTimeToSystemTimeEx,
+};
+use windows_sys::Win32::UI::Shell::{
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+    SHFILEOPSTRUCTW, SHFileOperationW,
 };
 
 use crate::other::NO_DATE;
@@ -240,6 +246,101 @@ pub fn remove(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+/// Makes sure that the file is read from the disk next time, not from memory. Windows
+/// forgets its copy when a file is opened this way and nobody else has it open.
+pub fn forget_cached(path: &Path) -> io::Result<()> {
+    OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path).map(|_| ())
+}
+
+/// How many bytes fit into the recycle bin that this path would go to. Nothing if there
+/// is none, or if the user has turned it off: Windows would delete the files for good.
+pub fn recycle_bin_room(path: &Path) -> Option<u64> {
+    const FIXED: u32 = 3;
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
+    let path = plain(std::path::absolute(path).ok()?.as_os_str()).ok()?;
+    let mut drive = vec![0u16; path.len() + 1];
+    let mut volume = [0u16; 64];
+    // SAFETY: the names end with a zero, and the buffers have the lengths given.
+    let found = unsafe {
+        GetVolumePathNameW(path.as_ptr(), drive.as_mut_ptr(), drive.len() as u32) != 0
+            && GetDriveTypeW(drive.as_ptr()) == FIXED
+            && GetVolumeNameForVolumeMountPointW(
+                drive.as_ptr(),
+                volume.as_mut_ptr(),
+                volume.len() as u32,
+            ) != 0
+    };
+    if !found {
+        return None;
+    }
+    // Looks like `\\?\Volume{…}\`.
+    let volume = String::from_utf16_lossy(&volume);
+    let id = &volume[volume.find('{')?..=volume.find('}')?];
+    let setting = |name| current_user_number(&format!(r"{KEY}\{id}"), name);
+    if setting("NukeOnDelete").is_some_and(|value| value != 0) {
+        return None;
+    }
+    // Without a setting, it is some percent of the drive. Windows asks if it isn't enough.
+    Some(setting("MaxCapacity").map_or(u64::MAX, |megabytes| u64::from(megabytes) << 20))
+}
+
+fn current_user_number(key: &str, name: &str) -> Option<u32> {
+    let (key, name) = (plain(OsStr::new(key)).ok()?, plain(OsStr::new(name)).ok()?);
+    let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
+    // SAFETY: the names end with a zero, and `value` has room for the `size` bytes.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    (result == 0).then_some(value)
+}
+
+/// Moves files and folders to the recycle bin. Before deleting anything for good, Windows
+/// asks the user.
+pub fn recycle(paths: &[PathBuf]) -> io::Result<()> {
+    // This old call knows no longer names.
+    const LONGEST: usize = 259;
+    let mut from = Vec::new();
+    for path in paths {
+        let path = plain(std::path::absolute(path)?.as_os_str())?;
+        if path.len() > LONGEST + 1 {
+            return Err(io::Error::other("the name is too long"));
+        }
+        from.extend(path);
+    }
+    if from.is_empty() {
+        return Ok(());
+    }
+    from.push(0);
+    let flags =
+        FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING;
+    let mut operation = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        fFlags: flags as u16,
+        ..Default::default()
+    };
+    // SAFETY: each name ends with a zero, the list with another one, and it outlives the call.
+    let result = unsafe { SHFileOperationW(&mut operation) };
+    if result != 0 {
+        return Err(io::Error::other(format!("error {result}")));
+    }
+    if operation.fAnyOperationsAborted != 0 {
+        return Err(io::Error::other("it was stopped"));
+    }
+    match paths.iter().find(|path| path.symlink_metadata().is_ok()) {
+        Some(path) => Err(io::Error::other(format!("{} is still there", path.display()))),
+        None => Ok(()),
+    }
+}
+
 /// Tries again for a while if something, usually a virus scanner, has the file open.
 pub fn patiently(limit: Duration, mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     const ACCESS_DENIED: i32 = 5;
@@ -322,6 +423,15 @@ fn web_mark_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Zero-ended, and in the `\\?\` form, which has no 260-character limit.
+/// Ends with a zero. Another one in it would cut it short.
+fn plain(text: &OsStr) -> io::Result<Vec<u16>> {
+    let text: Vec<u16> = text.encode_wide().collect();
+    if text.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(text.into_iter().chain([0]).collect())
+}
+
 fn wide(path: &Path) -> io::Result<Vec<u16>> {
     const SLASH: u16 = b'\\' as u16;
     const QUESTION: u16 = b'?' as u16;
@@ -342,6 +452,23 @@ fn succeeded(result: i32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shows that the settings are found: this drive has a recycle bin of some size.
+    #[test]
+    fn the_recycle_bin_of_a_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(recycle_bin_room(dir.path()).is_some_and(|room| room > 0));
+        assert_eq!(recycle_bin_room(Path::new(r"\\localhost\nowhere\file")), None);
+    }
+
+    #[test]
+    fn names_too_long_for_the_recycle_bin_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x".repeat(250));
+        fs::write(&file, "long").unwrap();
+        assert!(recycle(std::slice::from_ref(&file)).is_err());
+        assert!(file.exists());
+    }
     use std::fs::{self, File};
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::process::CommandExt;
