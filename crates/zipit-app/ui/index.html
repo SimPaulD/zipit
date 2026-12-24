@@ -107,10 +107,16 @@
     <button class="link" id="reveal" aria-label="Show the password">Show</button>
     <p id="wrong" role="alert"></p>
   </div>
-  <div class="where" id="where" hidden><button class="link" id="up">Back</button><span id="folder" class="muted"></span></div>
+  <div class="above-list" id="above-list">
+    <div class="where" id="where" hidden><button class="link" id="up">Back</button><span id="folder" class="muted"></span></div>
+    <p class="muted" id="fixed"></p>
+    <div class="tools" id="tools"><button class="link" id="rename" title="F2">Rename</button><button class="link" id="delete" title="Delete">Delete</button><button class="link" data-call="add">Add files</button></div>
+    <p class="problem" id="refused" role="alert"></p>
+  </div>
   <div class="list num" id="files" role="listbox" tabindex="0" aria-label="Contents" aria-multiselectable="true"></div>
   <div class="dest" id="extract-to"><span class="muted">Extract to</span><span class="path"><bdi data-text="dest"></bdi></span><button class="link" data-call="change_dest" aria-label="Change where to extract">Change</button></div>
-  <div class="foot"><button class="quiet aside" id="test" title="Look for damage without extracting anything">Test</button><button class="quiet" data-call="home" data-escape>Cancel</button><button class="primary" id="extract" data-go data-first></button></div>
+  <p class="muted gap" id="unsaved" hidden>The archive on the disk changes only when you save.</p>
+  <div class="foot"><button class="quiet aside" id="test" title="Look for damage without extracting anything">Test</button><button class="quiet" id="cancel" data-call="home">Cancel</button><button class="quiet" id="discard" hidden>Discard changes</button><button class="primary" id="extract" data-go data-first></button></div>
 </section>
 
 <section class="screen" id="working" hidden>
@@ -160,6 +166,12 @@
   <h2 id="stop-title"></h2>
   <p class="muted">What is unfinished will be deleted.</p>
   <div class="foot"><button class="quiet" data-call="stop_and_close">Stop</button><button class="primary" id="go-on" autofocus>Keep going</button></div>
+</dialog>
+
+<dialog id="save" aria-labelledby="save-title">
+  <h2 id="save-title"></h2>
+  <p class="muted">Otherwise the archive stays as it was.</p>
+  <div class="foot"><button class="quiet aside" id="stay">Cancel</button><button class="quiet" id="dont-save">Don't save</button><button class="primary" id="do-save" autofocus>Save changes</button></div>
 </dialog>
 
 <dialog id="about" aria-labelledby="about-title">

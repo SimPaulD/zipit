@@ -7,20 +7,24 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fs, mem, slice, thread};
 
 use serde::{Deserialize, Serialize};
+use zipit_core::format::Entry;
 use zipit_core::names::{another_name, default_folder};
 use zipit_core::safe_path::fold_case;
+use zipit_core::scan::list_into;
 use zipit_core::words::{count, saving, size};
 use zipit_core::{Error, Existing, Mode, Originals, Password, Progress};
 
+use crate::changes::{Content, IfTaken, ToAdd, Unsaved};
 use crate::jobs::{Event, Job, Position, Runner, Summary};
 use crate::looks::{Looks, is_harmless, origin};
 use crate::options::{Choices, Options, Problems, Type};
+use crate::picks::Picks;
 use crate::several::Several;
 use crate::start::Start;
-use crate::view::{self, ArchiveView, Row, Screen, describe, rows, title, to_pack};
-use crate::words::{Message, cant_be_opened, explain, left, plain};
+use crate::view::{self, ArchiveView, Row, Screen, describe, title, to_pack};
+use crate::words::{Message, cant_be_opened, explain, left, plain, refused};
 
-/// Everything the page can be told. All but the last three are screens.
+/// Everything the page can be told. All but the last four are screens.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "is", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ToPage {
@@ -53,6 +57,16 @@ pub enum ToPage {
         wrong: bool,
         /// Not only the same archive again.
         fresh: bool,
+        /// Why nothing can be added, deleted or renamed.
+        can_change: Option<String>,
+        /// How many changes aren't saved yet.
+        changes: u64,
+        #[serde(flatten)]
+        picked: PickedLines,
+        /// Which folder in it is shown.
+        folder: String,
+        /// Another number if the list has changed.
+        list: u64,
     },
     Working {
         title: String,
@@ -99,6 +113,27 @@ pub enum ToPage {
     AskToStop {
         title: String,
     },
+    /// Something else is wanted, but there are changes that aren't saved.
+    AskToSave {
+        title: String,
+    },
+}
+
+/// What can be done with the lines that are picked.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PickedLines {
+    pub delete: bool,
+    /// The only one.
+    pub rename: Option<String>,
+}
+
+/// What the page has to know after something was picked.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Pick {
+    /// What the main button does.
+    pub action: String,
+    #[serde(flatten)]
+    pub picked: PickedLines,
 }
 
 /// What a password is needed for.
@@ -157,9 +192,20 @@ enum Task {
     #[default]
     Extract,
     Test,
+    /// Save the changes.
+    Save,
     /// Show this file in the app it belongs to.
     View(String),
 }
+
+/// What the user wants to do instead of going on with the open archive.
+enum Leaving {
+    Home,
+    Open(Vec<PathBuf>),
+    Close,
+}
+
+type Then = Box<dyn FnOnce() + Send>;
 
 type ShowFile = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
 
@@ -185,11 +231,19 @@ struct State {
     /// Stops the thread that reads names and sizes now.
     reading: Option<Arc<AtomicBool>>,
     asking: bool,
+    /// Files with names that are taken, until it is clear what to do with them, and how many
+    /// items are left out anyway.
+    adding: Option<(ToAdd, u64)>,
+    /// What the question about unsaved changes is about.
+    leaving: Option<Leaving>,
+    /// What to do after saving, and how to close the window. Counts only for the saving that
+    /// began with it.
+    after: Option<(Leaving, Then)>,
     /// Set until the last of several archives is extracted.
     several: Option<Several>,
     result: Option<PathBuf>,
     /// What to do once the current job has ended.
-    closing: Option<Box<dyn FnOnce() + Send>>,
+    closing: Option<Then>,
 }
 
 struct Reading(Arc<AtomicBool>);
@@ -204,6 +258,7 @@ impl State {
     /// What the main button does.
     fn action(&self) -> String {
         match (&self.view, &self.then) {
+            (Screen::Open(view), _) if view.unsaved.count() > 0 => "Save changes".to_owned(),
             (_, Some(Task::Test)) => "Test".to_owned(),
             (Screen::Locked(_), None) => "Open".to_owned(),
             (Screen::Open(view), _) => view.picks.label(view.archive.entries()),
@@ -216,6 +271,24 @@ impl State {
             Screen::Locked(_) => Lock::Names,
             Screen::Open(ArchiveView { archive, .. }) if archive.locked() => Lock::Files,
             _ => Lock::None,
+        }
+    }
+
+    fn picked(&self) -> PickedLines {
+        match &self.view {
+            Screen::Open(view) if view.fixed.is_none() => PickedLines {
+                delete: !view.picks.is_empty(),
+                rename: view.picks.single().map(str::to_owned),
+            },
+            _ => PickedLines::default(),
+        }
+    }
+
+    /// The archive if it has changes that aren't saved.
+    fn unsaved(&self) -> Option<&ArchiveView> {
+        match &self.view {
+            Screen::Open(view) if view.unsaved.count() > 0 => Some(view),
+            _ => None,
         }
     }
 
@@ -242,6 +315,9 @@ impl Session {
             ask,
             reading: None,
             asking: false,
+            adding: None,
+            leaving: None,
+            after: None,
             several: None,
             result: None,
             closing: None,
@@ -506,16 +582,25 @@ impl Session {
             },
             Screen::Open(view) => ToPage::Open {
                 title: view.title.clone(),
-                about: format!(
-                    "{}, {} when extracted",
-                    count(view.files, "file"),
-                    size(view.bytes)
-                ),
+                about: match view.unsaved.count() {
+                    0 => format!(
+                        "{}{}, {} when extracted",
+                        view.news,
+                        count(view.files, "file"),
+                        size(view.bytes)
+                    ),
+                    n => format!("{}{}, not saved yet", view.news, count(n, "change")),
+                },
                 dest: view.dest.display().to_string(),
                 action: state.action(),
                 lock: state.lock(),
                 wrong,
                 fresh,
+                can_change: view.fixed.clone(),
+                changes: view.unsaved.count(),
+                picked: state.picked(),
+                folder: view.folder.clone(),
+                list: view.list,
             },
             Screen::Locked(view) => ToPage::Open {
                 title: view.title.clone(),
@@ -525,6 +610,11 @@ impl Session {
                 lock: Lock::Names,
                 wrong,
                 fresh,
+                can_change: None,
+                changes: 0,
+                picked: PickedLines::default(),
+                folder: String::new(),
+                list: 0,
             },
         });
     }
@@ -537,21 +627,215 @@ impl Session {
 
     /// What is in `folder` of the open archive, starting with line `from`.
     pub fn rows(&self, folder: &str, from: usize) -> Vec<Row> {
-        let (archive, picks) = match &self.state().view {
-            Screen::Open(view) => (view.archive.clone(), view.picks.clone()),
-            _ => return Vec::new(),
-        };
-        rows(archive.entries(), &picks, folder, from)
+        match &mut self.state().view {
+            Screen::Open(view) => {
+                if view.folder != folder {
+                    folder.clone_into(&mut view.folder);
+                }
+                view.rows(from)
+            }
+            _ => Vec::new(),
+        }
     }
 
-    /// Picks a file or a folder to extract, or puts it back. "" is everything. Returns what
-    /// the main button does then.
-    pub fn pick(&self, path: &str, on: bool) -> String {
+    /// Picks a file or a folder to extract, or puts it back. "" is everything.
+    pub fn pick(&self, path: &str, on: bool) -> Pick {
         let mut state = self.state();
         if let Screen::Open(view) = &mut state.view {
             view.picks.set(path, on);
         }
-        state.action()
+        Pick { action: state.action(), picked: state.picked() }
+    }
+
+    /// Makes a change to the open archive that isn't saved yet. Returns why that isn't
+    /// possible, or nothing.
+    fn change(
+        &self,
+        change: impl FnOnce(&mut Unsaved, &[Entry], &mut Picks) -> zipit_core::Result<()>,
+    ) -> String {
+        let mut state = self.state();
+        if self.working(&state) || state.reading.is_some() {
+            return String::new();
+        }
+        let Screen::Open(view) = &mut state.view else { return String::new() };
+        if view.fixed.is_some() {
+            return String::new();
+        }
+        if let Err(error) = change(&mut view.unsaved, view.archive.entries(), &mut view.picks) {
+            return refused(&error);
+        }
+        view.changed();
+        self.show(&state);
+        String::new()
+    }
+
+    /// Marks what is picked, or this if nothing is.
+    pub fn delete(&self, path: Option<&str>) -> String {
+        self.change(|unsaved, entries, picks| {
+            unsaved.delete(entries, picks, path)?;
+            *picks = Picks::default();
+            Ok(())
+        })
+    }
+
+    /// Gives a file or folder another name in the same folder.
+    pub fn rename(&self, path: &str, name: &str) -> String {
+        self.change(|unsaved, entries, picks| {
+            unsaved.rename(entries, path, name)?;
+            // They have other names now.
+            *picks = Picks::default();
+            Ok(())
+        })
+    }
+
+    /// Takes back what will happen to this line, or the last change.
+    pub fn undo(&self, path: Option<&str>) -> String {
+        self.change(|unsaved, entries, picks| {
+            match path {
+                Some(path) => unsaved.undo(entries, path)?,
+                None => unsaved.undo_last(entries),
+            }
+            *picks = Picks::default();
+            Ok(())
+        })
+    }
+
+    /// Takes back all changes.
+    pub fn discard(&self) {
+        self.change(|unsaved, entries, picks| {
+            *picks = Picks::default();
+            unsaved.discard(entries)
+        });
+    }
+
+    /// Files were dropped on the window.
+    pub fn dropped(&self, paths: Vec<PathBuf>) {
+        let mut state = self.state();
+        if self.working(&state) {
+            return;
+        }
+        let is_archive = matches!(&*paths, [path] if view::is_archive(path));
+        if !is_archive && matches!(&state.view, Screen::Open(view) if view.fixed.is_none()) {
+            drop(state);
+            return self.add(paths);
+        }
+        if state.unsaved().is_some() {
+            return self.ask_to_save(&mut state, Leaving::Open(paths));
+        }
+        drop(state);
+        self.open(paths);
+    }
+
+    /// Adds these to the folder of the open archive that is shown.
+    pub fn add(&self, paths: Vec<PathBuf>) {
+        let mut state = self.state();
+        // What was dropped just before has to find its place first.
+        if self.working(&state) || state.reading.is_some() {
+            return;
+        }
+        let Screen::Open(view) = &state.view else { return };
+        if view.fixed.is_some() {
+            return;
+        }
+        let (archive, folder) = (view.archive.path().to_path_buf(), view.folder.clone());
+        (state.asking, state.adding) = (false, None);
+        let title = title(&paths);
+        let look = move |stop: &dyn Progress| {
+            let inputs: Vec<_> = paths.into_iter().map(|path| (path, folder.clone())).collect();
+            list_into(&inputs, &[archive], stop)
+        };
+        self.beside(&mut state, title, look, |session, state, found| {
+            let Screen::Open(view) = &mut state.view else { return };
+            let mut left_out = 0;
+            let placed = found.and_then(|scan| {
+                left_out = scan.skipped.len() as u64;
+                match scan.skipped.first() {
+                    Some(item) if scan.items.is_empty() => {
+                        let source = std::io::Error::other(item.reason.clone());
+                        Err(Error::Io { path: item.path.clone(), source })
+                    }
+                    _ if scan.items.is_empty() && !scan.excluded.is_empty() => {
+                        Err(Error::OutputIsInput(view.archive.path().to_path_buf()))
+                    }
+                    _ => view.unsaved.place(view.archive.entries(), scan.items),
+                }
+            });
+            match placed {
+                Err(Error::Cancelled) => session.show(state),
+                Err(error) => session.failed(cant_be_added(&error)),
+                Ok(to_add) if to_add.taken().len() == 0 => {
+                    session.place(state, to_add, left_out, IfTaken::Skip);
+                }
+                Ok(to_add) => {
+                    let examples = to_add.taken().take(5).map(|path| path.replace('/', r"\"));
+                    session.send(ToPage::Asking {
+                        title: already_exist(to_add.taken().len() as u64, ""),
+                        examples: examples.collect(),
+                        choices: vec![Choice::KeepBoth, Choice::KeepMine, Choice::Replace],
+                    });
+                    (state.asking, state.adding) = (true, Some((to_add, left_out)));
+                }
+            }
+        });
+    }
+
+    fn place(&self, state: &mut State, to_add: ToAdd, left_out: u64, if_taken: IfTaken) {
+        let Screen::Open(view) = &mut state.view else { return };
+        match view.unsaved.add(view.archive.entries(), to_add, if_taken) {
+            Ok(()) => {
+                view.changed();
+                if left_out > 0 {
+                    view.news = format!("{} can't be added. ", count(left_out, "item"));
+                }
+                self.show(state);
+            }
+            Err(error) => self.failed(cant_be_added(&error)),
+        }
+    }
+
+    fn ask_to_save(&self, state: &mut State, leaving: Leaving) {
+        let Some(view) = state.unsaved() else { return };
+        self.send(ToPage::AskToSave { title: format!("Save the changes to {}?", view.title) });
+        state.leaving = Some(leaving);
+    }
+
+    /// The answer to that question. `close` closes the window, if that was wanted.
+    pub fn leave(
+        &self,
+        save: bool,
+        password: Option<String>,
+        close: impl FnOnce() + Send + 'static,
+    ) {
+        let mut state = self.state();
+        let Some(leaving) = state.leaving.take() else { return };
+        if save {
+            state.after = Some((leaving, Box::new(close)));
+            return self.start(&mut state, Task::Save, password);
+        }
+        if let Screen::Open(view) = &mut state.view {
+            view.unsaved = Unsaved::default();
+            view.changed();
+        }
+        let close = self.go_away(&mut state, leaving, Box::new(close));
+        drop(state);
+        if let Some(close) = close {
+            close();
+        }
+    }
+
+    /// Returns what closes the window, if that is to be done.
+    fn go_away(&self, state: &mut State, leaving: Leaving, close: Then) -> Option<Then> {
+        match leaving {
+            Leaving::Close => return Some(close),
+            Leaving::Home => {
+                state.view = Screen::Start;
+                self.show(state);
+            }
+            Leaving::Open(paths) => {
+                self.look(state, title(&paths), None, |stop| describe(paths, stop));
+            }
+        }
+        None
     }
 
     /// Where the result goes now, for the dialog that changes it.
@@ -599,8 +883,11 @@ impl Session {
     /// Packs or extracts what is shown. If it is locked, the password is tried first.
     pub fn go(&self, packing: Packing, password: Option<String>) {
         let mut state = self.state();
-        state.packing = packing;
-        let task = state.then.clone().unwrap_or_default();
+        (state.packing, state.after) = (packing, None);
+        let task = match state.unsaved() {
+            Some(_) => Task::Save,
+            None => state.then.clone().unwrap_or_default(),
+        };
         self.start(&mut state, task, password);
     }
 
@@ -630,7 +917,15 @@ impl Session {
 
     pub fn answer(&self, choice: Choice) {
         let mut state = self.state();
-        if mem::take(&mut state.asking) {
+        if let Some((to_add, left_out)) = state.adding.take() {
+            state.asking = false;
+            let if_taken = match choice {
+                Choice::KeepMine => IfTaken::Skip,
+                Choice::KeepBoth => IfTaken::Rename,
+                Choice::Replace => IfTaken::Replace,
+            };
+            self.place(&mut state, to_add, left_out, if_taken);
+        } else if mem::take(&mut state.asking) {
             self.work(&mut state, Some(choice));
         }
     }
@@ -678,8 +973,24 @@ impl Session {
                 match &state.task {
                     Task::Extract => (extract, format!("Extracting {title}"), false),
                     Task::Test => (Job::Test { archive }, format!("Testing {title}"), false),
+                    Task::Save => {
+                        // Small archives take only a moment.
+                        quick = true;
+                        let changes = view.unsaved.to_save(archive.entries());
+                        let mode = state.packing.into();
+                        (Job::Change { archive, changes, mode }, format!("Saving {title}"), false)
+                    }
                     Task::View(path) => {
-                        let name = path.rsplit('/').next().unwrap_or(path);
+                        let path = match view.unsaved.content(archive.entries(), path) {
+                            Some(Content::Archive(path)) => path,
+                            Some(Content::Disk(_)) | None => {
+                                return self.failed(Message {
+                                    title: "Save the changes first to open it".to_owned(),
+                                    detail: String::new(),
+                                });
+                            }
+                        };
+                        let name = path.rsplit('/').next().unwrap_or(&path);
                         if !is_harmless(name) {
                             return self.failed(Message {
                                 title: "Extract it first to open it".to_owned(),
@@ -691,7 +1002,7 @@ impl Session {
                         }
                         let place = archive.path();
                         let from = origin(place).or_else(|| Some(place.parent()?.to_path_buf()));
-                        let folder = match state.looks.folder(path, &from.unwrap_or_default()) {
+                        let folder = match state.looks.folder(&path, &from.unwrap_or_default()) {
                             Ok(folder) => folder,
                             Err(source) => {
                                 let path = std::env::temp_dir();
@@ -722,16 +1033,31 @@ impl Session {
                 self.show(&state);
                 to_show = Some(path);
             }
+            Event::Changed(Ok(archive)) => {
+                if let Screen::Open(view) = &mut state.view {
+                    view.saved(archive);
+                }
+                match state.after.take() {
+                    _ if state.closing.is_some() => {}
+                    Some((leaving, close)) => {
+                        state.closing = self.go_away(&mut state, leaving, close);
+                    }
+                    None => self.show(&state),
+                }
+            }
+            Event::Changed(Err(message)) => {
+                state.view = Screen::Start;
+                self.failed(message);
+            }
             Event::Conflict { count: n, examples } => {
                 state.asking = true;
-                let exist = if n == 1 { "exists" } else { "exist" };
                 let first = if packing { Choice::KeepBoth } else { Choice::KeepMine };
                 let of = match (&state.view, &state.several) {
                     (Screen::Open(view), Some(_)) => format!(" of {}", view.title),
                     _ => String::new(),
                 };
                 self.send(ToPage::Asking {
-                    title: format!("{}{of} already {exist}", count(n, "file")),
+                    title: already_exist(n, &of),
                     examples,
                     choices: vec![first, Choice::Replace],
                 });
@@ -783,7 +1109,7 @@ impl Session {
             return self.0.runner.cancel();
         }
         state.stop_reading();
-        state.asking = false;
+        (state.asking, state.adding) = (false, None);
         if !self.stopped(&mut state) {
             self.show(&state);
         }
@@ -791,6 +1117,9 @@ impl Session {
 
     pub fn home(&self) {
         let mut state = self.state();
+        if state.unsaved().is_some() && !self.working(&state) {
+            return self.ask_to_save(&mut state, Leaving::Home);
+        }
         if !self.working(&state) {
             state.stop_reading();
             (state.view, state.asking) = (Screen::Start, false);
@@ -810,14 +1139,17 @@ impl Session {
 
     /// Whether the window may close now. If not, the page asks.
     pub fn may_close(&self) -> bool {
-        let state = self.state();
+        let mut state = self.state();
         if !self.working(&state) {
-            return true;
+            let may_close = state.unsaved().is_none();
+            self.ask_to_save(&mut state, Leaving::Close);
+            return may_close;
         }
         let what = match (&state.view, &state.task) {
             (Screen::Pack(_), _) => "packing",
             (_, Task::Extract) => "extracting",
             (_, Task::Test) => "testing",
+            (_, Task::Save) => "saving",
             (_, Task::View(_)) => "opening",
         };
         self.send(ToPage::AskToStop { title: format!("Stop {what}?") });
@@ -856,6 +1188,25 @@ fn own_folder(chosen: PathBuf, archive: &str) -> PathBuf {
         chosen == own
     };
     if is_empty() || has_the_name() { chosen } else { own }
+}
+
+fn already_exist(files: u64, of: &str) -> String {
+    let exist = if files == 1 { "exists" } else { "exist" };
+    format!("{}{of} already {exist}", count(files, "file"))
+}
+
+fn cant_be_added(error: &Error) -> Message {
+    let title = "This can't be added".to_owned();
+    match error {
+        Error::BadName(_) => Message { title, detail: refused(error) },
+        Error::OutputIsInput(_) => {
+            Message { title, detail: "An archive can't be put into itself.".to_owned() }
+        }
+        error => {
+            let Message { title: why, detail } = explain(error);
+            Message { title, detail: format!("{why}\n{detail}") }
+        }
+    }
 }
 
 fn percent(part: u64, whole: u64) -> f64 {
@@ -1021,6 +1372,7 @@ mod tests {
     use zipit_testkit::{hex_noise, noise};
 
     use crate::picks::Picked;
+    use crate::view::State;
 
     /// The page must never hear them.
     const PASSWORDS: [&str; 2] = ["correct horse", "another one"];
@@ -1170,12 +1522,13 @@ mod tests {
         page.write("src/a.txt", &[b'a'; 3000]);
         page.write("src/sub/b.txt", b"b");
         page.archive("src", "x.zipit");
-        let ToPage::Open { title, about, dest, lock, wrong, action, fresh } =
+        let ToPage::Open { title, about, dest, lock, wrong, action, fresh, can_change, .. } =
             page.open(&["x.zipit"])
         else {
             panic!()
         };
         assert_eq!((&*action, lock, wrong, fresh), ("Extract all", Lock::None, false, true));
+        assert_eq!(can_change, None);
         assert_eq!((&*title, &*about), ("x.zipit", "2 files, 2.9 KB when extracted"));
         assert_eq!(Path::new(&dest), page.path("x"));
         let names = |rows: Vec<Row>| rows.into_iter().map(|row| row.name).collect::<Vec<_>>();
@@ -1785,9 +2138,9 @@ mod tests {
         }
         page.archive("src", "x.zipit");
         page.open(&["x.zipit"]);
-        assert_eq!(page.session.pick("data", true), "Extract 4 files");
-        assert_eq!(page.session.pick("data/deep/3", false), "Extract 3 files");
-        assert_eq!(page.session.pick("6", true), "Extract 4 files");
+        assert_eq!(page.session.pick("data", true).action, "Extract 4 files");
+        assert_eq!(page.session.pick("data/deep/3", false).action, "Extract 3 files");
+        assert_eq!(page.session.pick("6", true).action, "Extract 4 files");
         let picked = |folder| {
             let rows = page.session.rows(folder, 0).into_iter();
             rows.map(|row| (row.name, row.picked)).collect::<Vec<_>>()
@@ -1821,10 +2174,10 @@ mod tests {
         // The next archive starts without.
         let ToPage::Open { action, .. } = page.open(&["x.zipit"]) else { panic!() };
         assert_eq!(action, "Extract all");
-        assert_eq!(page.session.pick("", true), "Extract all");
+        assert_eq!(page.session.pick("", true).action, "Extract all");
         assert!(picked("").iter().all(|(_, picked)| *picked == Picked::All));
-        assert_eq!(page.session.pick("other", false), "Extract 5 files");
-        assert_eq!(page.session.pick("", false), "Extract all");
+        assert_eq!(page.session.pick("other", false).action, "Extract 5 files");
+        assert_eq!(page.session.pick("", false).action, "Extract all");
         assert!(picked("").iter().all(|(_, picked)| *picked == Picked::None));
         // A folder whose files were picked one by one is picked too.
         page.session.pick("data/deep/3", true);
@@ -2065,5 +2418,357 @@ mod tests {
         session.asked();
         session.home();
         assert_eq!(told.recv(), Ok(ToPage::Start { ask: false }));
+    }
+
+    impl Page {
+        /// "x.zip" with `notes.txt`, `map.pdf` and a folder, opened.
+        fn changeable(&self) {
+            self.write("src/notes.txt", b"notes");
+            self.write("src/map.pdf", b"map");
+            self.write("src/Photos/1.jpg", b"one");
+            self.write("src/Photos/2.jpg", b"two");
+            let kind = zipit_core::PackKind::Zip;
+            let options = PackOptions { kind, ..PackOptions::new(Mode::Fast) };
+            pack(&[self.path("src")], &self.path("x.zip"), &options, &()).unwrap();
+            assert!(matches!(self.open(&["x.zip"]), ToPage::Open { changes: 0, .. }));
+        }
+
+        /// The open archive after a change: how many there are, and what the button does.
+        fn changed(&self) -> (u64, String) {
+            match self.next() {
+                ToPage::Open { changes, action, .. } => (changes, action),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// What is shown in this folder, with marks for what will happen to it.
+        fn list(&self, folder: &str) -> String {
+            let text = |row: Row| match row.state {
+                State::Same => row.name,
+                State::Deleted => format!("-{}", row.name),
+                State::Added => format!("+{}", row.name),
+                State::Renamed { was } => format!("{was}>{}", row.name),
+            };
+            self.session.rows(folder, 0).into_iter().map(text).collect::<Vec<_>>().join(" ")
+        }
+
+        fn drop_on(&self, names: &[&str]) -> ToPage {
+            self.session.dropped(names.iter().map(|name| self.path(name)).collect());
+            assert!(matches!(self.next(), ToPage::Reading { .. }));
+            self.next()
+        }
+
+        /// What is in the archive on the disk.
+        fn saved(&self) -> String {
+            let archive = Archive::open(&self.path("x.zip")).unwrap();
+            let mut names: Vec<_> = archive.entries().iter().map(|e| &*e.path).collect();
+            names.sort_unstable();
+            names.join(" ")
+        }
+    }
+
+    const SAVED: &str = "Photos Photos/1.jpg Photos/2.jpg map.pdf notes.txt";
+
+    #[test]
+    fn changes_are_collected_and_saved_together() {
+        let page = Page::new();
+        page.changeable();
+        let save = |changes| (changes, "Save changes".to_owned());
+        assert_eq!(page.list(""), "Photos map.pdf notes.txt");
+        assert_eq!(page.session.delete(Some("map.pdf")), "");
+        assert_eq!(page.changed(), save(1));
+        assert_eq!(page.session.rename("Photos", "Alps"), "");
+        assert_eq!(page.changed(), save(2));
+        assert_eq!(page.list(""), "Photos>Alps -map.pdf notes.txt");
+        assert_eq!(page.session.undo(None), "");
+        assert_eq!(page.changed(), save(1));
+        assert_eq!(page.session.undo(Some("map.pdf")), "");
+        assert_eq!(page.changed(), (0, "Extract all".into()));
+        // Nothing of it is written before that is asked for.
+        assert_eq!(page.saved(), SAVED);
+        page.session.rename("Photos", "Alps");
+        page.next();
+        assert_eq!(page.list("Alps"), "1.jpg 2.jpg");
+        page.session.delete(Some("Alps/2.jpg"));
+        page.next();
+        page.write("new.txt", b"new");
+        let ToPage::Open { about, folder, .. } = page.drop_on(&["new.txt"]) else { panic!() };
+        assert_eq!((&*about, &*folder), ("3 changes, not saved yet", "Alps"));
+        assert_eq!(page.list("Alps"), "1.jpg -2.jpg +new.txt");
+        let done = page.go(Packing::Balanced);
+        // The same folder is still shown, and it can go on.
+        let ToPage::Open { about, folder, changes: 0, action, fresh: false, .. } = done else {
+            panic!("{done:?}")
+        };
+        assert_eq!((&*folder, &*action), ("Alps", "Extract all"));
+        assert_eq!(about, "Saved. 4 files, 14 B when extracted");
+        assert_eq!(page.list("Alps"), "1.jpg new.txt");
+        assert_eq!(page.saved(), "Alps Alps/1.jpg Alps/new.txt map.pdf notes.txt");
+        page.session.delete(Some("Alps/new.txt"));
+        assert_eq!(page.changed(), save(1));
+        assert!(matches!(page.go(Packing::Balanced), ToPage::Open { changes: 0, .. }));
+        assert_eq!(page.saved(), "Alps Alps/1.jpg map.pdf notes.txt");
+    }
+
+    #[test]
+    fn a_deleted_folder_shows_its_content_as_deleted() {
+        let page = Page::new();
+        page.changeable();
+        page.session.delete(Some("Photos"));
+        assert_eq!(page.changed().0, 1);
+        assert_eq!(
+            (&*page.list(""), &*page.list("Photos")),
+            ("-Photos map.pdf notes.txt", "-1.jpg -2.jpg")
+        );
+        page.session.undo(Some("Photos/1.jpg"));
+        assert_eq!(page.changed().0, 1);
+        assert_eq!(
+            (&*page.list(""), &*page.list("Photos")),
+            ("Photos map.pdf notes.txt", "1.jpg -2.jpg")
+        );
+        page.session.discard();
+        assert_eq!(page.changed(), (0, "Extract all".into()));
+        // Even that can be undone.
+        page.session.undo(None);
+        assert_eq!(page.changed().0, 1);
+    }
+
+    #[test]
+    fn what_is_picked_can_be_deleted_or_one_line_renamed() {
+        let page = Page::new();
+        page.changeable();
+        let picked = |path: &str| page.session.pick(path, true).picked;
+        assert_eq!(picked("map.pdf"), PickedLines { delete: true, rename: Some("map.pdf".into()) });
+        assert_eq!(picked("Photos/1.jpg"), PickedLines { delete: true, rename: None });
+        // The line with the focus isn't picked, and stays.
+        page.session.delete(Some("notes.txt"));
+        let ToPage::Open { changes: 2, picked, .. } = page.next() else { panic!() };
+        assert_eq!(picked, PickedLines::default());
+        assert_eq!(page.list(""), "Photos -map.pdf notes.txt");
+    }
+
+    #[test]
+    fn impossible_changes_are_refused_with_a_reason() {
+        let page = Page::new();
+        page.changeable();
+        for (name, why) in [
+            ("map.pdf", "There is something called map.pdf already."),
+            ("a:b", "Windows doesn't allow this name."),
+            ("a/b", "Windows doesn't allow this name."),
+        ] {
+            assert_eq!(page.session.rename("notes.txt", name), why);
+        }
+        assert_eq!(page.list(""), "Photos map.pdf notes.txt");
+        page.write("Photos", b"a file");
+        let ToPage::Failed { title, detail } = page.drop_on(&["Photos"]) else { panic!() };
+        assert_eq!(
+            (&*title, &*detail),
+            ("This can't be added", "There is something called Photos already.")
+        );
+        page.session.back();
+        assert_eq!(page.changed().0, 0);
+        page.session.add(vec![page.path("x.zip")]);
+        page.next();
+        let ToPage::Failed { detail, .. } = page.next() else { panic!() };
+        assert_eq!(detail, "An archive can't be put into itself.");
+    }
+
+    #[test]
+    fn an_added_file_with_a_taken_name_is_asked_about() {
+        let page = Page::new();
+        page.changeable();
+        page.write("new/map.pdf", b"new map");
+        page.write("new/more.txt", b"more");
+        for (choice, list) in [
+            (Choice::KeepMine, "Photos map.pdf +more.txt notes.txt"),
+            (Choice::KeepBoth, "Photos +map (2).pdf map.pdf +more.txt notes.txt"),
+            (Choice::Replace, "Photos +map.pdf +more.txt notes.txt"),
+        ] {
+            let ToPage::Asking { title, examples, choices } =
+                page.drop_on(&["new/map.pdf", "new/more.txt"])
+            else {
+                panic!()
+            };
+            assert_eq!(
+                (&*title, &*examples),
+                ("1 file already exists", &["map.pdf".to_owned()][..])
+            );
+            assert_eq!(choices, [Choice::KeepBoth, Choice::KeepMine, Choice::Replace]);
+            page.session.answer(choice);
+            page.next();
+            assert_eq!(page.list(""), list);
+            // The same files again are nothing new.
+            if choice == Choice::Replace {
+                let again = page.drop_on(&["new/map.pdf"]);
+                assert!(matches!(again, ToPage::Open { changes: 2, .. }), "{again:?}");
+            }
+            page.session.discard();
+            page.next();
+        }
+        // Without an answer, nothing is added.
+        page.drop_on(&["new/map.pdf"]);
+        page.session.back();
+        assert_eq!(page.changed().0, 0);
+        page.session.answer(Choice::Replace);
+        assert_eq!(page.list(""), "Photos map.pdf notes.txt");
+    }
+
+    #[test]
+    fn items_that_cant_be_added_are_announced() {
+        let page = Page::new();
+        page.changeable();
+        page.write("new/a.txt", b"a");
+        fs::create_dir(page.path("outside")).unwrap();
+        zipit_testkit::junction(&page.path("new/jump"), &page.path("outside"));
+        let ToPage::Open { about, .. } = page.drop_on(&["new"]) else { panic!() };
+        assert_eq!(about, "1 item can't be added. 1 change, not saved yet");
+        assert_eq!(page.list("new"), "+a.txt");
+    }
+
+    #[test]
+    fn nothing_is_lost_without_asking() {
+        let page = Page::new();
+        page.changeable();
+        page.archive("src", "other.zipit");
+        page.session.delete(Some("map.pdf"));
+        page.next();
+        let asked = ToPage::AskToSave { title: "Save the changes to x.zip?".into() };
+        page.session.home();
+        assert_eq!(page.next(), asked);
+        assert!(!page.session.may_close());
+        assert_eq!(page.next(), asked);
+        // An archive that is dropped isn't added, but opened.
+        page.session.dropped(vec![page.path("other.zipit")]);
+        assert_eq!(page.next(), asked);
+        assert_eq!(page.list(""), "Photos -map.pdf notes.txt");
+        page.session.leave(true, None, || panic!("closed"));
+        assert!(matches!(page.next(), ToPage::Working { .. }));
+        assert_eq!(page.next(), ToPage::Reading { title: "other.zipit".into() });
+        let ToPage::Open { title, fresh: true, .. } = page.next() else { panic!() };
+        assert_eq!(title, "other.zipit");
+        assert_eq!(page.saved(), "Photos Photos/1.jpg Photos/2.jpg notes.txt");
+        // Without changes there is no question.
+        assert!(page.session.may_close());
+        page.session.delete(Some("notes.txt"));
+        page.next();
+        page.session.home();
+        page.next();
+        page.session.leave(false, None, || panic!("closed"));
+        assert_eq!(page.next(), ToPage::Start { ask: false });
+        let other = Archive::open(&page.path("other.zipit")).unwrap();
+        assert_eq!(other.entries().len(), 5);
+    }
+
+    #[test]
+    fn the_window_closes_after_saving() {
+        for save in [true, false] {
+            let page = Page::new();
+            page.changeable();
+            page.session.delete(Some("Photos"));
+            page.next();
+            assert!(!page.session.may_close());
+            page.next();
+            let (tx, closed) = channel();
+            page.session.leave(save, None, move || tx.send(()).unwrap());
+            closed.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(page.saved(), if save { "map.pdf notes.txt" } else { SAVED });
+        }
+    }
+
+    #[test]
+    fn if_saving_fails_the_changes_are_still_there() {
+        let page = Page::new();
+        page.changeable();
+        page.write("new.txt", b"new");
+        page.drop_on(&["new.txt"]);
+        page.session.delete(Some("map.pdf"));
+        page.next();
+        fs::remove_file(page.path("new.txt")).unwrap();
+        // Not even closing goes on then.
+        assert!(!page.session.may_close());
+        page.next();
+        page.session.leave(true, None, || panic!("closed"));
+        let ToPage::Failed { title, detail } = page.after_working() else { panic!() };
+        assert_eq!(title, "Something wasn't found");
+        assert!(detail.contains("new.txt"), "{detail}");
+        page.session.back();
+        assert_eq!(page.changed().0, 2);
+        assert_eq!(page.saved(), SAVED);
+        page.session.undo(Some("new.txt"));
+        page.next();
+        assert!(matches!(page.go(Packing::Fast), ToPage::Open { changes: 0, .. }));
+        assert_eq!(page.saved(), "Photos Photos/1.jpg Photos/2.jpg notes.txt");
+    }
+
+    #[test]
+    fn an_archive_that_cant_be_changed_says_why() {
+        let page = Page::new();
+        page.sample("rar/rar5_win32.rar", "a.rar");
+        let ToPage::Open { can_change, .. } = page.open(&["a.rar"]) else { panic!() };
+        let why = "Zipit can't change .rar files, because only WinRAR may create them.";
+        assert_eq!(can_change.as_deref(), Some(why));
+        let name = page.session.rows("", 0)[0].path.clone();
+        assert_eq!(page.session.delete(Some(&name)), "");
+        assert!(!page.session.pick(&name, true).picked.delete);
+        // Files that are dropped then are packed, as they always were.
+        page.write("new.txt", b"new");
+        assert!(matches!(page.drop_on(&["new.txt"]), ToPage::Pack { .. }));
+    }
+
+    /// It stays the same, and is asked for only once.
+    #[test]
+    fn a_password_is_needed_only_to_save() {
+        let page = Page::new();
+        page.write("src/a.txt", b"a");
+        page.write("src/b.txt", b"b");
+        let kind = zipit_core::PackKind::Zip;
+        let password = Some(Password::new(PASSWORDS[0].into()));
+        let options = PackOptions { kind, password, ..PackOptions::new(Mode::Fast) };
+        pack(&[page.path("src")], &page.path("x.zip"), &options, &()).unwrap();
+        page.open(&["x.zip"]);
+        page.session.delete(Some("a.txt"));
+        let ToPage::Open { lock: Lock::Files, changes: 1, .. } = page.next() else { panic!() };
+        assert!(matches!(page.unlock(PASSWORDS[1]), ToPage::Open { wrong: true, changes: 1, .. }));
+        assert!(matches!(page.unlock(PASSWORDS[0]), ToPage::Working { .. }));
+        let ToPage::Open { lock: Lock::None, changes: 0, .. } = page.next() else { panic!() };
+        assert_eq!(page.saved(), "b.txt");
+        assert!(Archive::open(&page.path("x.zip")).unwrap().locked());
+        assert!(matches!(page.go(Packing::Fast), ToPage::Done { .. }));
+        assert_eq!(fs::read(page.path("x/b.txt")).unwrap(), b"b");
+    }
+
+    #[test]
+    fn a_renamed_file_can_be_opened_before_saving() {
+        let page = Page::new();
+        page.changeable();
+        page.session.rename("Photos", "Alps");
+        page.next();
+        page.session.view("Alps/1.jpg".into(), None);
+        assert!(matches!(page.after_working(), ToPage::Open { changes: 1, .. }));
+        let shown = page.shown.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(fs::read(&shown).unwrap(), b"one");
+        zipit_testkit::clear_readonly(page.looks.path());
+    }
+
+    /// What Windows does if the PC is switched off can't be tested here, but stopping can.
+    #[test]
+    fn saving_can_be_stopped() {
+        let page = Page::new();
+        page.write("src/slow", &hex_noise("slow", 60 << 20));
+        page.write("src/other", b"1");
+        page.archive("src", "x.zipit");
+        page.open(&["x.zipit"]);
+        // In one block with something that is deleted, all has to be packed again.
+        page.session.delete(Some("other"));
+        page.next();
+        let before = fs::read(page.path("x.zipit")).unwrap();
+        page.session.go(Packing::Max, None);
+        assert!(matches!(page.next(), ToPage::Working { .. }));
+        assert!(!page.session.may_close());
+        assert_eq!(page.next(), ToPage::AskToStop { title: "Stop saving?".into() });
+        page.session.back();
+        assert_eq!(page.changed().0, 1);
+        assert!(fs::read(page.path("x.zipit")).unwrap() == before);
+        assert_eq!(page.names().len(), 2);
     }
 }

@@ -4,8 +4,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::Serialize;
-use zipit_core::Error;
+use zipit_core::safe_path::safe_join;
 use zipit_core::words::{count, size};
+use zipit_core::{CantChange, Error};
 
 /// Something to tell the user.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -118,6 +119,23 @@ pub fn plain(error: &str) -> String {
     error.split(" (os error").next().unwrap_or(error).to_owned()
 }
 
+/// Why an archive has to stay as it is.
+pub fn cant_change(why: CantChange) -> String {
+    sentence(&why.to_string())
+}
+
+/// Why a change isn't possible, in one line.
+pub fn refused(error: &Error) -> String {
+    match error {
+        Error::BadName(name) if safe_join(Path::new(""), name).is_ok() => {
+            let name = name.rsplit('/').next().unwrap_or(name);
+            format!("There is something called {name} already.")
+        }
+        Error::BadName(_) => "Windows doesn't allow this name.".to_owned(),
+        error => explain(error).title,
+    }
+}
+
 fn sentence(text: &str) -> String {
     let mut letters = text.chars();
     match letters.next() {
@@ -146,6 +164,21 @@ mod tests {
         ] {
             assert_eq!(left(seconds), want, "{seconds}");
         }
+    }
+
+    #[test]
+    fn refused_changes_are_explained_in_one_line() {
+        for (name, want) in [
+            ("a/b.txt", "There is something called b.txt already."),
+            ("a:b", "Windows doesn't allow this name."),
+            ("", "Windows doesn't allow this name."),
+        ] {
+            assert_eq!(refused(&Error::BadName(name.into())), want);
+        }
+        assert_eq!(
+            cant_change(CantChange::ReadOnlyType),
+            "Zipit can open this type, but not change it."
+        );
     }
 
     #[test]

@@ -118,12 +118,20 @@ h1 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; 
 .list [aria-checked="true"] .tick::after { content: "✓" / ""; }
 .list [aria-checked="mixed"] .tick::after { content: "–" / ""; }
 .list .size { color: var(--muted); }
-.list .folder .name::after { content: " ›"; color: var(--muted); }
+.list .folder .name::after { content: " ›"; display: inline-block; white-space: pre; color: var(--muted); }
 #files > :hover { background: var(--hover); }
 #files > [aria-selected="true"] { background: var(--hover); box-shadow: inset 2px 0 var(--accent); }
-.where { display: flex; gap: 12px; margin-top: 14px; }
+.list .was { color: var(--muted); }
+.list .deleted .name { color: var(--muted); text-decoration: line-through; }
+.list .new-name { flex: 1; min-width: 0; margin: -4px 0; padding: 3px 8px; border: 1px solid var(--accent); border-radius: 4px; background: var(--bg); color: inherit; font: inherit; user-select: text; }
+.above-list { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 16px; margin-top: 14px; }
+.above-list > #fixed { flex: 1 1 200px; }
+.above-list > #fixed:empty, .above-list > .problem:empty { display: none; }
+.above-list > .problem { flex-basis: 100%; font-weight: 600; text-align: right; }
+.tools { display: flex; gap: 12px; }
+.where { flex: 1 1 200px; min-width: 0; display: flex; gap: 12px; }
 .where span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
-.where + .list { margin-top: 10px; }
+.screen > .above-list + .list { margin-top: 10px; }
 .reasons > * { display: block; overflow-wrap: anywhere; }
 .reasons .size { display: block; }
 .detail { margin-top: 12px; overflow-wrap: anywhere; white-space: pre-line; user-select: text; }

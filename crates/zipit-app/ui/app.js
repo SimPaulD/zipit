@@ -28,6 +28,7 @@ function hear(message) {
     case "progress": return progress(message);
     case "hover": return document.body.classList.toggle("over", message.over);
     case "askToStop": return askToStop(message);
+    case "askToSave": return askToSave(message);
   }
   clearTimeout(waiting);
   if (message.is === "reading" || message.quick) {
@@ -50,7 +51,7 @@ function show(message) {
   if (["start", "open", "done"].includes(message.is) || (message.is === "pack" && message.fresh)) resetOptions(message.kind);
   fill[message.is]?.(message);
   for (const other of screens) other.hidden = other !== screen;
-  if ($("stop").open) $("stop").close();
+  for (const dialog of [$("stop"), $("save")]) if (dialog.open) dialog.close();
   menu(false);
   screen.scrollTop = 0;
   const before = ["open", "pack"].includes(message.is) && !message.fresh && !message.wrong && returnTo;
@@ -67,15 +68,25 @@ const fill = {
   start({ ask }) {
     $("ask").hidden = !ask;
   },
-  open({ lock, wrong, action, fresh }) {
+  open({ lock, wrong, action, fresh, canChange, changes = 0, folder, list, ...can }) {
     const secret = lock === "names";
     $("secret").hidden = lock === "none";
     password.toggleAttribute("data-first", lock !== "none");
     $("wrong").textContent = wrong ? "That password is wrong" : "";
-    files.hidden = $("extract-to").hidden = secret;
+    files.hidden = $("above-list").hidden = secret;
+    $("extract-to").hidden = secret || changes > 0;
+    $("cancel").hidden = changes > 0;
+    $("unsaved").hidden = $("discard").hidden = changes === 0;
     $("extract").textContent = action;
-    $("test").hidden = secret || action === $("test").textContent;
+    $("test").hidden = secret || changes > 0 || action === $("test").textContent;
+    $("fixed").textContent = canChange ?? "";
+    $("tools").hidden = Boolean(canChange);
+    $("refused").textContent = "";
+    picked = can;
+    tools();
     if (fresh) openFolder("");
+    else if (list !== undefined && list !== shownList) reload(folder);
+    shownList = list;
   },
   working() {
     announced = 0;
@@ -86,7 +97,11 @@ const fill = {
     $("examples").replaceChildren(...examples.map((name) => line("li", name, "")));
     for (const button of all("[data-answer]")) button.hidden = !choices.includes(button.dataset.answer);
     // The safe choice comes first.
-    for (const button of all("[data-answer]")) button.toggleAttribute("data-first", button.dataset.answer === choices[0]);
+    for (const button of all("[data-answer]")) {
+      const safe = button.dataset.answer === choices[0];
+      button.toggleAttribute("data-first", safe);
+      button.className = safe ? "primary" : "quiet";
+    }
   },
   done({ percent, lines, leftOut }) {
     $("saved").hidden = percent === null;
@@ -125,6 +140,18 @@ function progress({ read, packed, left, soFar }) {
   }
 }
 
+function askToSave({ title }) {
+  $("save-title").textContent = title;
+  if (!$("save").open) $("save").showModal();
+}
+
+/** The answer to it. */
+function leave(save) {
+  $("save").close();
+  if (save) start("leave", { save });
+  else call("leave", { save, password: null });
+}
+
 function askToStop({ title }) {
   $("stop-title").textContent = title;
   if (!$("stop").open) $("stop").showModal();
@@ -136,16 +163,45 @@ let folder = "";
 let request = 0; // answers to older requests are ignored
 let complete = true;
 let loading = false;
+let shownList; // which list this is, as it changes with every change
+let picked = {}; // what can be done with the lines that are picked
+let wanted; // the new path of the line that just got another name
 
-function openFolder(path, select = 0) {
+function goTo(path) {
   folder = path;
   request += 1;
+  $("where").hidden = path === "";
+  $("folder").textContent = path.replaceAll("/", " › ");
+}
+
+function openFolder(path, select = 0) {
+  goTo(path);
   [complete, loading] = [false, false];
   files.replaceChildren();
   files.removeAttribute("aria-activedescendant");
-  $("where").hidden = path === "";
-  $("folder").textContent = path.replaceAll("/", " › ");
   return more(select);
+}
+
+/** Shows what has changed, at the same place in the list. */
+async function reload(path) {
+  const [index, top, count] = [chosen(), files.scrollTop, files.childElementCount];
+  const line = wanted ?? files.children[index]?.dataset.path;
+  wanted = undefined;
+  goTo(path);
+  [complete, loading] = [false, true];
+  const [mine, rows] = [request, []];
+  do {
+    const part = await call("rows", { folder, from: rows.length });
+    if (mine !== request || !part) return;
+    rows.push(...part);
+    complete = part.length < 500;
+  } while (!complete && rows.length < count);
+  loading = false;
+  files.replaceChildren(...rows.map(rowElement));
+  files.scrollTop = top;
+  const same = rows.findIndex((row) => row.path === line);
+  if (same >= 0 || index >= 0) choose(same >= 0 ? same : index);
+  tools();
 }
 
 async function more(select) {
@@ -156,28 +212,49 @@ async function more(select) {
   if (mine !== request || !rows) return;
   [loading, complete] = [false, rows.length < 500];
   const first = files.childElementCount;
-  files.append(...rows.map((row, i) => {
-    const element = line("div", row.name, row.size);
-    element.id = `file-${first + i}`;
-    element.setAttribute("role", "option");
-    element.setAttribute("aria-selected", "false");
-    element.setAttribute("aria-checked", { all: true, some: "mixed", none: false }[row.picked]);
-    element.prepend(Object.assign(document.createElement("span"), { className: "tick" }));
-    element.dataset.path = row.path;
-    if (row.folder) {
-      element.className = "folder";
-      element.setAttribute("aria-label", `${row.name}, folder, ${row.size}`);
-    }
-    return element;
-  }));
+  files.append(...rows.map((row, i) => rowElement(row, first + i)));
   if (select !== undefined) choose(select);
+  tools();
+}
+
+function rowElement(row, i) {
+  const was = row.state.renamed?.was;
+  const fate = { deleted: "will be deleted", added: "will be added" }[row.state];
+  const element = line("div", row.name, fate ?? (was === undefined ? row.size : ""));
+  element.id = `file-${i}`;
+  element.setAttribute("role", "option");
+  element.setAttribute("aria-selected", "false");
+  element.setAttribute("aria-checked", { all: true, some: "mixed", none: false }[row.picked]);
+  element.prepend(Object.assign(document.createElement("span"), { className: "tick" }));
+  element.dataset.path = row.path;
+  element.classList.toggle("folder", row.folder);
+  element.classList.toggle("deleted", row.state === "deleted");
+  if (was !== undefined) {
+    element.querySelector(".name").append(Object.assign(document.createElement("span"), { className: "was", textContent: ` was ${was}` }));
+  }
+  if (fate || was !== undefined) {
+    const undo = Object.assign(document.createElement("button"), { className: "link undo", textContent: "Undo", tabIndex: -1 });
+    undo.setAttribute("aria-label", `Undo ${row.name}`);
+    element.querySelector(".size").before(undo);
+  }
+  const about = fate ?? (was === undefined ? row.size : `was ${was}`);
+  if (row.folder || fate || was !== undefined) {
+    element.setAttribute("aria-label", [row.name, ...(row.folder ? ["folder"] : []), about].join(", "));
+  }
+  return element;
 }
 
 function choose(at) {
   const element = files.children[Math.max(0, Math.min(at, files.childElementCount - 1))];
   if (!element) return;
-  files.querySelector('[aria-selected="true"]')?.setAttribute("aria-selected", "false");
+  const before = files.querySelector('[aria-selected="true"]');
+  before?.setAttribute("aria-selected", "false");
   element.setAttribute("aria-selected", "true");
+  // Tab leads only to the button of this line.
+  for (const [row, stop] of [[before, -1], [element, 0]]) {
+    const undo = row?.querySelector(".undo");
+    if (undo) undo.tabIndex = stop;
+  }
   element.scrollIntoView({ block: "nearest" });
   files.setAttribute("aria-activedescendant", element.id);
 }
@@ -195,16 +272,87 @@ files.addEventListener("scroll", () => {
 async function pick(path, rows, on) {
   for (const row of rows) row.setAttribute("aria-checked", on);
   const mine = request;
-  const action = await call("pick", { path, on });
-  if (action && mine === request) $("extract").textContent = action;
-  if (action) say(action);
+  const answer = await call("pick", { path, on });
+  if (!answer) return;
+  if (mine === request) {
+    $("extract").textContent = answer.action;
+    picked = answer;
+    tools();
+  }
+  say(answer.action);
 }
 
 const isPicked = (row) => row.getAttribute("aria-checked") === "true";
 
+// Changes to the archive. Only "Save changes" writes them.
+
+/** Shows the buttons for what is picked. */
+function tools() {
+  $("delete").hidden = !picked.delete;
+  $("rename").hidden = !lineToRename();
+}
+
+const lineToRename = () => picked.rename && [...files.children].find((row) => row.dataset.path === picked.rename && canRename(row));
+const canRename = (row) => !$("tools").hidden && !row.classList.contains("deleted");
+
+/** Returns why it isn't possible, or nothing. */
+async function change(command, args) {
+  // Some buttons are gone afterwards.
+  returnTo = files;
+  $("refused").textContent = "";
+  const problem = await call(command, args);
+  if (problem) $("refused").textContent = problem;
+  return problem;
+}
+
+/** Lets the user type a new name in the line. */
+function editName(row) {
+  if (!row || !canRename(row) || row.querySelector(".new-name")) return;
+  const path = row.dataset.path;
+  const parent = path.slice(0, path.lastIndexOf("/") + 1);
+  const old = path.slice(parent.length);
+  const shown = row.querySelector(".name");
+  const input = Object.assign(document.createElement("input"), { className: "new-name", value: old, autocomplete: "off", spellcheck: false });
+  input.setAttribute("aria-label", "New name");
+  let done = false;
+  async function finish(keep, leaving) {
+    if (done || !input.isConnected) return;
+    done = true;
+    const name = input.value.trim();
+    if (keep && name !== "" && name !== old) {
+      wanted = parent + name;
+      const problem = await change("rename", { path, name });
+      if (!problem) return;
+      wanted = undefined;
+      if (!leaving) {
+        done = false;
+        return input.focus();
+      }
+    }
+    input.remove();
+    shown.hidden = false;
+    if (!leaving) files.focus();
+  }
+  input.addEventListener("keydown", (event) => {
+    // The keys belong to the text now.
+    event.stopPropagation();
+    if (event.isComposing || !["Enter", "Escape"].includes(event.key)) return;
+    event.preventDefault();
+    finish(event.key === "Enter", false);
+  });
+  // Not if only another window is in front.
+  input.addEventListener("blur", () => document.hasFocus() && finish(true, true));
+  shown.hidden = true;
+  shown.after(input);
+  input.focus();
+  const ending = row.classList.contains("folder") ? 0 : old.lastIndexOf(".");
+  input.setSelectionRange(0, ending > 0 ? ending : old.length);
+}
+
 files.addEventListener("click", ({ target, detail, ctrlKey }) => {
   const row = target.closest("[role=option]");
-  if (!row) return;
+  if (!row || target.closest(".new-name")) return;
+  if (target.closest(".undo")) return change("undo", { path: row.dataset.path });
   const isFolder = row.classList.contains("folder");
   const toPick = ctrlKey || target.closest(".tick");
   if (toPick || !isFolder) choose([...files.children].indexOf(row));
@@ -213,11 +361,15 @@ files.addEventListener("click", ({ target, detail, ctrlKey }) => {
   else if (detail === 2) start("view", { name: row.dataset.path });
 });
 files.addEventListener("keydown", (event) => {
+  // This is for the button in the line.
+  if (event.target !== files && ["Enter", " "].includes(event.key)) return;
   const page = Math.max(1, Math.floor(files.clientHeight / (files.firstElementChild?.offsetHeight || 1)) - 1);
   const steps = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -Infinity, End: Infinity };
   const row = files.children[chosen()];
   if (event.key in steps) choose(chosen() + steps[event.key]);
   else if (event.key === "a" && event.ctrlKey) pick(folder, files.children, ![...files.children].every(isPicked));
+  else if (event.key === "Delete") change("delete", { path: row?.dataset.path ?? null });
+  else if (event.key === "F2") editName(row);
   else if (event.key === " ") row && pick(row.dataset.path, [row], !isPicked(row));
   else if (event.key !== "Enter") return;
   else if (row?.classList.contains("folder")) openFolder(row.dataset.path);
@@ -418,6 +570,12 @@ document.addEventListener("click", ({ target }) => {
   if (command) call(command);
   else if (main !== undefined) go();
   else if (button === $("test")) start("test");
+  else if (button === $("rename")) editName(lineToRename());
+  else if (button === $("delete")) change("delete", { path: null });
+  else if (button === $("discard")) change("discard");
+  else if (button === $("stay")) $("save").close();
+  else if (button === $("dont-save")) leave(false);
+  else if (button === $("do-save")) leave(true);
   else if (answer) call("answer", { choice: answer });
   else if (button === $("show-options")) openOptions();
   else if (button === $("done-options")) useOptions();
@@ -447,9 +605,14 @@ document.addEventListener("keydown", (event) => {
     if (!$("themes").hidden) {
       menu(false);
       $("settings").focus();
+    } else if (!$("open").hidden) {
+      // Asks first if there are changes.
+      call("home");
     } else {
       all("[data-escape]").find((button) => button.offsetParent)?.click();
     }
+  } else if (event.key === "z" && event.ctrlKey && !$("open").hidden && event.target !== password) {
+    change("undo", { path: null });
   } else if (event.key === "Backspace" && !$("open").hidden && event.target !== password) {
     up();
   }

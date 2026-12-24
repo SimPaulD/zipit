@@ -1,6 +1,6 @@
 //! What a screen shows for the files the user dropped, chose or opened.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,12 +11,13 @@ use zipit_core::other::is_part_of_archive;
 use zipit_core::safe_path::fold_case;
 use zipit_core::scan::{self, ItemKind, ScanItem};
 use zipit_core::words::{count, size};
-use zipit_core::{Archive, Error, Password, Progress};
+use zipit_core::{Archive, Error, Password, Progress, cant_change};
 
+use crate::changes::{Mark, Unsaved};
 use crate::looks::origin;
 use crate::options::{Options, Type};
 use crate::picks::{Picked, Picks};
-use crate::words::{Message, explain};
+use crate::words::{self, Message, explain};
 
 pub enum Screen {
     Start,
@@ -46,6 +47,15 @@ pub struct ArchiveView {
     /// Extract into the folder the archive is in, not into one of its own.
     pub here: bool,
     pub picks: Picks,
+    pub unsaved: Unsaved,
+    /// Why it can't be changed.
+    pub fixed: Option<String>,
+    /// The folder in it that is shown.
+    pub folder: String,
+    /// Different after everything that changes the list.
+    pub list: u64,
+    /// What just happened, for the line under the title.
+    pub news: String,
 }
 
 #[derive(Clone)]
@@ -65,6 +75,20 @@ pub struct Row {
     pub bytes: u64,
     pub folder: bool,
     pub picked: Picked,
+    pub state: State,
+}
+
+/// What will happen to a line when the changes are saved.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum State {
+    #[default]
+    Same,
+    Deleted,
+    Added,
+    Renamed {
+        was: String,
+    },
 }
 
 fn in_words<S: Serializer>(bytes: &u64, serializer: S) -> Result<S::Ok, S::Error> {
@@ -112,7 +136,7 @@ pub fn title(paths: &[PathBuf]) -> String {
 }
 
 /// Something that is only named like one is opened too, to say what is wrong with it.
-fn is_archive(path: &Path) -> bool {
+pub fn is_archive(path: &Path) -> bool {
     looks_like_archive(path)
         || (path.is_file() && (has_archive_name(path) || is_part_of_archive(path)))
 }
@@ -124,10 +148,9 @@ impl LockedView {
         progress: &dyn Progress,
     ) -> zipit_core::Result<ArchiveView> {
         let archive = Archive::open_with(&self.path, password, progress)?;
-        let is_file = |entry: &&Entry| matches!(entry.kind, EntryKind::File { .. });
         Ok(ArchiveView {
             title: self.title.clone(),
-            files: archive.entries().iter().filter(is_file).count() as u64,
+            files: files(&archive),
             bytes: archive.total_size(),
             dest: match self.path.parent() {
                 Some(folder) if self.here => folder.to_path_buf(),
@@ -139,8 +162,42 @@ impl LockedView {
             },
             here: self.here,
             picks: Picks::default(),
+            unsaved: Unsaved::default(),
+            fixed: cant_change(&archive).map(words::cant_change),
+            folder: String::new(),
+            list: 0,
+            news: String::new(),
             archive: Arc::new(archive),
         })
+    }
+}
+
+fn files(archive: &Archive) -> u64 {
+    let is_file = |entry: &&Entry| matches!(entry.kind, EntryKind::File { .. });
+    archive.entries().iter().filter(is_file).count() as u64
+}
+
+impl ArchiveView {
+    /// Shows what was saved, in the same folder.
+    pub fn saved(&mut self, archive: Archive) {
+        self.files = files(&archive);
+        self.bytes = archive.total_size();
+        self.fixed = cant_change(&archive).map(words::cant_change);
+        self.archive = Arc::new(archive);
+        (self.picks, self.unsaved) = (Picks::default(), Unsaved::default());
+        self.changed();
+        self.news = "Saved. ".to_owned();
+    }
+
+    /// After everything that changes the list.
+    pub fn changed(&mut self) {
+        self.folder = self.unsaved.nearest(self.archive.entries(), &self.folder);
+        self.list += 1;
+        self.news.clear();
+    }
+
+    pub fn rows(&self, from: usize) -> Vec<Row> {
+        rows(self.archive.entries(), &self.unsaved, &self.picks, &self.folder, from)
     }
 }
 
@@ -176,55 +233,110 @@ fn unnamed_archive(paths: &[PathBuf]) -> PathBuf {
 }
 
 /// What is directly in `folder`, starting with line `from`: folders first, then files.
-pub fn rows(entries: &[Entry], picks: &Picks, folder: &str, from: usize) -> Vec<Row> {
+pub fn rows(
+    entries: &[Entry],
+    unsaved: &Unsaved,
+    picks: &Picks,
+    folder: &str,
+    from: usize,
+) -> Vec<Row> {
     /// All in it, and whether some of it is picked and some isn't.
     #[derive(Default)]
     struct Inside {
         bytes: u64,
+        /// What is deleted counts only if nothing else is left.
+        deleted_bytes: u64,
         on: bool,
         off: bool,
+        kept: bool,
+        added: bool,
     }
-    let mut folders: HashMap<&str, Inside> = HashMap::new();
-    let mut files = Vec::new();
-    for entry in entries {
-        let inside = match folder {
-            "" => Some(&*entry.path),
-            _ => entry.path.strip_prefix(folder).and_then(|rest| rest.strip_prefix('/')),
-        };
-        let Some(inside) = inside else { continue };
-        let bytes = if let EntryKind::File { size, .. } = entry.kind { size } else { 0 };
-        match inside.split_once('/') {
-            Some((name, _)) if !name.is_empty() => {
-                let inside = folders.entry(name).or_default();
-                inside.bytes = inside.bytes.saturating_add(bytes);
-                let picked = !picks.is_empty() && picks.has(&entry.path);
-                inside.on |= picked;
-                // A folder has no tick of its own if all its files were picked one by one.
-                inside.off |= !picked && !matches!(entry.kind, EntryKind::Dir);
+    impl Inside {
+        fn count(&mut self, mark: Mark, bytes: u64) {
+            let sum = if mark == Mark::Deleted { &mut self.deleted_bytes } else { &mut self.bytes };
+            *sum = sum.saturating_add(bytes);
+            self.kept |= mark == Mark::Kept;
+            self.added |= mark == Mark::Added;
+        }
+
+        fn mark(&self) -> Mark {
+            match (self.kept, self.added) {
+                (true, _) => Mark::Kept,
+                (false, true) => Mark::Added,
+                (false, false) => Mark::Deleted,
             }
-            _ if matches!(entry.kind, EntryKind::Dir) => {
-                folders.entry(inside).or_default();
-            }
-            _ => files.push((inside, bytes)),
         }
     }
+    let mut folders: HashMap<String, Inside> = HashMap::new();
+    let mut files = Vec::new();
+    for line in unsaved.lines(entries) {
+        let inside = match folder {
+            "" => Some(&*line.path),
+            _ => line.path.strip_prefix(folder).and_then(|rest| rest.strip_prefix('/')),
+        };
+        let Some(inside) = inside else { continue };
+        let (name, is_inside) = match inside.split_once('/') {
+            Some((name, _)) if !name.is_empty() => (name, true),
+            _ if line.folder => (inside, false),
+            _ => {
+                files.push((inside.to_owned(), line.bytes, line.mark));
+                continue;
+            }
+        };
+        if !folders.contains_key(name) {
+            folders.insert(name.to_owned(), Inside::default());
+        }
+        let Some(inside) = folders.get_mut(name) else { continue };
+        inside.count(line.mark, line.bytes);
+        if is_inside && line.mark != Mark::Deleted {
+            let picked = !picks.is_empty() && picks.has(&line.path);
+            inside.on |= picked;
+            // A folder has no tick of its own if all its files were picked one by one.
+            inside.off |= !picked && !line.folder;
+        }
+    }
+    let mut folders: Vec<_> = folders.into_iter().collect();
+    if unsaved.count() > 0 {
+        // Something else has the name of what is deleted now.
+        let kept = folders.iter().filter(|(_, inside)| inside.mark() != Mark::Deleted);
+        let mut taken: HashSet<_> = kept.map(|(name, _)| fold_case(name)).collect();
+        let kept = files.iter().filter(|(_, _, mark)| *mark != Mark::Deleted);
+        taken.extend(kept.map(|(name, ..)| fold_case(name)));
+        let is_shown =
+            |name: &str, mark: Mark| mark != Mark::Deleted || !taken.contains(&fold_case(name));
+        folders.retain(|(name, inside)| is_shown(name, inside.mark()));
+        files.retain(|(name, _, mark)| is_shown(name, *mark));
+    }
+    let old_names = unsaved.old_names();
     let path = |name: &str| match folder {
         "" => name.to_owned(),
         _ => format!("{folder}/{name}"),
     };
-    let row = |name: &str, bytes, is_folder, picked: Option<Picked>| Row {
-        name: name.to_owned(),
+    let was = |name: &str, mark| match mark {
+        Mark::Added => None,
+        _ if old_names.is_empty() => None,
+        _ => old_names.get(&path(name)).copied(),
+    };
+    let row = |name: String, bytes, mark, is_folder, picked: Option<Picked>| Row {
         bytes,
         folder: is_folder,
-        picked: picked.unwrap_or(match picks.has(&path(name)) {
+        picked: picked.unwrap_or(match picks.has(&path(&name)) {
             true => Picked::All,
             false => Picked::None,
         }),
-        path: path(name),
+        path: path(&name),
+        state: match (mark, was(&name, mark)) {
+            (Mark::Kept, Some(was)) => State::Renamed { was: was.to_owned() },
+            (Mark::Kept, None) => State::Same,
+            (Mark::Deleted, _) => State::Deleted,
+            (Mark::Added, _) => State::Added,
+        },
+        name,
     };
-    let mut folders: Vec<_> = folders.into_iter().collect();
-    folders.sort_by_cached_key(|(name, _)| fold_case(name));
-    files.sort_by_cached_key(|(name, _)| fold_case(name));
+    // A line stays where it is when it gets another name.
+    let place = |name: &str, mark| fold_case(was(name, mark).unwrap_or(name));
+    folders.sort_by_cached_key(|(name, inside)| place(name, inside.mark()));
+    files.sort_by_cached_key(|(name, _, mark)| place(name, *mark));
     let folders = folders.into_iter().map(|(name, inside)| {
         let picked = match (inside.on, inside.off) {
             (true, true) => Some(Picked::Some),
@@ -232,9 +344,11 @@ pub fn rows(entries: &[Entry], picks: &Picks, folder: &str, from: usize) -> Vec<
             (false, true) => Some(Picked::None),
             (false, false) => None,
         };
-        row(name, inside.bytes, true, picked)
+        let mark = inside.mark();
+        let bytes = if mark == Mark::Deleted { inside.deleted_bytes } else { inside.bytes };
+        row(name, bytes, mark, true, picked)
     });
-    let files = files.into_iter().map(|(name, bytes)| row(name, bytes, false, None));
+    let files = files.into_iter().map(|(name, bytes, mark)| row(name, bytes, mark, false, None));
     folders.chain(files).skip(from).take(ROWS).collect()
 }
 
@@ -418,7 +532,8 @@ mod tests {
     }
 
     fn row(name: &str, path: &str, bytes: u64, folder: bool) -> Row {
-        Row { name: name.into(), path: path.into(), bytes, folder, picked: Picked::None }
+        let (picked, state) = (Picked::None, State::Same);
+        Row { name: name.into(), path: path.into(), bytes, folder, picked, state }
     }
 
     #[test]
@@ -433,7 +548,7 @@ mod tests {
             entry("audio/song", Some(7)),
         ];
         assert_eq!(
-            rows(&entries, &Picks::default(), "", 0),
+            rows(&entries, &Unsaved::default(), &Picks::default(), "", 0),
             [
                 row("audio", "audio", 7, true),
                 row("Zebra", "Zebra", 11, true),
@@ -442,30 +557,78 @@ mod tests {
             ]
         );
         assert_eq!(
-            rows(&entries, &Picks::default(), "Zebra", 0),
+            rows(&entries, &Unsaved::default(), &Picks::default(), "Zebra", 0),
             [row("deep", "Zebra/deep", 10, true), row("y", "Zebra/y", 1, false)]
         );
-        assert_eq!(rows(&entries, &Picks::default(), "Zeb", 0), []);
+        assert_eq!(rows(&entries, &Unsaved::default(), &Picks::default(), "Zeb", 0), []);
+    }
+
+    #[test]
+    fn changes_are_seen_in_the_list() {
+        let entries = [
+            entry("Beach/1", Some(10)),
+            entry("Mountains", None),
+            entry("Mountains/1", Some(3)),
+            entry("Mountains/2", Some(4)),
+            entry("map.pdf", Some(5)),
+            entry("old", Some(6)),
+        ];
+        let (none, mut unsaved) = (Picks::default(), Unsaved::default());
+        unsaved.rename(&entries, "Mountains", "Alps").unwrap();
+        unsaved.delete(&entries, &none, Some("Alps/1")).unwrap();
+        unsaved.delete(&entries, &none, Some("map.pdf")).unwrap();
+        let states = |unsaved: &Unsaved, folder| {
+            let rows = rows(&entries, unsaved, &none, folder, 0).into_iter();
+            rows.map(|row| (row.name, row.bytes, row.state)).collect::<Vec<_>>()
+        };
+        let line = |name: &str, bytes, state| (name.to_owned(), bytes, state);
+        // Not in the order of the new names, or lines would jump away.
+        assert_eq!(
+            states(&unsaved, ""),
+            [
+                line("Beach", 10, State::Same),
+                line("Alps", 4, State::Renamed { was: "Mountains".into() }),
+                line("map.pdf", 5, State::Deleted),
+                line("old", 6, State::Same),
+            ]
+        );
+        assert_eq!(
+            states(&unsaved, "Alps"),
+            [line("1", 3, State::Deleted), line("2", 4, State::Same)]
+        );
+        // What takes the place of something deleted hides it, and every name is there once.
+        unsaved.rename(&entries, "old", "MAP.pdf").unwrap();
+        assert_eq!(
+            states(&unsaved, "")[2..],
+            [line("MAP.pdf", 6, State::Renamed { was: "old".into() })]
+        );
+        // It doesn't jump away when it is deleted, either.
+        unsaved.delete(&entries, &none, Some("Alps")).unwrap();
+        assert_eq!(states(&unsaved, "")[1], line("Alps", 7, State::Deleted));
+        assert!(states(&unsaved, "Alps").iter().all(|line| line.2 == State::Deleted));
     }
 
     #[test]
     fn long_lists_come_in_parts() {
         let entries: Vec<_> = (0..1200).map(|i| entry(&format!("{i:04}"), Some(i))).collect();
-        assert_eq!(rows(&entries, &Picks::default(), "", 0).len(), 500);
-        let last = rows(&entries, &Picks::default(), "", 1000);
+        assert_eq!(rows(&entries, &Unsaved::default(), &Picks::default(), "", 0).len(), 500);
+        let last = rows(&entries, &Unsaved::default(), &Picks::default(), "", 1000);
         assert_eq!((last.len(), &*last[0].name), (200, "1000"));
-        assert_eq!(rows(&entries, &Picks::default(), "", 1200), []);
+        assert_eq!(rows(&entries, &Unsaved::default(), &Picks::default(), "", 1200), []);
     }
 
     #[test]
     fn odd_names_from_a_hostile_archive_do_no_harm() {
         let entries = [entry("", Some(1)), entry("/x", Some(2)), entry("a//b", Some(u64::MAX))];
-        let all = rows(&entries, &Picks::default(), "", 0);
+        let all = rows(&entries, &Unsaved::default(), &Picks::default(), "", 0);
         assert_eq!(
             all,
             [row("a", "a", u64::MAX, true), row("", "", 1, false), row("/x", "/x", 2, false)]
         );
-        assert_eq!(rows(&entries, &Picks::default(), "a", 0), [row("/b", "a//b", u64::MAX, false)]);
+        assert_eq!(
+            rows(&entries, &Unsaved::default(), &Picks::default(), "a", 0),
+            [row("/b", "a//b", u64::MAX, false)]
+        );
     }
 
     struct Cancelled;

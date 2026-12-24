@@ -43,6 +43,23 @@ impl Picks {
         names.find_map(|name| self.0.get(name).copied()).unwrap_or(false)
     }
 
+    /// Whether this belongs to what is picked. The name of a folder would bring back what was
+    /// taken out of it.
+    pub fn takes(&self, path: &str, is_folder: bool) -> bool {
+        let inside = format!("{path}/");
+        let is_part = |(name, on): (&String, &bool)| !on && name.starts_with(&inside);
+        self.has(path) && !(is_folder && self.0.iter().any(is_part))
+    }
+
+    /// The only line that is picked, if it is only one.
+    pub fn single(&self) -> Option<&str> {
+        let mut rules = self.0.iter();
+        match (rules.next(), rules.next()) {
+            (Some((path, true)), None) if !path.is_empty() => Some(path),
+            _ => None,
+        }
+    }
+
     /// What to extract. Nothing stands for everything.
     pub fn names(&self, entries: &[Entry]) -> Vec<String> {
         self.picked(entries).into_iter().map(|entry| entry.path.clone()).collect()
@@ -53,13 +70,8 @@ impl Picks {
         if self.is_empty() {
             return Vec::new();
         }
-        // The name of a folder would bring back what was taken out of it.
-        let is_whole = |entry: &Entry| {
-            let inside = format!("{}/", entry.path);
-            !self.0.iter().any(|(name, on)| !on && name.starts_with(&inside))
-        };
-        let picked = entries.iter().filter(|entry| self.has(&entry.path));
-        let picked: Vec<_> = picked.filter(|entry| !is_folder(entry) || is_whole(entry)).collect();
+        let is_picked = |entry: &&Entry| self.takes(&entry.path, is_folder(entry));
+        let picked: Vec<_> = entries.iter().filter(is_picked).collect();
         if picked.len() == entries.len() { Vec::new() } else { picked }
     }
 
@@ -119,6 +131,21 @@ mod tests {
         assert_eq!(picks.names(&all), ["a/1", "a/2", "a/b/3", "a/empty"]);
         picks.set("a", false);
         assert!(picks.is_empty());
+    }
+
+    #[test]
+    fn only_a_single_line_can_get_another_name() {
+        let mut picks = Picks::default();
+        assert_eq!(picks.single(), None);
+        picks.set("a", true);
+        assert_eq!(picks.single(), Some("a"));
+        picks.set("a/b", false);
+        assert_eq!(picks.single(), None);
+        picks.set("a/b", true);
+        picks.set("5", true);
+        assert_eq!(picks.single(), None);
+        picks.set("", true);
+        assert_eq!(picks.single(), None);
     }
 
     /// The folder itself is still picked then, but nothing of it is left.

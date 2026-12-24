@@ -21,7 +21,7 @@ mod write;
 
 use std::path::PathBuf;
 
-pub use change::{CantChange, Changes, cant_change, change};
+pub use change::{CantChange, Changes, cant_change, change, check_changes};
 pub use error::{Error, Result};
 pub use extract::{Archive, ExtractOptions, extract, test_archive};
 pub use originals::Originals;

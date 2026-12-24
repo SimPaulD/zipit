@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browser;
+mod changes;
 mod defaults;
 mod gather;
 mod jobs;
@@ -29,7 +30,7 @@ use tauri_plugin_dialog::{DialogExt, FilePath};
 use gather::Gathering;
 use looks::Looks;
 use options::{About, Choices, Problems, Type};
-use session::{Choice, Dest, Packing, Session, ToPage};
+use session::{Choice, Dest, Packing, Pick, Session, ToPage};
 use settings::{Settings, Theme};
 use start::Start;
 use view::Row;
@@ -133,10 +134,52 @@ fn use_options(app: State<App>, choices: Choices) -> Problems {
     app.session.use_options(choices)
 }
 
-/// Returns what the main button does then.
+/// Returns what can be done then.
 #[tauri::command(async)]
-fn pick(app: State<App>, path: &str, on: bool) -> String {
+fn pick(app: State<App>, path: &str, on: bool) -> Pick {
     app.session.pick(path, on)
+}
+
+// These return why it isn't possible, or nothing.
+
+#[tauri::command(async)]
+fn delete(app: State<App>, path: Option<&str>) -> String {
+    app.session.delete(path)
+}
+
+#[tauri::command(async)]
+fn rename(app: State<App>, path: &str, name: &str) -> String {
+    app.session.rename(path, name)
+}
+
+/// Without a path, the last change is undone.
+#[tauri::command(async)]
+fn undo(app: State<App>, path: Option<&str>) -> String {
+    app.session.undo(path)
+}
+
+#[tauri::command(async)]
+fn discard(app: State<App>) {
+    app.session.discard();
+}
+
+#[tauri::command(async)]
+fn add(app: State<App>, window: WebviewWindow) {
+    let files = window.dialog().file().set_parent(&window).blocking_pick_files();
+    let files = files.unwrap_or_default().into_iter();
+    let paths: Vec<_> = files.filter_map(|path| path.into_path().ok()).collect();
+    if !paths.is_empty() {
+        app.session.add(paths);
+    }
+}
+
+/// The answer to whether the changes should be saved before something else is done.
+#[tauri::command]
+fn leave(app: State<App>, window: WebviewWindow, save: bool, password: Option<String>) {
+    app.session.leave(save, password, move || {
+        // If this fails, the window is closing already.
+        let _ = window.destroy();
+    });
 }
 
 #[tauri::command]
@@ -253,7 +296,7 @@ fn heard(window: &tauri::Window, event: &WindowEvent) {
         WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
             app.session.hover(false);
             if !paths.is_empty() {
-                app.session.open(paths.clone());
+                app.session.dropped(paths.clone());
             }
         }
         _ => {}
@@ -353,6 +396,12 @@ fn main() {
             about_type,
             use_options,
             pick,
+            delete,
+            rename,
+            undo,
+            discard,
+            add,
+            leave,
             view,
             test,
             answer,

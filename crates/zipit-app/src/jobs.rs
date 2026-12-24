@@ -11,8 +11,8 @@ use std::{fs, io};
 use zipit_core::format::{Entry, EntryKind};
 use zipit_core::names::has_double_folder;
 use zipit_core::{
-    Archive, Error, Existing, ExtractOptions, Mode, Originals, PackOptions, Progress, Skipped,
-    extract, pack, starter, test_archive, winfs,
+    Archive, Changes, Error, Existing, ExtractOptions, Mode, Originals, PackOptions, Progress,
+    Skipped, change, extract, pack, starter, test_archive, winfs,
 };
 
 use crate::options::Options;
@@ -34,6 +34,12 @@ pub enum Job {
         picks: Picks,
         own_folder: bool,
         existing: Existing,
+    },
+    /// Replaces the archive by one with these changes.
+    Change {
+        archive: Arc<Archive>,
+        changes: Changes,
+        mode: Mode,
     },
     /// Looks for damage and writes nothing.
     Test {
@@ -58,6 +64,8 @@ pub enum Event {
     Finished(Summary),
     /// This file can be shown now.
     View(PathBuf),
+    /// Everything is saved, and this is the archive now. If it can't be opened, that says why.
+    Changed(Result<Archive, Message>),
     Failed(Message),
     Cancelled,
 }
@@ -180,6 +188,12 @@ impl Job {
                     Err(error) => error.into(),
                 }
             }
+            Job::Change { archive, changes, mode } => {
+                match change(&archive, &changes, &PackOptions::new(mode), progress) {
+                    Ok(_) => Event::Changed(archive.reopen().map_err(|error| explain(&error))),
+                    Err(error) => error.into(),
+                }
+            }
             Job::Test { archive } => match test_archive(&archive, progress) {
                 Ok(damaged) => {
                     let entries = archive.entries().iter();
@@ -273,7 +287,7 @@ impl Runner {
                 })
             });
             let mut shown = report.shown();
-            if matches!(last, Event::Finished(_)) {
+            if matches!(last, Event::Finished(_) | Event::Changed(_)) {
                 shown.finish();
             }
             // First, so that the next job can start as soon as the window hears of it.

@@ -29,6 +29,7 @@ pub enum ItemKind {
     Link { target: String, is_dir: bool },
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScanItem {
     pub source: PathBuf,
     /// The name in the archive: relative, with `/`.
@@ -62,15 +63,38 @@ pub fn scan(inputs: &[PathBuf], exclude: &[PathBuf], progress: &dyn Progress) ->
 
 /// Lists each input with its name in a folder of an archive that is there already. Unlike
 /// with [`scan`], a single folder keeps its name too.
+///
+/// `listed` was found before by [`list_into`], and gets the names it has there.
 pub(crate) fn scan_into(
+    inputs: &[(PathBuf, String)],
+    listed: &[ScanItem],
+    exclude: &[PathBuf],
+    progress: &dyn Progress,
+) -> Result<Scan> {
+    let mut scan = list_into(inputs, exclude, progress)?;
+    for item in listed {
+        go_on(progress)?;
+        // It may have changed since.
+        let follow = !matches!(item.kind, ItemKind::Link { .. });
+        match read_item(&item.source, item.stored.clone(), follow) {
+            Ok(Ok(item)) => scan.items.push(item),
+            Ok(Err(reason)) => scan.unreadable(&item.source, reason),
+            Err(source) => return Err(Error::Io { path: item.source.clone(), source }),
+        }
+    }
+    scan.finish(progress)?;
+    scan.count_bytes();
+    Ok(scan)
+}
+
+/// Like [`list`], but each input keeps its name and goes into a folder of an archive.
+pub fn list_into(
     inputs: &[(PathBuf, String)],
     exclude: &[PathBuf],
     progress: &dyn Progress,
 ) -> Result<Scan> {
     let inputs: Vec<_> = inputs.iter().map(|(input, folder)| (&**input, Some(&**folder))).collect();
-    let mut scan = list_all(&inputs, exclude, progress)?;
-    scan.finish(progress)?;
-    Ok(scan)
+    list_all(&inputs, exclude, progress)
 }
 
 /// Like [`scan`], but without opening every file, which takes a virus scanner much longer.
@@ -116,11 +140,7 @@ fn list_all(
         };
         scan.walk(input, &prefix, &exclude, &mut names, progress)?;
     }
-    scan.total_bytes = scan
-        .items
-        .iter()
-        .map(|item| if let ItemKind::File { size, .. } = item.kind { size } else { 0 })
-        .sum();
+    scan.count_bytes();
     Ok(scan)
 }
 
@@ -183,6 +203,14 @@ fn input_name(input: &Path) -> Option<String> {
 }
 
 impl Scan {
+    fn count_bytes(&mut self) {
+        let size = |item: &ScanItem| match item.kind {
+            ItemKind::File { size, .. } => size,
+            _ => 0,
+        };
+        self.total_bytes = self.items.iter().map(size).sum();
+    }
+
     fn unreadable(&mut self, path: &Path, error: impl ToString) {
         self.unreadable = true;
         self.skip(path, &error.to_string());

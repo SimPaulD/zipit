@@ -18,7 +18,7 @@ use crate::extract::Only;
 use crate::format::{Entry, EntryKind};
 use crate::other::guarded;
 use crate::pack::{check, filled};
-use crate::safe_path::{fold_case, safe_join};
+use crate::safe_path::{NameSet, fold_case, safe_join};
 use crate::scan::{ItemKind, Scan, ScanItem, scan_into};
 use crate::write::split::{Output, left};
 use crate::write::{Target, Written};
@@ -37,6 +37,8 @@ pub struct Changes {
     pub rename: Vec<(String, String)>,
     /// What to add, and the folder in the archive it goes into; "" is the top.
     pub add: Vec<(PathBuf, String)>,
+    /// Exactly these items, under exactly these names. A folder comes without what is in it.
+    pub add_as: Vec<ScanItem>,
     /// Added files replace those with the same name. Otherwise that is
     /// [`Error::WouldOverwrite`], with paths in the archive.
     pub replace: bool,
@@ -179,7 +181,7 @@ fn change_with(
     };
 
     let exclude = [&[path.clone()][..], &left(&path)].concat();
-    let scan = scan_into(&changes.add, &exclude, progress)?;
+    let scan = scan_into(&changes.add, &changes.add_as, &exclude, progress)?;
     let is_input = |path: &&PathBuf| changes.add.iter().any(|(input, _)| input == *path);
     if let Some(path) = scan.excluded.iter().find(is_input) {
         return Err(Error::OutputIsInput(path.clone()));
@@ -218,6 +220,13 @@ fn change_with(
         originals: Originals::Kept,
         kept_old: false,
     })
+}
+
+/// Whether these changes fit together and to what is in an archive. Looks at nothing on the
+/// disk, and so not at [`Changes::add`].
+pub fn check_changes(entries: &[Entry], changes: &Changes) -> Result<()> {
+    let scan = Scan { items: changes.add_as.clone(), ..Scan::default() };
+    plan(entries, changes, scan).map(drop)
 }
 
 /// Fails if another program has written to the archive or replaced it.
@@ -316,6 +325,13 @@ fn place_added(items: &mut Vec<Item>, changes: &Changes, mut scan: Scan) -> Resu
     }
     if scan.items.is_empty() {
         return Ok(scan);
+    }
+    let mut names = NameSet::new();
+    for item in &changes.add_as {
+        check_name(&item.stored)?;
+        if !names.insert(&item.stored) {
+            return Err(Error::BadName(item.stored.clone()));
+        }
     }
     // How the archive spells each of its folders. Not all have an entry of their own.
     let mut folders: HashMap<String, String> = HashMap::new();
@@ -458,6 +474,27 @@ mod tests {
         ] {
             assert_eq!(planned(&OLD, &changes(delete, rename), &[]).unwrap(), want);
         }
+    }
+
+    /// What the window asks after every change, long before anything is written.
+    #[test]
+    fn impossible_changes_are_known_before() {
+        let entries: Vec<_> = OLD.iter().map(|path| entry(path)).collect();
+        let check = |mut changes: Changes, add: &[&str]| {
+            changes.add_as = add.iter().map(|path| item(path)).collect();
+            check_changes(&entries, &changes)
+        };
+        let taken = |rename: &[(&str, &str)], add: &[&str]| check(changes(&[], rename), add);
+        assert!(check(changes(&["ab.txt"], &[("a/2.txt", "ab.txt")]), &["a/2.txt", "n/"]).is_ok());
+        for (rename, add) in [
+            (&[("a/2.txt", "ab.txt")][..], &[][..]),
+            (&[], &["a"]),
+            (&[], &["nul.txt"]),
+            (&[], &["x", "X"]),
+        ] {
+            assert!(matches!(taken(rename, add), Err(Error::BadName(_))), "{rename:?} {add:?}");
+        }
+        assert!(matches!(taken(&[], &["AB.txt"]), Err(Error::WouldOverwrite(_))));
     }
 
     #[test]

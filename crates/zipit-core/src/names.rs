@@ -93,7 +93,7 @@ pub fn another_name(path: &Path) -> PathBuf {
 }
 
 /// Like `another_name`, but `is_free` decides which one is.
-pub(crate) fn another_name_if(path: &Path, is_free: impl Fn(&Path) -> bool) -> PathBuf {
+pub fn another_name_if(path: &Path, is_free: impl Fn(&Path) -> bool) -> PathBuf {
     let mut ending = OsString::new();
     let mut stem = Path::new(path.file_name().unwrap_or_default());
     // `a.tar.gz` has two.

@@ -20,6 +20,12 @@ use crate::safe_path::fold_case;
 use crate::sink::{Existing, ExtractReport, Sink};
 use crate::{Error, Kind, Password, Progress, Result, Skipped, winfs};
 
+impl std::fmt::Debug for Archive {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_tuple("Archive").field(&self.path).finish()
+    }
+}
+
 /// An opened archive of any type.
 pub struct Archive {
     path: PathBuf,
@@ -73,6 +79,11 @@ impl Archive {
                 Ok(archive)
             }
         }
+    }
+
+    /// What is in the same file now. If this one was unlocked, the new one is too.
+    pub fn reopen(&self) -> Result<Self> {
+        Self::open_with(&self.path, self.password().as_ref(), &())
     }
 
     /// Only opens a `.zipit`. A program that calls nothing else doesn't contain the readers

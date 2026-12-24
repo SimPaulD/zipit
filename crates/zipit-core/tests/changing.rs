@@ -13,9 +13,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use common::*;
 use rayon::prelude::*;
 use zipit_core::format::{EntryKind, read_index};
+use zipit_core::scan::{self, ScanItem};
 use zipit_core::{
-    Archive, CantChange, Changes, Error, Mode, PackKind, PackOptions, PackReport, Progress, Result,
-    cant_change, change, pack,
+    Archive, CantChange, Changes, Error, ExtractOptions, Mode, PackKind, PackOptions, PackReport,
+    Progress, Result, cant_change, change, check_changes, extract, pack,
 };
 use zipit_testkit::{SMALL_TREE_DATE, hex_noise, noise};
 
@@ -126,6 +127,7 @@ fn everything_at_once() {
                     (new.join("keep.txt"), String::new()),
                 ],
                 replace: true,
+                ..Default::default()
             };
             let report = change_it(&out, key, &changes).unwrap();
             assert_eq!(listing(dir.path()), [&format!("a.{ending}"), "new", "src"]);
@@ -849,4 +851,72 @@ with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_STORED) as z:
     let archive = open(&path, None);
     assert_eq!(names(&path, None), ["first", "last", "new"]);
     assert!(archive.entries().iter().all(|e| matches!(e.kind, EntryKind::File { .. })));
+}
+
+/// The window lists first what is added, and may give some of it another name.
+#[test]
+fn single_items_are_added_under_the_name_they_get() {
+    TYPES.par_iter().for_each(|ending| {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, new) = (dir.path().join("src"), dir.path().join("new"));
+        let out = dir.path().join(format!("a.{ending}"));
+        write_tree(&src);
+        pack_as(&[src], &out, None);
+        for (name, text) in [("new/a.txt", "a"), ("new/deep/left out.txt", "no")] {
+            fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let listed = scan::list_into(&[(new.clone(), "Folder".into())], &[], &()).unwrap();
+        let listed: Vec<_> =
+            listed.items.into_iter().map(|item| (item.stored.clone(), item)).collect();
+        let item = |name: &str, stored: &str| {
+            let (_, item) = listed.iter().find(|(listed, _)| listed == name).unwrap();
+            ScanItem { stored: stored.into(), ..item.clone() }
+        };
+        // Grown since it was listed.
+        fs::write(new.join("a.txt"), "grown").unwrap();
+        let add_as =
+            vec![item("Folder/new/a.txt", "folder/b (2).txt"), item("Folder/new/deep", "deep")];
+        let changes = Changes { add_as, ..Default::default() };
+        assert!(check_changes(open(&out, None).entries(), &changes).is_ok());
+        let report = change_it(&out, None, &changes).unwrap();
+        assert_eq!(report.added, 1, "{ending}");
+        let names = names(&out, None);
+        assert!(names.contains(&"Folder/b (2).txt".into()), "{ending}: {names:?}");
+        assert!(names.contains(&"deep".into()) && !names.iter().any(|n| n.contains("left out")));
+        let to = dir.path().join("out");
+        extract(&open(&out, None), &to, &ExtractOptions::default(), &()).unwrap();
+        assert_eq!(fs::read(to.join("Folder/b (2).txt")).unwrap(), b"grown");
+        // If it is gone, nothing changes.
+        let before = fs::read(&out).unwrap();
+        fs::remove_file(new.join("a.txt")).unwrap();
+        let changes = Changes { add_as: vec![item("Folder/new/a.txt", "x")], ..changes };
+        let Err(Error::Io { path, .. }) = change_it(&out, None, &changes) else { panic!() };
+        assert_eq!(path, new.join("a.txt"));
+        assert_eq!(fs::read(&out).unwrap(), before);
+    });
+}
+
+#[test]
+fn a_changed_archive_is_opened_again_without_asking() {
+    for (name, key) in [
+        ("a.zipit", None),
+        ("a.zip", Some("pä55")),
+        ("b.zipit", Some("pä55")),
+        ("a.7z", Some("pä55")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, out) = (dir.path().join("src"), dir.path().join(name));
+        write_tree(&src);
+        pack_as(&[src], &out, key);
+        let old = open(&out, key);
+        if let Some(key) = key {
+            old.unlock(&password(key)).unwrap();
+        }
+        change(&old, &delete(&["private.txt"]), &options(), &()).unwrap();
+        let new = old.reopen().unwrap();
+        assert!(!new.locked(), "{name}");
+        assert_eq!(new.entries().len(), old.entries().len() - 1);
+        change(&new, &delete(&["keep.txt"]), &options(), &()).unwrap();
+    }
 }

@@ -229,6 +229,9 @@ impl App {
             "Enter" => (13, "\r"),
             "Escape" => (27, ""),
             "End" => (35, ""),
+            "Delete" => (46, ""),
+            "F2" => (113, ""),
+            "z" => (90, ""),
             "ArrowDown" => (40, ""),
             _ => panic!("unknown key {key}"),
         };
@@ -769,6 +772,189 @@ fn a_file_is_opened_with_a_double_click() {
     zipit_testkit::clear_readonly(&dir.path().join("settings"));
 }
 
+/// What the list says about its lines.
+const LINES: &str = "[...document.querySelectorAll('#files > *')].map((row) => \
+                     row.innerText.replaceAll('\\n', ' ')).join('; ')";
+
+#[test]
+fn a_file_gets_another_name_in_the_list() {
+    let dir = Folder::new();
+    let archive = dir.archive();
+    let app = App::start(dir.path(), &[archive.as_ref()]);
+    app.screen("open");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    let shown = |id: &str| app.eval(&format!("!!document.querySelector('{id}').offsetParent"));
+    assert_eq!((shown("#rename"), shown("#delete")), (false.into(), false.into()));
+    app.eval("document.querySelector('#files').focus()");
+    app.press("End");
+    app.press("F2");
+    assert_eq!(app.focus(), "New name");
+    let chosen =
+        "(({ activeElement: e }) => e.value.slice(e.selectionStart, e.selectionEnd))(document)";
+    assert_eq!(app.string(chosen), "readme");
+    // These belong to the text now, not to the list.
+    app.press(" ");
+    app.press("Backspace");
+    app.type_in("other");
+    app.press("Escape");
+    app.screen("open");
+    assert_eq!(app.eval("document.activeElement.id"), "files");
+    assert_eq!(app.string(LINES), "data 7.8 KB; readme.txt 5 B");
+    app.press("F2");
+    app.type_in("data");
+    app.eval("document.activeElement.value = 'DATA'");
+    app.press("Enter");
+    app.wait("document.querySelector('#refused').innerText !== ''");
+    assert_eq!(app.text("#refused"), "There is something called DATA already.");
+    assert_eq!(app.focus(), "New name");
+    app.eval("document.activeElement.select()");
+    app.type_in("notes.txt");
+    app.press("Enter");
+    app.wait("document.querySelector('#open .primary').innerText === 'Save changes'");
+    app.wait("document.querySelector('.undo') !== null");
+    assert_eq!(app.text("#refused"), "");
+    assert_eq!(app.string(LINES), "data 7.8 KB; notes.txt was readme.txt Undo");
+    assert_eq!(app.eval("document.activeElement.id"), "files");
+    let label = "document.querySelector('[aria-selected=true]').ariaLabel";
+    assert_eq!(app.string(label), "notes.txt, was readme.txt");
+    // A folder, with the button. It has no ending.
+    app.click("#files > .folder .tick");
+    app.wait("!document.querySelector('#rename').hidden");
+    app.click("#rename");
+    assert_eq!(app.string(chosen), "data");
+    app.type_in("v1.2");
+    // Clicking somewhere else keeps it too.
+    app.click("#open h1");
+    app.wait("document.querySelectorAll('.undo').length === 2");
+    assert_eq!(app.string(LINES), "v1.2 was data Undo; notes.txt was readme.txt Undo");
+    app.click("#files > .folder .name");
+    app.wait("document.querySelector('#folder').textContent === 'v1.2'");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    app.click("#open .primary");
+    app.wait("document.querySelector('#open .primary').innerText === 'Extract all'");
+    // The same folder is still shown.
+    assert_eq!(app.text("#folder"), "v1.2");
+    assert_eq!(app.text("#open [data-text=about]"), "Saved. 3 files, 7.8 KB when extracted");
+    let archive = Archive::open(&archive).unwrap();
+    let mut names: Vec<_> = archive.entries().iter().map(|e| &*e.path).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["notes.txt", "v1.2", "v1.2/levels", "v1.2/levels/1.dat", "v1.2/sound.ogg"]);
+}
+
+#[test]
+fn files_are_deleted_and_that_can_be_undone() {
+    let dir = Folder::new();
+    let archive = dir.archive();
+    let before = fs::read(&archive).unwrap();
+    let app = App::start(dir.path(), &[archive.as_ref()]);
+    app.screen("open");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    let undos = |n: u32| app.wait(&format!("document.querySelectorAll('.undo').length === {n}"));
+    let shown = |id: &str| app.eval(&format!("!!document.querySelector('{id}').offsetParent"));
+    app.eval("document.querySelector('#files').focus()");
+    app.press("End");
+    app.press("Delete");
+    undos(1);
+    assert_eq!(app.string(LINES), "data 7.8 KB; readme.txt Undo will be deleted");
+    let label = "document.querySelector('[aria-selected=true]').ariaLabel";
+    assert_eq!(app.string(label), "readme.txt, will be deleted");
+    assert_eq!(app.text("#open [data-text=about]"), "1 change, not saved yet");
+    assert!(app.text("#said").contains("1 change, not saved yet"));
+    assert_eq!((shown("#extract-to"), shown("#test")), (false.into(), false.into()));
+    app.press_with("z", 2);
+    undos(0);
+    assert_eq!((shown("#extract-to"), shown("#discard")), (true.into(), false.into()));
+    // What is picked, not the line that has the focus.
+    app.click("#files > .folder .tick");
+    app.wait("!document.querySelector('#delete').hidden");
+    app.click("#delete");
+    undos(1);
+    assert_eq!(app.string(LINES), "data Undo will be deleted; readme.txt 5 B");
+    assert_eq!(app.eval("document.activeElement.id"), "files");
+    // Its content is still there to be seen, and one of it can stay.
+    app.click("#files > .folder .name");
+    app.wait("document.querySelector('#folder').textContent === 'data'");
+    undos(2);
+    assert_eq!(
+        app.string("document.querySelector('.folder').ariaLabel"),
+        "levels, folder, will be deleted"
+    );
+    app.click("#files > :last-child .undo");
+    undos(1);
+    assert_eq!(app.string(LINES), "levels Undo will be deleted; sound.ogg 2.9 KB");
+    // Escape loses nothing.
+    app.press("Escape");
+    app.wait("document.querySelector('#save').open");
+    assert_eq!(app.text("#save-title"), "Save the changes to MyGame.zipit?");
+    assert_eq!(app.focus(), "Save changes");
+    app.press("Escape");
+    app.wait("!document.querySelector('#save').open");
+    undos(1);
+    app.click("#discard");
+    undos(0);
+    assert_eq!(app.text("#open .primary"), "Extract all");
+    assert!(fs::read(&archive).unwrap() == before);
+}
+
+#[test]
+fn closing_with_changes_asks_first() {
+    let dir = Folder::new();
+    let archive = dir.archive();
+    let mut app = App::start(dir.path(), &[archive.as_ref()]);
+    app.screen("open");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    app.eval("document.querySelector('#files').focus()");
+    app.press("Delete");
+    app.wait("document.querySelector('.undo') !== null");
+    app.close();
+    app.wait("document.querySelector('#save').open");
+    app.click("#save .quiet.aside");
+    app.wait("!document.querySelector('#save').open");
+    assert!(!app.has_ended());
+    app.close();
+    app.wait("document.querySelector('#save').open");
+    app.click("#save .primary");
+    until("the window to close", || app.has_ended().then_some(()));
+    assert_eq!(Archive::open(&archive).unwrap().entries().len(), 1);
+}
+
+#[test]
+fn an_archive_that_cant_be_changed_says_why() {
+    let dir = Folder::new();
+    let path = dir.sample("rar/rar5_win32.rar", "a.rar");
+    let app = App::start(dir.path(), &[path.as_ref()]);
+    app.screen("open");
+    app.wait("document.querySelectorAll('#files > *').length > 2");
+    let why = "Zipit can't change .rar files, because only WinRAR may create them.";
+    assert_eq!(app.text("#fixed"), why);
+    app.click("#files .tick");
+    app.wait("document.querySelector('#open .primary').innerText !== 'Extract all'");
+    app.eval("document.querySelector('#files').focus()");
+    app.press("F2");
+    app.press("Delete");
+    let tools = "[...document.querySelectorAll('#tools button')].some((b) => b.offsetParent)";
+    assert_eq!(app.eval(tools), false);
+    assert_eq!(app.eval("document.querySelectorAll('.undo, .new-name').length"), 0);
+}
+
+/// Real files can't be dropped here, so this only pretends that the question came.
+#[test]
+fn the_safe_answer_is_the_main_button() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[]);
+    app.screen("start");
+    let ask = |choices: &str| {
+        app.eval(&format!(
+            "hear({{ is: 'asking', title: 'x', examples: ['a'], choices: {choices} }})"
+        ));
+        app.screen("asking");
+        app.string("[...document.querySelectorAll('#asking button')].filter((b) => b.offsetParent).map((b) => b.innerText + (b.className === 'primary' ? '!' : '')).join()")
+    };
+    assert_eq!(ask("['keepBoth', 'keepMine', 'replace']"), "Cancel,Replace,Keep mine,Keep both!");
+    assert_eq!(app.focus(), "Keep both");
+    assert_eq!(ask("['keepMine', 'replace']"), "Cancel,Replace,Keep mine!");
+}
+
 /// As if it had been there for an hour.
 fn make_old(folder: &Path) {
     use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
@@ -1072,9 +1258,20 @@ fn every_button_can_be_reached_and_has_a_name() {
     };
     app.screen("open");
     app.wait("document.querySelectorAll('#files > *').length === 2");
+    let names = after_settings(8);
+    assert_eq!(names[..4], ["Minimize", "Close", "Add files", "Contents"]);
+    assert_eq!(names[4..], ["Change where to extract", "Test", "Cancel", "Extract all"]);
+    // Also in a line of the list.
+    app.eval("document.querySelector('#files').focus()");
+    app.press("Delete");
+    app.wait("document.querySelectorAll('.undo').length === 1");
     let names = after_settings(7);
-    assert_eq!(names[..3], ["Minimize", "Close", "Contents"]);
-    assert_eq!(names[3..], ["Change where to extract", "Test", "Cancel", "Extract all"]);
+    assert_eq!(
+        names[2..],
+        ["Add files", "Contents", "Undo data", "Discard changes", "Save changes"]
+    );
+    app.click("#discard");
+    app.wait("document.querySelectorAll('.undo').length === 0");
     app.click("#open [data-call=home]");
     app.screen("start");
     let names = after_settings(4);
@@ -1392,6 +1589,12 @@ fn pictures() {
         ("open", ""),
         ("picked", "files.children[0].querySelector('.tick').click(); files.children[2].querySelector('.tick').click();
                     files.children[1].ariaChecked = 'mixed'"),
+        ("renaming", "files.children[3].querySelector('.tick').click(); editName(files.children[3])"),
+        ("changes", "(async () => { await call('pick', { path: '', on: false }); await call('rename', { path: 'Audio', name: 'Music' }); await call('delete', { path: 'data' }); await call('delete', { path: 'readme.txt' }); await new Promise((r) => setTimeout(r, 500)); })()"),
+        ("save", "hear({ is: 'askToSave', title: 'Save the changes to MyGame.zipit?' })"),
+        ("fixed", r"$('save').close(); hear({ is: 'open', title: 'MyGame.rar', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', action: 'Extract all', lock: 'none', wrong: false,
+                        canChange: 'Zipit can\'t change .rar files, because only WinRAR may create them.' })"),
+        ("refused", "$('refused').textContent = 'There is something called data already.'; $('fixed').textContent = ''; $('tools').hidden = false"),
         ("password", r"hear({ is: 'open', title: 'MyGame.7z', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', action: 'Extract all', lock: 'files', wrong: false })"),
         ("wrong", r"hear({ is: 'open', title: 'MyGame.7z', about: '3 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', action: 'Extract all', lock: 'files', wrong: true })"),
         ("hidden", "hear({ is: 'open', title: 'MyGame.7z', about: 'Enter its password to see what is inside.', dest: '', action: 'Open', lock: 'names', wrong: false })"),
