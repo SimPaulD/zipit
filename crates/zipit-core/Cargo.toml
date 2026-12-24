@@ -75,6 +75,8 @@ zip = { workspace = true, features = [
 zstd.workspace = true
 
 [dev-dependencies]
+lz4_flex.workspace = true
+lzma-rust2.workspace = true
 proptest.workspace = true
 rars = { workspace = true, features = ["write"] }
 tempfile.workspace = true

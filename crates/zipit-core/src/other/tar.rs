@@ -5,19 +5,21 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::SystemTime;
 
 use bzip2::read::MultiBzDecoder;
 use flate2::bufread::GzDecoder;
-use lzma_rust2::XzReader;
+use lz4_flex::frame::FrameDecoder;
+use lzma_rust2::{LzipReader, XzReader};
 
+use super::old::Unix;
 use super::parts::Parts;
 use super::{
-    CUT, Kind, List, NO_DATE, NO_ORIGINAL, NOT_ON_WINDOWS, NOT_READABLE_YET, Opened, Password,
-    Reader, Run, TAR_HEADER, fill, is_tar, memory_limit, problem, tidy,
+    CUT, Kind, List, NO_DATE, NO_END, NO_ORIGINAL, NOT_ON_WINDOWS, NOT_READABLE_YET, Opened,
+    Password, Reader, Run, TAR_HEADER, fill, is_tar, memory_limit, problem, tidy,
 };
 use crate::format::{Entry, EntryKind};
 use crate::{Error, Progress, Result, winfs};
@@ -359,7 +361,14 @@ pub(crate) fn decompressed<'a>(
             decoder.window_log_max(memory.max(1).ilog2().clamp(10, 31)).map_err(problem)?;
             Box::new(decoder)
         }
-        _ => return Err(Error::NotAnArchive),
+        // This needs less than 9 MB, and the next two at most 16 MB and 512 MB.
+        Kind::Lz4 => Box::new(Lz4::new(source)),
+        Kind::Br => Box::new(Br::new(source)),
+        Kind::Lz => Box::new(LzipReader::new(BufReader::new(source))),
+        Kind::Z => Box::new(Unix::new(BufReader::new(source)).map_err(problem)?),
+        Kind::Zipit | Kind::Zip | Kind::SevenZip | Kind::Rar | Kind::Tar => {
+            return Err(Error::NotAnArchive);
+        }
     };
     Ok(Decompressed { decoder, position, total: parts.len(), progress, counts })
 }
@@ -430,6 +439,132 @@ impl Read for Gz {
             }
         }
         Ok(0)
+    }
+}
+
+/// Remembers whether more was wanted after the end.
+struct Ending<R> {
+    inner: R,
+    is_over: bool,
+}
+
+impl<R: Read> Read for Ending<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buffer)?;
+        self.is_over |= n == 0 && !buffer.is_empty();
+        Ok(n)
+    }
+}
+
+type Lz4Source = Ending<BufReader<Counted>>;
+
+/// Goes on with the next frame if there are several in a row. The library takes a missing
+/// end for a good one.
+struct Lz4 {
+    decoder: Option<FrameDecoder<io::Chain<Cursor<[u8; 4]>, Lz4Source>>>,
+    /// Between two frames.
+    source: Option<Lz4Source>,
+    /// The first version of the type has no mark at its end.
+    has_end: bool,
+}
+
+impl Lz4 {
+    const FRAME: u32 = 0x184d_2204;
+    const OLD_FRAME: u32 = 0x184c_2102;
+    /// Something for other programs. The last 4 bits can be anything.
+    const NOTE: u32 = 0x184d_2a50;
+
+    fn new(source: Counted) -> Self {
+        let source = Ending { inner: BufReader::new(source), is_over: false };
+        Self { decoder: None, source: Some(source), has_end: true }
+    }
+
+    /// Returns whether there is another frame.
+    fn start(&mut self) -> io::Result<bool> {
+        let Some(mut source) = self.source.take() else { return Ok(false) };
+        loop {
+            let mut mark = [0; 4];
+            match fill(&mut source, &mut mark)? {
+                0 => return Ok(false),
+                4 => {}
+                _ => return Err(io::Error::other(Error::damaged(NO_END))),
+            }
+            match u32::from_le_bytes(mark) {
+                found @ (Self::FRAME | Self::OLD_FRAME) => {
+                    self.has_end = found == Self::FRAME;
+                    self.decoder = Some(FrameDecoder::new(Cursor::new(mark).chain(source)));
+                    return Ok(true);
+                }
+                found if found & !0xf == Self::NOTE => {
+                    let mut len = [0; 4];
+                    source.read_exact(&mut len)?;
+                    let len = u64::from(u32::from_le_bytes(len));
+                    if io::copy(&mut source.by_ref().take(len), &mut io::sink())? < len {
+                        return Err(io::Error::other(Error::damaged(NO_END)));
+                    }
+                }
+                _ => return Err(io::Error::other("something else follows after its end")),
+            }
+        }
+    }
+}
+
+impl Read for Lz4 {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let Some(decoder) = &mut self.decoder else {
+                if self.start()? {
+                    continue;
+                }
+                return Ok(0);
+            };
+            let n = decoder.read(buffer)?;
+            if n > 0 || buffer.is_empty() {
+                return Ok(n);
+            }
+            let source = self.decoder.take().map(|decoder| decoder.into_inner().into_inner().1);
+            if self.has_end && source.as_ref().is_some_and(|source| source.is_over) {
+                return Err(io::Error::other(Error::damaged(NO_END)));
+            }
+            self.source = source;
+        }
+    }
+}
+
+/// The type has no mark, so this is also where files that only have such a name are found out.
+struct Br {
+    decoder: brotli_decompressor::Decompressor<Ending<Counted>>,
+    is_empty: bool,
+}
+
+impl Br {
+    fn new(source: Counted) -> Self {
+        let source = Ending { inner: source, is_over: false };
+        let decoder = brotli_decompressor::Decompressor::new(source, 64 << 10);
+        Self { decoder, is_empty: true }
+    }
+
+    /// Whether nothing follows after the end. The library notices only what it has read.
+    fn is_all(&mut self) -> io::Result<bool> {
+        Ok(self.decoder.read(&mut [0]).is_ok() && fill(self.decoder.get_mut(), &mut [0])? == 0)
+    }
+}
+
+impl Read for Br {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let not_br = || io::Error::other(Error::NotAnArchive);
+        match self.decoder.read(buffer) {
+            Ok(0) if !buffer.is_empty() && !self.is_all()? => Err(not_br()),
+            Ok(n) => {
+                self.is_empty &= n == 0;
+                Ok(n)
+            }
+            Err(e) if e.kind() != io::ErrorKind::InvalidData => Err(e),
+            Err(_) if self.decoder.get_ref().is_over && !self.is_empty => {
+                Err(io::Error::other(Error::damaged(NO_END)))
+            }
+            Err(_) => Err(not_br()),
+        }
     }
 }
 

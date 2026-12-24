@@ -4,6 +4,7 @@
 //! Everything is written by the [`Sink`](crate::sink::Sink), like the files of a
 //! `.zipit` archive.
 
+mod old;
 pub(crate) mod parts;
 mod rar;
 pub(crate) mod seven;
@@ -45,12 +46,18 @@ pub enum Kind {
     Bz2,
     Xz,
     Zst,
+    Lz4,
+    /// Only its name says so.
+    Br,
+    Lz,
+    /// Of the old Unix program `compress`.
+    Z,
 }
 
 impl Kind {
-    /// Whether damage is always noticed. In a `.zst` a checksum is optional.
+    /// Whether damage is always noticed. In some types a checksum is optional.
     pub fn has_checksums(self) -> bool {
-        !matches!(self, Kind::Tar | Kind::Zst)
+        !matches!(self, Kind::Tar | Kind::Zst | Kind::Lz4 | Kind::Br | Kind::Z)
     }
 
     /// Looks at how the file starts; its name doesn't matter.
@@ -64,12 +71,14 @@ impl Kind {
         Ok(Self::of_start(&start))
     }
 
-    /// Like [`of`](Self::of), and goes back to the start.
+    /// Like [`of`](Self::of), and goes back to the start. This also finds types that have no
+    /// mark but a name.
     pub(crate) fn of_parts(parts: &mut Parts) -> io::Result<Option<Kind>> {
         let mut start = Vec::new();
         parts.take(TAR_HEADER as u64).read_to_end(&mut start)?;
         parts.rewind()?;
-        Ok(Self::of_start(&start))
+        let is_br = || parts.name().to_lowercase().ends_with(".br");
+        Ok(Self::of_start(&start).or_else(|| is_br().then_some(Kind::Br)))
     }
 
     fn of_start(start: &[u8]) -> Option<Kind> {
@@ -82,6 +91,9 @@ impl Kind {
             [b'B', b'Z', b'h', b'1'..=b'9', ..] => Kind::Bz2,
             [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => Kind::Xz,
             [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => Kind::Zst,
+            [4, 0x22, 0x4d, 0x18, ..] | [2, 0x21, 0x4c, 0x18, ..] => Kind::Lz4,
+            [b'L', b'Z', b'I', b'P', ..] => Kind::Lz,
+            [0x1f, 0x9d, ..] => Kind::Z,
             _ if is_tar(start) => Kind::Tar,
             _ => return None,
         })
@@ -330,6 +342,7 @@ pub(crate) fn open(
         Kind::Zip => zip::open(parts, progress),
         Kind::SevenZip => seven::open(parts, password, progress),
         Kind::Tar | Kind::Gz | Kind::Bz2 | Kind::Xz | Kind::Zst => tar::open(parts, kind, progress),
+        Kind::Lz4 | Kind::Br | Kind::Lz | Kind::Z => tar::open(parts, kind, progress),
         Kind::Rar => rar::open(parts, password, progress),
         Kind::Zipit => Err(Error::NotAnArchive),
     }
@@ -756,6 +769,10 @@ mod tests {
             (b"\xfd7zXZ\0".to_vec(), Some(Kind::Xz)),
             (b"\x28\xb5\x2f\xfd".to_vec(), Some(Kind::Zst)),
             (b"\x50\x2a\x4d\x18".to_vec(), Some(Kind::Zst)), // starts with a comment
+            (b"\x04\x22\x4d\x18".to_vec(), Some(Kind::Lz4)),
+            (b"\x02\x21\x4c\x18".to_vec(), Some(Kind::Lz4)), // its first version
+            (b"LZIP\x01".to_vec(), Some(Kind::Lz)),
+            (b"\x1f\x9d\x90".to_vec(), Some(Kind::Z)),
             (tar, Some(Kind::Tar)),
             (posix, Some(Kind::Tar)),
             (wrong_sum, None),
@@ -774,7 +791,15 @@ mod tests {
     #[test]
     fn other_files_are_no_archives() {
         let dir = tempfile::tempdir().unwrap();
-        for (name, content) in [("a.zip", &b"no zip"[..]), ("empty.7z", b""), ("a.001", b"text")] {
+        for (name, content) in [
+            ("a.zip", &b"no zip"[..]),
+            ("empty.7z", b""),
+            ("a.001", b"text"),
+            ("text.br", b"This is only text. There is nothing compressed in it.\r\n"),
+            ("empty.br", b""),
+            // It begins like one that is empty.
+            ("more.br", b"\x06 and more"),
+        ] {
             let path = dir.path().join(name);
             fs::write(&path, content).unwrap();
             let result = Archive::open(&path);

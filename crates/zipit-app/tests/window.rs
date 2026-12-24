@@ -1693,7 +1693,7 @@ fn pictures() {
                         examples: ['data\\levels\\1.dat', 'data\\sound.ogg', 'readme.txt'] })"),
         ("tested", "hear({ is: 'tested', title: 'Everything in this archive is fine', about: '12,418 files, 48.2 GB tested', note: '', problems: [] })"),
         ("problems", r"hear({ is: 'tested', title: '2 files have a problem', about: '12,418 files, 48.2 GB tested',
-                        note: 'Not every kind of damage can be seen, because .tar and some .zst files have no checksums.',
+                        note: 'Not every kind of damage can be seen, because files of this type don\'t always have checksums.',
                         problems: [['data/levels/1.dat', 'it is damaged'], ['data/sound.ogg', 'part of its data is missing']] })"),
         ("failed", r"hear({ is: 'failed', title: 'There isn\'t enough space', detail: '48.2 GB needed, 12.0 GB free.' })"),
         ("settings", "hear({ is: 'start', ask: false }); menu(true)"),

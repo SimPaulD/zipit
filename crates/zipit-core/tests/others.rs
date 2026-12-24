@@ -11,7 +11,7 @@ use common::*;
 use rars::{ArchiveVersion, Builder};
 use zipit_core::format::EntryKind;
 use zipit_core::{Archive, Error, ExtractOptions, Password, extract, test_archive};
-use zipit_testkit::{check_small_tree, write_small_tree};
+use zipit_testkit::{check_small_tree, noise, write_small_tree};
 
 fn fixtures(folder: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(folder)
@@ -67,6 +67,141 @@ fn a_compressed_file_is_an_archive_with_one_file() {
         assert_eq!(listing(&dest), ["notes.txt"], "{}", path.display());
         assert!(fs::read(dest.join("notes.txt")).unwrap() == *want);
     }
+}
+
+/// The content of the only file in this archive.
+fn unpacked(name: &str, content: &[u8]) -> Result<Vec<u8>, Error> {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, dest) = (dir.path().join(name), dir.path().join("out"));
+    fs::write(&path, content).unwrap();
+    let archive = Archive::open(&path)?;
+    assert_eq!(archive.entries().len(), 1);
+    let report = extract(&archive, &dest, &ExtractOptions::default(), &())?;
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    Ok(fs::read(dest.join(&archive.entries()[0].path)).unwrap())
+}
+
+/// Like the Unix program of this name, with codes of up to `most` bits.
+fn compress(data: &[u8], most: u32) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x9d, 0x80 | most as u8];
+    let mut section: Vec<bool> = Vec::new();
+    let mut table = std::collections::HashMap::new();
+    // How many codes the reader knows, which is always one behind.
+    let (mut width, mut known, mut is_first) = (9, 257, true);
+    let mut put = |code: u32, clears: bool| {
+        let mut section_ends = |section: &mut Vec<bool>, width: u32| {
+            section.resize(section.len().next_multiple_of(width as usize * 8), false);
+            let byte = |bits: &[bool]| bits.iter().rev().fold(0, |sum, &bit| sum << 1 | bit as u8);
+            out.extend(section.chunks(8).map(byte));
+            section.clear();
+        };
+        // The original program goes on to 10 even if 9 are the most.
+        if known > (1 << width) - 1 && width < most.max(10) {
+            section_ends(&mut section, width);
+            width += 1;
+        }
+        section.extend((0..width).map(|bit| code >> bit & 1 == 1));
+        if clears {
+            section_ends(&mut section, width);
+            (width, known, is_first) = (9, 257, true);
+        } else if !std::mem::take(&mut is_first) && known < 1 << most {
+            known += 1;
+        }
+    };
+    let (mut next, mut code, mut since) = (257, None, 0);
+    for &byte in data {
+        let Some(before) = code else {
+            code = Some(u32::from(byte));
+            continue;
+        };
+        if let Some(&longer) = table.get(&(before, byte)) {
+            code = Some(longer);
+            continue;
+        }
+        put(before, false);
+        code = Some(u32::from(byte));
+        if next < 1 << most {
+            table.insert((before, byte), next);
+            next += 1;
+        } else {
+            since += 1;
+        }
+        // Now and then it starts anew.
+        if since == 1000 {
+            put(256, true);
+            table.clear();
+            (next, since) = (257, 0);
+        }
+    }
+    if let Some(code) = code {
+        put(code, false);
+    }
+    // The last section only has whole bytes.
+    let byte = |bits: &[bool]| bits.iter().rev().fold(0, |sum, &bit| sum << 1 | bit as u8);
+    let rest: Vec<u8> = section.chunks(8).map(byte).collect();
+    out.extend(rest);
+    out
+}
+
+#[test]
+fn unix_compress_with_short_and_long_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = long_text();
+    data.truncate(700_000);
+    data.extend(noise("compress", 200_000));
+    // The next code is used before it is known.
+    data.extend(vec![b'a'; 5000]);
+    for most in 9..=16 {
+        let packed = compress(&data, most);
+        let path = dir.path().join(format!("{most}.Z"));
+        fs::write(&path, &packed).unwrap();
+        let (ok, text) = nanazip("t", &path, "");
+        assert!(ok, "{most}: {text}");
+        assert!(unpacked("a.Z", &packed).unwrap() == data, "{most}");
+    }
+    assert_eq!(unpacked("a.Z", &compress(b"", 16)).unwrap(), b"");
+    // A code that can't exist yet, and lengths of codes that nobody uses.
+    for wrong in [&[0x1f, 0x9d, 0x90, b'a', 0xff, 0xff][..], b"\x1f\x9d\x91aaa", b"\x1f\x9d\x88a"] {
+        let result = unpacked("a.Z", wrong);
+        assert!(matches!(result, Err(Error::Damaged(_))), "{result:?}");
+    }
+}
+
+#[test]
+fn several_compressed_files_in_a_row_are_one() {
+    let read = |name: &str| fs::read(fixtures("tar").join(name)).unwrap();
+    let notes = zipit_testkit::small_tree()["notes.txt"].clone();
+    let twice = [&notes[..], &notes].concat();
+    let lz4 = read("notes.txt.lz4");
+    assert!(unpacked("a.lz4", &[&lz4[..], &lz4].concat()).unwrap() == twice);
+    // Notes of other programs are in between.
+    let note = b"\x51\x2a\x4d\x18\x05\0\0\0hello";
+    assert!(unpacked("a.lz4", &[&lz4[..], note, &lz4, note].concat()).unwrap() == twice);
+    let mut lz = lzma_rust2::LzipWriter::new(Vec::new(), lzma_rust2::LzipOptions::with_preset(6));
+    std::io::Write::write_all(&mut lz, &notes).unwrap();
+    let lz = lz.finish().unwrap();
+    assert!(unpacked("a.lz", &[&lz[..], &lz].concat()).unwrap() == twice);
+}
+
+#[test]
+fn a_cut_compressed_file_is_damaged() {
+    for name in ["notes.txt.lz4", "notes.txt.br"] {
+        let whole = fs::read(fixtures("tar").join(name)).unwrap();
+        for cut in [whole.len() / 2, whole.len() - 1] {
+            let result = unpacked(name, &whole[..cut]);
+            assert!(matches!(result, Err(Error::Damaged(_))), "{name} {cut}: {result:?}");
+        }
+    }
+    // Right after a block, where the next one could begin.
+    let mut lz4 = lz4_flex::frame::FrameEncoder::new(Vec::new());
+    let data = noise("lz4", 200_000);
+    std::io::Write::write_all(&mut lz4, &data).unwrap();
+    let lz4 = lz4.finish().unwrap();
+    assert!(unpacked("a.lz4", &lz4).unwrap() == data);
+    let result = unpacked("a.lz4", &lz4[..lz4.len() - 4]);
+    assert!(matches!(result, Err(Error::Damaged(_))), "{result:?}");
+    let result = unpacked("a.lz4", &[&lz4[..], b"rest"].concat());
+    assert!(matches!(result, Err(Error::Damaged(_))), "{result:?}");
 }
 
 /// Writes `content` as an archive and extracts it. Returns the files and folders, which
@@ -965,7 +1100,12 @@ fn a_rar_that_needs_too_much_memory_is_refused() {
 fn make_samples() {
     let dir = tempfile::tempdir().unwrap();
     write_small_tree(dir.path());
+    // Only those with this in their name.
+    let only = std::env::var("ZIPIT_SAMPLES").unwrap_or_default();
     let run = |program: &str, folder: &str, name: &str, options: &str| {
+        if !name.contains(&only) {
+            return;
+        }
         let out = fixtures(folder).join(name);
         if !options.starts_with("d ") && !options.ends_with("-ptwo") {
             for old in listing(&fixtures(folder)).iter().filter(|old| old.starts_with(name)) {
@@ -998,6 +1138,8 @@ fn make_samples() {
     windows("tar", "windows.tar.bz2", "-cjf OUT ALL");
     windows("tar", "windows.tar.xz", "-cJf OUT ALL");
     windows("tar", "windows.tar.zst", "--zstd -cf OUT ALL");
+    windows("tar", "windows.tar.lz", "--lzip -cf OUT ALL");
+    windows("tar", "windows.tar.Z", "--compress -cf OUT ALL");
     for (name, method) in [
         ("deflate", "Deflate"),
         ("deflate64", "Deflate64"),
@@ -1054,6 +1196,11 @@ fn make_samples() {
     nanazip("tar", "notes.txt.bz2", "a -tbzip2 OUT notes.txt");
     nanazip("tar", "notes.txt.xz", "a -txz OUT notes.txt");
     nanazip("tar", "notes.txt.zst", "a -tzstd OUT notes.txt");
+    fs::copy(fixtures("tar/nanazip.tar"), dir.path().join("nanazip.tar")).unwrap();
+    nanazip("tar", "nanazip.tar.lz4", "a -tlz4 OUT nanazip.tar");
+    nanazip("tar", "nanazip.tar.br", "a -tbrotli OUT nanazip.tar");
+    nanazip("tar", "notes.txt.lz4", "a -tlz4 OUT notes.txt");
+    nanazip("tar", "notes.txt.br", "a -tbrotli OUT notes.txt");
 }
 
 /// With AES there is no checksum of the content. The library stops where the size says.

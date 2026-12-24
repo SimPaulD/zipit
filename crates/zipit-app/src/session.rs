@@ -1320,8 +1320,8 @@ fn tested(summary: Summary) -> ToPage {
     };
     let note = match unchecked {
         true => {
-            "Not every kind of damage can be seen, because .tar and some .zst files have \
-                 no checksums."
+            "Not every kind of damage can be seen, because files of this type don't always \
+             have checksums."
         }
         false => "",
     };

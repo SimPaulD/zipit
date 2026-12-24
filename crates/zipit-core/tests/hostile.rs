@@ -381,7 +381,13 @@ const TARS: &[Sample] = &[
     ("tar/notes.txt.bz2", ""),
     ("tar/notes.txt.xz", ""),
     ("tar/notes.txt.zst", ""),
+    ("tar/windows.tar.lz", ""),
+    ("tar/nanazip.tar.lz4", ""),
+    ("tar/notes.txt.lz4", ""),
 ];
+/// Damage in these can't always be seen.
+const UNCHECKED: &[Sample] =
+    &[("tar/nanazip.tar.br", ""), ("tar/windows.tar.Z", ""), ("tar/notes.txt.br", "")];
 const ZIPS: &[Sample] = &[
     ("zip/explorer.zip", ""),
     ("zip/nanazip-bzip2.zip", ""),
@@ -528,6 +534,11 @@ proptest! {
         if let Ok((files, skipped)) = damaged(sample, changes, cut) && skipped.is_empty() {
             prop_assert!(files == good(sample).1, "{} files", files.len());
         }
+    }
+
+    #[test]
+    fn damaged_files_without_checksums(sample in select(UNCHECKED), changes in changes(false), cut in maybe_cut()) {
+        let _ = damaged(sample, changes, cut);
     }
 
     /// Nothing protects the names.

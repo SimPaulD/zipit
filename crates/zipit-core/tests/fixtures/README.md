@@ -17,6 +17,8 @@ To make those in `tar`, `zip` and `7z` again, in this folder:
 cargo test -p zipit-core --test others -- --ignored
 ```
 
+`ZIPIT_SAMPLES` can be set to a part of a name, to make only those.
+
 ## Licence of the samples in `rar`
 
 Copyright (c) 2003-2018 Tim Kientzle and the other authors of libarchive. All rights reserved.
