@@ -10,6 +10,7 @@ pub mod names;
 mod originals;
 pub mod other;
 mod pack;
+mod program;
 pub mod safe_path;
 pub mod scan;
 pub mod sink;
@@ -24,6 +25,7 @@ pub use extract::{Archive, ExtractOptions, extract, test_archive};
 pub use originals::Originals;
 pub use other::{Kind, NO_DATE, Password};
 pub use pack::{PackOptions, PackReport, pack};
+pub use program::starter;
 pub use sink::{Existing, ExtractReport};
 pub use write::PackKind;
 

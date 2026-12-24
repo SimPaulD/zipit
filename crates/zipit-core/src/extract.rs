@@ -12,7 +12,7 @@ use rayon::prelude::*;
 
 use crate::codec::decompress_block;
 use crate::crypt::{Key, Place};
-use crate::format::{Entry, EntryKind, Index, read_index_with};
+use crate::format::{CUT_SHORT, Entry, EntryKind, Index, read_index_with};
 use crate::other::parts::Parts;
 use crate::other::{self, Opened, Reader, Run, guarded};
 use crate::safe_path::fold_case;
@@ -72,11 +72,23 @@ impl Archive {
         }
     }
 
+    /// Only opens a `.zipit`. A program that calls nothing else doesn't contain the readers
+    /// for all other types.
+    pub fn open_own(path: &Path, password: Option<&Password>) -> Result<Self> {
+        let mut parts = Parts::open(path)?;
+        match Kind::of_parts(&mut parts).map_err(|e| other::problem(e).at(path))? {
+            Some(Kind::Zipit) => Self::open_zipit(path, parts, password),
+            _ => Err(Error::NotAnArchive),
+        }
+    }
+
     fn open_zipit(path: &Path, mut parts: Parts, password: Option<&Password>) -> Result<Self> {
         let size = parts.len();
-        let (index, key) = read_index_with(&mut parts, password).map_err(|e| match e {
-            Error::Io { source, .. } => other::problem(source).at(path),
-            e => e,
+        let next = parts.next_part();
+        let (index, key) = read_index_with(&mut parts, password).map_err(|e| match (e, next) {
+            (Error::Damaged(what), Some(next)) if what == CUT_SHORT => Error::MissingPart(next),
+            (Error::Io { source, .. }, _) => other::problem(source).at(path),
+            (e, _) => e,
         })?;
         Ok(Self {
             path: path.to_path_buf(),

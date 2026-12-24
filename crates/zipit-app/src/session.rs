@@ -588,7 +588,7 @@ impl Session {
         match Options::try_from(choices) {
             Err(problems) => problems,
             Ok(options) => {
-                view.dest = options.rename(view.options.kind, &view.dest, &view.paths);
+                view.dest = options.rename(&view.options, &view.dest, &view.paths);
                 view.options = options;
                 self.show(&state);
                 Problems::default()
@@ -956,7 +956,18 @@ fn done(summary: Summary) -> ToPage {
         let (old, new) = (name(&old), name(&path));
         lines.push(format!("So {old} was not replaced. The new archive is called {new}."));
     }
-    if summary.parts > 1 {
+    if let Some(archive) = summary.beside {
+        // With the number of the first part, if there are several.
+        let what = match summary.parts {
+            1 => archive.file_name().unwrap_or_default().display().to_string(),
+            parts => format!(
+                "the {} of {}",
+                count(parts as u64, "part"),
+                archive.file_stem().unwrap_or_default().display()
+            ),
+        };
+        lines.push(format!("It needs {what}. Keep them in the same folder."));
+    } else if summary.parts > 1 {
         let parts = count(summary.parts as u64, "part");
         lines.push(format!("In {parts}. All of them are needed to open it."));
     }
@@ -1588,6 +1599,7 @@ mod tests {
             again: Some(again.into()),
             split: Some("2 KB".into()),
             recycle: false,
+            exe: false,
         };
         // Nothing is packed yet.
         assert_eq!(page.session.use_options(choices("correct horse")), Problems::default());

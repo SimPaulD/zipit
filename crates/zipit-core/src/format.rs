@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::short_hash;
 use crate::crypt::{Key, Place, SEAL, Settings};
+use crate::program::archive_start;
 use crate::{Error, Password, Result, winfs};
 
 pub const MAGIC: [u8; 8] = *b"ZIPIT\x1a\r\n";
@@ -104,10 +105,9 @@ pub struct Index {
     pub entries: Vec<Entry>,
 }
 
-/// Whether the file at `path` starts like an archive.
+/// Whether the file at `path` starts like an archive, or is a self-extracting one.
 pub fn looks_like_archive(path: &Path) -> bool {
-    let mut start = [0; MAGIC.len()];
-    File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start == MAGIC
+    File::open(path).and_then(|file| archive_start(&file)).is_ok_and(|start| start.is_some())
 }
 
 pub fn write_header(w: &mut (impl Write + ?Sized)) -> io::Result<()> {
@@ -277,8 +277,11 @@ fn read_index_within(
     Ok((index, key))
 }
 
+/// The end is missing, maybe because it is in another file.
+pub(crate) const CUT_SHORT: &str = "the file is cut short or incomplete";
+
 fn cut_short() -> Error {
-    Error::damaged("the file is cut short or incomplete")
+    Error::damaged(CUT_SHORT)
 }
 
 fn unreadable() -> Error {

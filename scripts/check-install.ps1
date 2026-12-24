@@ -179,7 +179,7 @@ try {
 
     if (-not $OnlyPages) {
     Start-Process $Setup '/S' -Wait
-    foreach ($file in 'zipit-app.exe', 'zipit.exe', 'file.ico', 'uninstall.exe') {
+    foreach ($file in 'zipit-app.exe', 'zipit.exe', 'zipit-sfx.exe', 'file.ico', 'uninstall.exe') {
         Test-That "$file is installed" (Test-Path "$app\$file")
     }
     $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\zipit.lnk"
@@ -226,6 +226,13 @@ try {
     Set-Content "$work\My Game\a.txt" ('hello ' * 1000)
     & "$app\zipit.exe" pack "$work\My Game" | Out-Null
     Test-That 'the command line packs' ($LASTEXITCODE -eq 0 -and (Test-Path "$work\My Game.zipit"))
+    & "$app\zipit.exe" pack "$work\My Game" --exe | Out-Null
+    $program = "$work\My Game.exe"
+    Test-That 'also archives that extract themselves' ((Test-Path $program) -and
+        (Get-Item $program).Length -lt 1.5MB)
+    & "$app\zipit.exe" test $program | Out-Null
+    Test-That 'and reads them' ($LASTEXITCODE -eq 0)
+    Remove-Item $program
     Remove-Item "$work\My Game" -Recurse
 
     Start-Process "$work\My Game.zipit"

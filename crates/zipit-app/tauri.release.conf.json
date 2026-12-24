@@ -5,6 +5,7 @@
     "licenseFile": "installer/terms.txt",
     "resources": {
       "../../target/release/zipit.exe": "zipit.exe",
+      "../../target/release/zipit-sfx.exe": "zipit-sfx.exe",
       "icons/file.ico": "file.ico",
       "../../LICENSE": "LICENSE.txt",
       "../../target/release/THIRD-PARTY-NOTICES.html": "THIRD-PARTY-NOTICES.html"

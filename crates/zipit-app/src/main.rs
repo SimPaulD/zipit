@@ -93,7 +93,9 @@ fn change_dest(app: State<App>, window: WebviewWindow) {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let mut dialog = dialog.set_file_name(name);
             // Windows would add only the last part of `.tar.gz`.
-            if let Some(ending) = PackKind::from_name(&path).map(PackKind::ending)
+            let is_program = path.extension().is_some_and(|ending| ending == "exe");
+            let kind = PackKind::from_name(&path).map(PackKind::ending);
+            if let Some(ending) = if is_program { Some("exe") } else { kind }
                 && !ending.contains('.')
             {
                 dialog = dialog.add_filter(format!(".{ending} archive"), &[ending]);

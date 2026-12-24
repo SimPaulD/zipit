@@ -17,7 +17,7 @@ use zipit_core::winfs::read_hidden_line;
 use zipit_core::words::{count, part_size, saving, size};
 use zipit_core::{
     Archive, Error, Existing, ExtractOptions, Mode, Originals, PackKind, PackOptions, Password,
-    Progress, Skipped, extract, pack, test_archive,
+    Progress, Skipped, extract, pack, starter, test_archive,
 };
 
 /// Packs files and folders into small archives, and extracts archives of many types.
@@ -51,6 +51,9 @@ enum Command {
         /// Move the originals to the recycle bin if everything went well
         #[arg(long)]
         recycle: bool,
+        /// Create a program that extracts itself, for people without zipit
+        #[arg(long)]
+        exe: bool,
     },
     /// Extract an archive into a folder: .zipit, .zip, .7z, .rar, .tar, .tar.gz and more
     Extract {
@@ -117,9 +120,9 @@ fn main() -> ExitCode {
         }
     });
     let outcome = match cli.command {
-        Command::Pack { paths, output, mode, overwrite, password, split, recycle } => {
+        Command::Pack { paths, output, mode, overwrite, password, split, recycle, exe } => {
             let opts = PackOptions { overwrite, split, recycle, ..PackOptions::new(mode.into()) };
-            run_pack(paths, output, opts, password)
+            run_pack(paths, output, opts, password, exe)
         }
         Command::Extract { archive, output, only, overwrite, skip_existing } => {
             let existing = match (overwrite, skip_existing) {
@@ -158,9 +161,11 @@ fn run_pack(
     output: Option<PathBuf>,
     mut opts: PackOptions,
     with_password: bool,
+    exe: bool,
 ) -> Outcome {
     let paths: Vec<_> = paths.into_iter().map(from_shell).collect();
-    let out = match output {
+    let is_named = output.is_some();
+    let mut out = match output {
         Some(out) => from_shell(out),
         None => default_archive(&paths).ok_or_else(|| {
             Failure::WrongUsage(
@@ -168,8 +173,19 @@ fn run_pack(
             )
         })?,
     };
+    if exe && !is_named {
+        out.set_extension("exe");
+    }
+    let ends_in_exe = out.extension().is_some_and(|ending| ending.eq_ignore_ascii_case("exe"));
+    if exe && !ends_in_exe {
+        return Err(Failure::WrongUsage("the name has to end in .exe, like -o backup.exe".into()));
+    }
+    if ends_in_exe {
+        opts.exe = Some(starter().map_err(|e| Failure::Failed(e.to_string()))?);
+    }
     let ending = out.extension().map(|ending| ending.to_string_lossy().into_owned());
     opts.kind = match (PackKind::from_name(&out), ending) {
+        _ if ends_in_exe => PackKind::Zipit,
         (Some(kind), _) => kind,
         (None, None) => PackKind::Zipit,
         (None, Some(ending)) => {
@@ -202,7 +218,17 @@ fn run_pack(
         size(report.raw_bytes),
         saving(report.raw_bytes, report.packed_bytes)
     );
-    if report.parts > 1 {
+    if let Some(archive) = &report.beside {
+        let what = match report.parts {
+            1 => name_of(archive),
+            parts => format!(
+                "the {} of {}",
+                count(parts as u64, "part"),
+                name_of(&archive.with_extension(""))
+            ),
+        };
+        println!("It needs {what}. Keep them in the same folder.");
+    } else if report.parts > 1 {
         let parts = count(report.parts as u64, "part");
         println!("In {parts}. All of them are needed to open it.");
     }

@@ -5601,6 +5601,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zipit-sfx"
+version = "0.1.0"
+dependencies = [
+ "tauri-winres",
+ "tempfile",
+ "windows-sys 0.101.0",
+ "zipit-core",
+ "zipit-testkit",
+]
+
+[[package]]
 name = "zipit-testkit"
 version = "0.1.0"
 dependencies = [

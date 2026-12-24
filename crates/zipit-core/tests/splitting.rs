@@ -229,3 +229,28 @@ fn leftover_parts_are_removed() {
     pack_split(&src, &out, 200_000).unwrap();
     assert_eq!(listing(dir.path()), ["a.7z.001", "a.7z.002", "src"]);
 }
+
+#[test]
+fn a_missing_last_part_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    tiny_tree(&src);
+    let password = Password::new("x".into());
+    for password in [None, Some(password)] {
+        let opts = PackOptions { split: Some(100_000), password, ..PackOptions::new(Mode::Fast) };
+        let out = dir.path().join("a.zipit");
+        let parts = pack(std::slice::from_ref(&src), &out, &opts, &()).unwrap().parts;
+        assert!(parts > 2);
+        for last in (2..=parts).rev() {
+            let missing = dir.path().join(format!("a.zipit.{last:03}"));
+            fs::remove_file(&missing).unwrap();
+            let result = Archive::open(&dir.path().join("a.zipit.001"));
+            let result = result.map(|archive| archive.kind());
+            assert!(
+                matches!(&result, Err(Error::MissingPart(path)) if *path == missing),
+                "{result:?}"
+            );
+        }
+        fs::remove_file(dir.path().join("a.zipit.001")).unwrap();
+    }
+}

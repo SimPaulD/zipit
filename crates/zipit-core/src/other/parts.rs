@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use super::Kind;
+use crate::program::archive_start;
 use crate::{Error, Result};
 
 const BUFFER: usize = 64 << 10;
@@ -23,6 +24,8 @@ pub(crate) struct Parts {
 struct Files {
     /// Each part and where it starts.
     parts: Vec<(File, u64)>,
+    /// How long the program in front of the archive is.
+    skip: u64,
     len: u64,
     /// The first part.
     path: PathBuf,
@@ -50,15 +53,19 @@ impl Parts {
         let first = paths.first().cloned().unwrap_or_default();
         let name = first.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let (mut parts, mut len, mut modified) = (Vec::new(), 0, None);
+        let mut skip = 0;
         for path in paths {
             let io_error = |source| Error::Io { path: path.clone(), source };
             let file = File::open(&path).map_err(io_error)?;
             let meta = file.metadata().map_err(io_error)?;
             modified = modified.or(meta.modified().ok());
+            if next.is_none() {
+                skip = archive_start(&file).map_err(io_error)?.unwrap_or(0);
+            }
             parts.push((file, len));
-            len += meta.len();
+            len += meta.len().saturating_sub(skip);
         }
-        Ok(Self::new(Files { parts, len, path: first, name, modified, next }.into()))
+        Ok(Self::new(Files { parts, skip, len, path: first, name, modified, next }.into()))
     }
 
     fn new(files: Arc<Files>) -> Self {
@@ -169,7 +176,7 @@ impl Files {
         let part = self.parts.partition_point(|&(_, start)| start <= at).max(1) - 1;
         // Empty parts are passed over.
         for (file, start) in self.parts.get(part..).unwrap_or_default() {
-            let n = file.seek_read(buffer, at.max(*start) - start)?;
+            let n = file.seek_read(buffer, at.max(*start) - start + self.skip)?;
             if n > 0 {
                 return Ok(n);
             }

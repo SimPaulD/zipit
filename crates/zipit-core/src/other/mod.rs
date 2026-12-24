@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 
 use crate::extract::Piece;
 use crate::format::{self, Entry, EntryKind};
+use crate::program::archive_start;
 use crate::safe_path::fold_case;
 use crate::{Error, Progress, Result, Skipped, go_on, winfs};
 
@@ -54,7 +55,11 @@ impl Kind {
     /// Looks at how the file starts; its name doesn't matter.
     pub fn of(path: &Path) -> io::Result<Option<Kind>> {
         let mut start = Vec::new();
-        File::open(path)?.take(TAR_HEADER as u64).read_to_end(&mut start)?;
+        let mut file = File::open(path)?;
+        if archive_start(&file)?.is_some() {
+            return Ok(Some(Kind::Zipit));
+        }
+        file.by_ref().take(TAR_HEADER as u64).read_to_end(&mut start)?;
         Ok(Self::of_start(&start))
     }
 

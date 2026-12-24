@@ -83,6 +83,8 @@ pub struct Options {
     pub password: Option<Password>,
     pub split: Option<u64>,
     pub recycle: bool,
+    /// With a program in front, so that nobody needs zipit. Only for `.zipit`.
+    pub exe: bool,
 }
 
 /// What the page sends.
@@ -95,6 +97,7 @@ pub struct Choices {
     /// How large each part should be, if there should be several.
     pub split: Option<String>,
     pub recycle: bool,
+    pub exe: bool,
 }
 
 /// Why the choices can't be used. Both are empty if they can.
@@ -108,7 +111,8 @@ impl TryFrom<Choices> for Options {
     type Error = Problems;
 
     fn try_from(chosen: Choices) -> Result<Self, Problems> {
-        let Choices { kind, password, again, split, recycle } = chosen;
+        let Choices { kind, password, again, split, recycle, exe } = chosen;
+        let exe = exe && kind == Type::Zipit;
         let password = if kind.about().can_have_password { password } else { String::new() };
         let mut problems = Problems::default();
         match again {
@@ -128,7 +132,7 @@ impl TryFrom<Choices> for Options {
             return Err(problems);
         }
         let password = (!password.is_empty()).then(|| Password::new(password));
-        Ok(Self { kind, password, split: parts.flatten(), recycle })
+        Ok(Self { kind, password, split: parts.flatten(), recycle, exe })
     }
 }
 
@@ -151,22 +155,26 @@ impl Options {
         both.into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join(". ")
     }
 
+    fn ending(&self) -> &'static str {
+        if self.exe { "exe" } else { PackKind::from(self.kind).ending() }
+    }
+
     /// The archive's name after `self` replaced `old`. It is never one of the `inputs`.
-    pub fn rename(&self, old: Type, dest: &Path, inputs: &[PathBuf]) -> PathBuf {
-        if self.kind == old {
+    pub fn rename(&self, old: &Self, dest: &Path, inputs: &[PathBuf]) -> PathBuf {
+        if self.ending() == old.ending() {
             return dest.to_path_buf();
         }
         let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let ending = format!(".{}", PackKind::from(old).ending());
+        let ending = format!(".{}", old.ending());
         let at = name.len().saturating_sub(ending.len());
         let stem = match (name.get(at..), Type::of(dest)) {
             (Some(end), _) if end.eq_ignore_ascii_case(&ending) => dest.with_file_name(&name[..at]),
             // `.tgz`
-            (_, Some(kind)) if kind == old => dest.with_extension(""),
+            (_, Some(kind)) if kind == old.kind => dest.with_extension(""),
             _ => dest.to_path_buf(),
         };
         let mut path = stem.into_os_string();
-        path.push(format!(".{}", PackKind::from(self.kind).ending()));
+        path.push(format!(".{}", self.ending()));
         let path = PathBuf::from(path);
         let is_input = |input: &PathBuf| input.as_os_str().eq_ignore_ascii_case(path.as_os_str());
         if inputs.iter().any(is_input) { another_name(&path) } else { path }
@@ -174,6 +182,14 @@ impl Options {
 
     /// Uses this name. If it has the ending of another type, that is what the user wants.
     pub fn use_name(&mut self, path: PathBuf) -> PathBuf {
+        if self.exe {
+            if path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case("exe")) {
+                return path;
+            }
+            let mut name = path.into_os_string();
+            name.push(".exe");
+            return name.into();
+        }
         if let Some(kind) = Type::of(&path)
             && (self.password.is_none() || kind.about().can_have_password)
         {
@@ -233,6 +249,7 @@ mod tests {
     #[test]
     fn the_name_follows_the_type() {
         let to = |kind| Options { kind, ..Options::default() };
+        let exe = || Options { exe: true, ..Options::default() };
         for (old, name, new, want) in [
             (Type::Zipit, "a.zipit", Type::Zip, "a.zip"),
             (Type::Zipit, "a.v2.ZIPIT", Type::TarGz, "a.v2.tar.gz"),
@@ -241,12 +258,19 @@ mod tests {
             (Type::Zip, "日本.zip", Type::Zipit, "日本.zipit"),
             (Type::Zip, "a.tgz", Type::Zip, "a.tgz"),
         ] {
-            let path = to(new).rename(old, &Path::new(r"C:\x").join(name), &[]);
+            let path = to(new).rename(&to(old), &Path::new(r"C:\x").join(name), &[]);
             assert_eq!(path, Path::new(r"C:\x").join(want));
         }
+        let path = exe().rename(&to(Type::Zip), Path::new(r"C:\x\a.zip"), &[]);
+        assert_eq!(path, Path::new(r"C:\x\a.exe"));
+        let path = to(Type::SevenZip).rename(&exe(), &path, &[]);
+        assert_eq!(path, Path::new(r"C:\x\a.7z"));
+        assert_eq!(exe().use_name("a.zip".into()), Path::new("a.zip.exe"));
+        assert_eq!(exe().use_name("a.EXE".into()), Path::new("a.EXE"));
         // It would be packed into itself.
         let inputs = [PathBuf::from(r"C:\nowhere\A.zip")];
-        let path = to(Type::Zip).rename(Type::Zipit, Path::new(r"C:\nowhere\a.zipit"), &inputs);
+        let path =
+            to(Type::Zip).rename(&to(Type::Zipit), Path::new(r"C:\nowhere\a.zipit"), &inputs);
         assert_eq!(path, Path::new(r"C:\nowhere\a (2).zip"));
     }
 

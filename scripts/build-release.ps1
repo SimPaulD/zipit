@@ -27,6 +27,12 @@ else {
 Invoke-Step 'programs' {
     cargo build --release --locked -p zipit-app -p zipit-cli --features zipit-app/custom-protocol
 }
+# In front of self-extracting archives, so it has settings of its own to stay small. It isn't
+# signed: an archive behind it would make the signature invalid.
+Invoke-Step 'program for self-extracting archives' {
+    cargo build --profile small --locked -p zipit-sfx
+}
+Copy-Item target\small\zipit-sfx.exe "$release\zipit-sfx.exe"
 # Stops if a library has a licence that isn't allowed in about.toml.
 Invoke-Step 'licence notices' {
     cargo about generate --workspace --locked --fail about.hbs -o "$release\THIRD-PARTY-NOTICES.html"
@@ -58,7 +64,8 @@ finally {
 New-Item -ItemType Directory dist -Force | Out-Null
 Copy-Item "$release\bundle\nsis\*-setup.exe" dist\zipit-setup.exe
 Copy-Item "$release\zipit.exe" dist\zipit.exe
-$sums = foreach ($name in 'zipit-setup.exe', 'zipit.exe') {
+Copy-Item "$release\zipit-sfx.exe" dist\zipit-sfx.exe
+$sums = foreach ($name in 'zipit-setup.exe', 'zipit.exe', 'zipit-sfx.exe') {
     "$((Get-FileHash "dist\$name").Hash.ToLower())  $name"
 }
 Set-Content dist\SHA256SUMS.txt $sums -Encoding ascii

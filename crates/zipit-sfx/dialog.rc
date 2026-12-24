@@ -1,0 +1,21 @@
+
+// The numbers of the controls are in main.rs. The styles, in order: popup, caption, close
+// button, minimize button, centered, and the font of the shell. It becomes visible by itself.
+100 DIALOGEX 0, 0, 270, 150
+STYLE 0x80000000L | 0x00C00000L | 0x00080000L | 0x00020000L | 0x0800L | 0x0048L
+EXSTYLE 0x00040000L
+CAPTION "zipit"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+  LTEXT         "", 101, 12, 12, 246, 10, 0x4080L
+  LTEXT         "Extract &to", 110, 12, 30, 246, 9
+  EDITTEXT      102, 12, 41, 194, 14, 0x0080L
+  PUSHBUTTON    "&Browse...", 103, 210, 41, 48, 14
+  LTEXT         "&Password", 104, 12, 61, 246, 9
+  EDITTEXT      105, 12, 72, 194, 14, 0x00A0L
+  CONTROL       "", 106, "msctls_progress32", 0x00000001L, 12, 94, 246, 5
+  EDITTEXT      107, 12, 92, 246, 34, 0x0844L | NOT 0x00800000L
+  PUSHBUTTON    "&Replace", 108, 100, 130, 50, 14
+  DEFPUSHBUTTON "&Extract", 1, 154, 130, 50, 14
+  PUSHBUTTON    "Cancel", 2, 208, 130, 50, 14
+END

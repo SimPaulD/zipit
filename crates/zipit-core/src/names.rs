@@ -89,6 +89,11 @@ pub fn default_folder(archive: &Path) -> PathBuf {
 
 /// `name (2).zipit`, or the next number that is free.
 pub fn another_name(path: &Path) -> PathBuf {
+    another_name_if(path, is_free)
+}
+
+/// Like `another_name`, but `is_free` decides which one is.
+pub(crate) fn another_name_if(path: &Path, is_free: impl Fn(&Path) -> bool) -> PathBuf {
     let mut ending = OsString::new();
     let mut stem = Path::new(path.file_name().unwrap_or_default());
     // `a.tar.gz` has two.
@@ -99,8 +104,7 @@ pub fn another_name(path: &Path) -> PathBuf {
             stem = Path::new(stem.file_stem().unwrap_or_default());
         }
     }
-    // Nor may there be parts with that name.
-    first_free(path, |n| {
+    first_free(path, is_free, |n| {
         let mut name = stem.as_os_str().to_owned();
         name.push(format!(" ({n})"));
         name.push(&ending);
@@ -114,17 +118,25 @@ pub(crate) fn free_name(path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     let name = path.file_name().unwrap_or_default();
-    first_free(path, |n| [name, OsStr::new(&format!("-{n}"))].into_iter().collect())
+    first_free(path, is_free, |n| [name, OsStr::new(&format!("-{n}"))].into_iter().collect())
 }
 
-fn first_free(path: &Path, name: impl Fn(u32) -> OsString) -> PathBuf {
+/// Nor may there be parts with that name.
+fn is_free(path: &Path) -> bool {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".001");
+    [path, Path::new(&part)].iter().all(|path| path.symlink_metadata().is_err())
+}
+
+fn first_free(
+    path: &Path,
+    is_free: impl Fn(&Path) -> bool,
+    name: impl Fn(u32) -> OsString,
+) -> PathBuf {
     let mut n = 2;
     loop {
-        let mut part = name(n);
-        let free = path.with_file_name(&part);
-        part.push(".001");
-        let is_free = |path: &Path| path.symlink_metadata().is_err();
-        if is_free(&free) && is_free(&path.with_file_name(part)) {
+        let free = path.with_file_name(name(n));
+        if is_free(&free) {
             return free;
         }
         n += 1;

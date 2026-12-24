@@ -272,7 +272,7 @@ function openOptions() {
 function resetOptions(kind = "zipit") {
   for (const input of secrets) input.value = "";
   $("part-size").value = "";
-  $("recycle").checked = false;
+  $("recycle").checked = $("exe").checked = false;
   revealNew(false);
   split($("options").querySelector('[data-split=""]'));
   problems({ password: "", split: "" });
@@ -281,6 +281,8 @@ function resetOptions(kind = "zipit") {
 
 async function pickType(kind) {
   press("[data-kind]", document.querySelector(`[data-kind="${kind}"]`));
+  // Only a .zipit can extract itself.
+  if (kind !== "zipit") $("exe").checked = false;
   const about = await call("about_type", { kind });
   if (!about || pressedIn("[data-kind]").dataset.kind !== kind) return;
   $("about-type").textContent = about.kind;
@@ -322,12 +324,17 @@ async function useOptions() {
     again: $("again").hidden ? null : $("again").value,
     split: parts === "other" ? $("part-size").value : parts || null,
     recycle: $("recycle").checked,
+    exe: $("exe").checked,
   } });
   if (!found) return;
   problems(found);
   if (found.password) $("again").focus();
   else if (found.split) $("part-size").focus();
 }
+
+$("exe").addEventListener("change", () => {
+  if ($("exe").checked) pickType("zipit");
+});
 
 for (const input of [...secrets, $("part-size")]) {
   input.addEventListener("keydown", (event) => {

@@ -1,15 +1,17 @@
 //! What is the same for archives of every type: finding the files, writing under another name
 //! until everything is complete and checked, and the report.
 
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::names::another_name;
+use crate::names::another_name_if;
 use crate::originals::{Snapshot, move_away};
 use crate::other::parts::{Parts, is_part_of_archive};
 use crate::other::unpacked_size;
+use crate::program::read_program;
 use crate::scan::{ItemKind, Scan, ScanItem, scan};
-use crate::write::split::{Output, UNFINISHED, existing, unfinished};
+use crate::write::split::{Finished, Output, UNFINISHED, existing, unfinished};
 use crate::write::{self, PackKind, Target, Written};
 use crate::{
     Archive, Error, Kind, Mode, Originals, Password, Progress, Result, Skipped, go_on,
@@ -30,7 +32,14 @@ pub struct PackOptions {
     pub split: Option<u64>,
     /// Move what was packed to the recycle bin afterwards, if nothing can be lost by that.
     pub recycle: bool,
+    /// Put this program in front of the archive, which has to be a `.zipit`. The new file
+    /// has to end in `.exe`. If it would be too large for Windows, or if it is split, the
+    /// archive stays beside the program.
+    pub exe: Option<PathBuf>,
 }
+
+/// Windows starts no larger programs.
+const LARGEST_EXE: u64 = u32::MAX as u64;
 
 impl PackOptions {
     /// A `.zipit`, on every core, with at most half of the memory, and no overwriting.
@@ -44,6 +53,7 @@ impl PackOptions {
             overwrite: false,
             split: None,
             recycle: false,
+            exe: None,
         }
     }
 }
@@ -55,6 +65,8 @@ pub struct PackReport {
     ///
     /// If there are several parts, this is the first one.
     pub path: PathBuf,
+    /// The archive, or its first part, if `path` is a program that needs it.
+    pub beside: Option<PathBuf>,
     pub parts: usize,
     pub files: u64,
     pub raw_bytes: u64,
@@ -89,6 +101,17 @@ fn pack_with(
     progress: &dyn Progress,
     write: WriteFn,
 ) -> Result<PackReport> {
+    pack_up_to(LARGEST_EXE, inputs, out, opts, progress, write)
+}
+
+fn pack_up_to(
+    largest_exe: u64,
+    inputs: &[PathBuf],
+    out: &Path,
+    opts: &PackOptions,
+    progress: &dyn Progress,
+    write: WriteFn,
+) -> Result<PackReport> {
     if inputs.is_empty() {
         return Err(Error::NothingToPack);
     }
@@ -96,13 +119,31 @@ fn pack_with(
         return Err(Error::NoPasswordPossible);
     }
     let is_split = opts.split.is_some();
-    let old = existing(out, is_split);
-    let in_the_way = if opts.overwrite { old.iter().find(|old| old.is_dir()) } else { old.first() };
-    if let Some(path) = in_the_way {
-        return Err(Error::OutputExists(path.clone()));
+    let is_exe = out.extension().is_some_and(|ending| ending.eq_ignore_ascii_case("exe"));
+    if opts.exe.is_some() && !(is_exe && opts.kind == PackKind::Zipit) {
+        return Err(Error::CantCreate("exe".to_owned()));
     }
-    let unfinished = existing(&unfinished(out), is_split);
-    let scan = scan(inputs, &[&old[..], &unfinished].concat(), progress)?;
+    // The archive's own name while it isn't in the program yet, or if it stays outside.
+    let archive_name =
+        if opts.exe.is_some() { out.with_extension("zipit") } else { out.to_path_buf() };
+    let free = |old: &[PathBuf]| {
+        let in_the_way = old.iter().find(|old| !opts.overwrite || old.is_dir());
+        in_the_way.map_or(Ok(()), |path| Err(Error::OutputExists(path.clone())))
+    };
+    let mut old = existing(out, is_split);
+    if is_split && opts.exe.is_some() {
+        old.extend(existing(&archive_name, true));
+    }
+    free(&old)?;
+    let mut unfinished_files = existing(&unfinished(out), is_split);
+    if opts.exe.is_some() {
+        unfinished_files.extend(existing(&unfinished(&archive_name), is_split));
+    }
+    let scan = scan(inputs, &[&old[..], &unfinished_files].concat(), progress)?;
+    // Almost never smaller than that if it comes close.
+    if opts.exe.is_some() && !is_split && scan.total_bytes >= largest_exe - largest_exe / 64 {
+        free(&existing(&archive_name, false))?;
+    }
     // It would be replaced without being packed. An older archive in one of the folders
     // may be: it is what `overwrite` is for.
     let is_archive =
@@ -125,7 +166,8 @@ fn pack_with(
     let folder = std::path::absolute(out).map_err(io_error)?;
     let folder = folder.parent().unwrap_or(&folder);
     let io_error = |source| io_error(source).or_gone(folder, out);
-    let mut file = Output::create(out, opts.split)?;
+    let starter = opts.exe.as_deref().map(read_program).transpose()?;
+    let mut file = Output::create(&archive_name, opts.split)?;
 
     let total = scan.total_bytes;
     let packed = opts.recycle.then(|| Snapshot::of(&scan));
@@ -134,10 +176,22 @@ fn pack_with(
         e => e,
     })?;
     let file = file.into_inner().map_err(|e| real_problem(e.into_error(), out.to_path_buf()))?;
-    let finished = file.finish().map_err(io_error)?;
-    let packed_bytes = finished.len;
-    // Its blocks were checked one by one while packing.
-    if opts.kind != PackKind::Zipit || opts.recycle {
+    let mut finished = file.finish().map_err(io_error)?;
+    let mut program = None;
+    if let Some(starter) = starter {
+        let fits = !is_split && starter.len() as u64 + finished.len <= largest_exe;
+        let archive = fits.then(|| finished.path().to_path_buf());
+        let exe = write_program(&starter, out, archive.as_deref(), progress);
+        let exe = exe.map_err(|e| e.or_gone(folder, out))?;
+        if fits {
+            finished = exe;
+        } else {
+            program = Some(exe);
+        }
+    }
+    let packed_bytes = finished.len + program.as_ref().map_or(0, |program| program.len);
+    // Its blocks were checked one by one while packing, but not since they were copied.
+    if opts.kind != PackKind::Zipit || opts.recycle || opts.exe.is_some() {
         if opts.recycle {
             // The copy in the memory proves nothing about the one on the disk.
             finished.paths().try_for_each(winfs::forget_cached).map_err(io_error)?;
@@ -145,12 +199,30 @@ fn pack_with(
         check(finished.path(), opts, &written, progress).map_err(|e| e.or_gone(folder, out))?;
     }
 
-    let keep_old = written.unreadable && opts.overwrite && !existing(out, is_split).is_empty();
-    let path = if keep_old { another_name(out) } else { out.to_path_buf() };
-    let parts = finished.rename_to(&path, opts.overwrite).map_err(|e| e.or_gone(folder, out))?;
-    let path = parts.first().cloned().unwrap_or(path);
+    let is_beside = program.is_some();
+    // The program finds its archive by the name.
+    let archive_of =
+        |path: &Path| if is_beside { path.with_extension("zipit") } else { path.to_path_buf() };
+    // Nor may there be parts with that name, even if these files have none.
+    let is_free = |path: &Path| {
+        existing(path, true).is_empty() && existing(&archive_of(path), true).is_empty()
+    };
+    let is_old =
+        !existing(out, is_split).is_empty() || !existing(&archive_of(out), is_split).is_empty();
+    let keep_old = written.unreadable && opts.overwrite && is_old;
+    let path = if keep_old { another_name_if(out, is_free) } else { out.to_path_buf() };
+    let rename = |finished: Finished, to: &Path| {
+        finished.rename_to(to, opts.overwrite).map_err(|e| e.or_gone(folder, out))
+    };
+    let mut files = rename(finished, &archive_of(&path))?;
+    let parts = files.len();
+    let beside = if is_beside { files.first().cloned() } else { None };
+    if let Some(program) = program {
+        files.splice(0..0, rename(program, &path)?);
+    }
+    let path = files.first().cloned().unwrap_or(path);
     progress.update(total, total, packed_bytes);
-    let Written { files, raw_bytes, skipped, .. } = written;
+    let Written { files: packed_files, raw_bytes, skipped, .. } = written;
     let originals = match (packed, skipped.first()) {
         (None, _) => Originals::Kept,
         (Some(_), Some(skipped)) => {
@@ -159,19 +231,47 @@ fn pack_with(
             Originals::KeptBecause(reason)
         }
         (Some(packed), None) => {
-            move_away(inputs, packed, &parts, progress, &winfs::recycle_bin_room)
+            move_away(inputs, packed, &files, progress, &winfs::recycle_bin_room)
         }
     };
     Ok(PackReport {
         path,
-        parts: parts.len(),
-        files,
+        beside,
+        parts,
+        files: packed_files,
         raw_bytes,
         packed_bytes,
         skipped,
         originals,
         kept_old: keep_old,
     })
+}
+
+/// Creates the program `out`, with this archive in it if there is one.
+fn write_program(
+    program: &[u8],
+    out: &Path,
+    archive: Option<&Path>,
+    progress: &dyn Progress,
+) -> Result<Finished> {
+    let out_error = |source| Error::Io { path: out.to_path_buf(), source };
+    let mut file = Output::create(out, None)?;
+    file.write_all(program).map_err(out_error)?;
+    if let Some(path) = archive {
+        let archive_error = |source| Error::Io { path: path.to_path_buf(), source };
+        let mut archive = File::open(path).map_err(archive_error)?;
+        let mut buffer = vec![0; 1 << 20];
+        loop {
+            go_on(progress)?;
+            let n = archive.read(&mut buffer).map_err(archive_error)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buffer[..n]).map_err(out_error)?;
+        }
+    }
+    let file = file.into_inner().map_err(|e| real_problem(e.into_error(), out.to_path_buf()))?;
+    file.finish().map_err(out_error)
 }
 
 /// The output reports its own problems as I/O errors.
@@ -280,6 +380,39 @@ mod tests {
             });
         assert!(matches!(result, Err(Error::Damaged(_))), "{result:?}");
         assert!(src.join("noise").exists() && !out.exists());
+    }
+
+    #[test]
+    fn a_program_that_would_be_too_large_only_starts_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, out) = (dir.path().join("src"), dir.path().join("a.exe"));
+        fs::write(&src, zipit_testkit::noise("large", 100_000)).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let program = fs::metadata(&exe).unwrap().len();
+        let opts = PackOptions { exe: Some(exe), ..PackOptions::new(Mode::Fast) };
+        let pack = |largest, opts: &PackOptions| {
+            pack_up_to(largest, std::slice::from_ref(&src), &out, opts, &(), &write::write)
+        };
+        let whole = pack(LARGEST_EXE, &opts).unwrap().packed_bytes;
+        fs::remove_file(&out).unwrap();
+        assert_eq!(pack(whole, &opts).unwrap().beside, None);
+        fs::remove_file(&out).unwrap();
+        let archive = dir.path().join("a.zipit");
+        let report = pack(whole - 1, &opts).unwrap();
+        assert_eq!((report.path, report.beside.as_ref()), (out.clone(), Some(&archive)));
+        assert_eq!((report.parts, report.packed_bytes), (1, whole));
+        assert_eq!(fs::metadata(&out).unwrap().len(), program);
+        assert_eq!(fs::metadata(&archive).unwrap().len(), whole - program);
+        assert!(Archive::open(&archive).is_ok());
+        // An older archive with this name is only replaced if the user wants that.
+        fs::remove_file(&out).unwrap();
+        fs::write(&archive, "mine").unwrap();
+        let result = pack(100_000, &opts);
+        assert!(matches!(&result, Err(Error::OutputExists(path)) if *path == archive));
+        assert_eq!(fs::read(&archive).unwrap(), b"mine");
+        pack(100_000, &PackOptions { overwrite: true, ..opts }).unwrap();
+        assert!(Archive::open(&archive).is_ok() && out.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     /// Whatever a library does wrong must be noticed before anybody relies on the archive.

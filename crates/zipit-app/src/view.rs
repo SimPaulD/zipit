@@ -158,7 +158,7 @@ fn describe_pack(
         files: list.items.iter().filter(is_file).count() as u64,
         bytes: list.total_bytes,
         unreadable: list.skipped.len() as u64,
-        dest: options.rename(Type::default(), &dest, &paths),
+        dest: options.rename(&Options::default(), &dest, &paths),
         options,
         paths,
     })

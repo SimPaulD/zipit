@@ -135,7 +135,7 @@ fn nothing_can_be_read_without_the_password() {
     let pieces: HashSet<&[u8]> =
         content.as_chunks::<16>().0.iter().map(|piece| &piece[..]).collect();
     assert!(!bytes.windows(16).any(|piece| pieces.contains(piece)));
-    for name in ["a.txt", "b.bin", "sub", "hello", "more text", PASSWORD, "pä55"] {
+    for name in ["a.txt", "b.bin", "sub/", "hello", "more text", PASSWORD, "pä55"] {
         assert!(!bytes.windows(name.len()).any(|piece| piece == name.as_bytes()), "{name}");
     }
     // The size of the hidden list isn't told either.

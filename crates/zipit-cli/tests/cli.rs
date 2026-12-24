@@ -333,6 +333,25 @@ fn archives_are_created_with_a_password_and_in_parts() {
     assert_eq!(compare_trees(&game, &dir.path().join("out")), Ok(()));
 }
 
+/// The program for it is installed beside zipit, and built with everything else.
+#[test]
+fn archives_that_extract_themselves() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = game(dir.path());
+    let (code, out, err) = zipit(dir.path(), &["pack", "MyGame", "--exe"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("MyGame.exe: "), "{out}");
+    assert_eq!(zipit(dir.path(), &["extract", "MyGame.exe", "-o", "out"]).0, 0);
+    assert_eq!(compare_trees(&game, &dir.path().join("out")), Ok(()));
+    let args = ["pack", "MyGame", "-o", "b.EXE", "--split", "100k"];
+    let (code, out, err) = zipit(dir.path(), &args);
+    assert_eq!(code, 0, "{err}");
+    let want = "It needs the 3 parts of b.zipit. Keep them in the same folder.";
+    assert!(out.contains(want), "{out}");
+    let (code, _, err) = zipit(dir.path(), &["pack", "MyGame", "--exe", "-o", "a.zip"]);
+    assert_eq!((code, err.contains("has to end in .exe")), (2, true), "{err}");
+}
+
 #[test]
 fn a_password_that_was_typed_wrong_locks_nothing() {
     let dir = tempfile::tempdir().unwrap();

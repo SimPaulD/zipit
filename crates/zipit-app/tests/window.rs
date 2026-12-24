@@ -422,7 +422,7 @@ fn options_are_chosen_with_the_mouse() {
     // For the next archive, all is forgotten.
     let left =
         "[...document.querySelectorAll('#options input')].map((e) => e.value + e.checked).join()";
-    assert_eq!(app.string(left), "false,false,false,onfalse");
+    assert_eq!(app.string(left), "false,false,false,onfalse,onfalse");
     assert!(pressed(&app, "[data-kind=zipit]"));
 }
 
@@ -438,7 +438,7 @@ fn options_are_chosen_with_the_keyboard() {
     assert_eq!(app.focus(), ".zip");
     let mut names = vec![app.focus()];
     let labels = "(({ activeElement: e }) => (e.labels?.[0]?.innerText ?? e.ariaLabel ?? e.innerText).trim())(document)";
-    for _ in 0..11 {
+    for _ in 0..12 {
         app.press("Tab");
         names.push(app.string(labels));
     }
@@ -455,6 +455,7 @@ fn options_are_chosen_with_the_keyboard() {
             "25 MB",
             "4 GB",
             "Other",
+            "Self-extracting (.exe), for people without zipit",
             "Move the originals to the recycle bin afterwards",
             "Done"
         ]
@@ -484,6 +485,50 @@ fn options_are_chosen_with_the_keyboard() {
     app.screen("start");
     assert!(pressed(&app, "[data-kind=zipit]"));
     assert_eq!(app.eval("document.querySelector('#new-password').type"), "password");
+}
+
+#[test]
+fn an_archive_can_extract_itself() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &["--pack-zip".as_ref(), dir.game().as_ref()]);
+    app.screen("pack");
+    let options = |click: &str| {
+        app.click("#show-options");
+        app.screen("options");
+        app.click(click);
+        app.click("#options .primary");
+        app.screen("pack");
+        app.text("#pack .path")
+    };
+    assert_eq!(Path::new(&options("#exe")), dir.path().join("MyGame.exe"));
+    // Other types can't.
+    assert_eq!(Path::new(&options("[data-kind=sevenZip]")), dir.path().join("MyGame.7z"));
+    assert_eq!(Path::new(&options("#exe")), dir.path().join("MyGame.exe"));
+    app.click("#pack .primary");
+    app.screen("done");
+    drop(app);
+    let program = dir.path().join("MyGame.exe");
+    assert_eq!(Archive::open(&program).unwrap().entries().len(), 5);
+    // zipit opens it like any archive.
+    let app = App::start(dir.path(), &[program.as_ref()]);
+    app.screen("open");
+    assert_eq!(app.text("#open h1"), "MyGame.exe");
+    app.click("#open [data-call=home]");
+    drop(app);
+    let app = App::start(dir.path(), &[dir.path().join("MyGame").as_ref()]);
+    app.screen("pack");
+    app.click("#show-options");
+    app.click("#exe");
+    app.click("[data-split=other]");
+    app.type_in("1 KB");
+    app.press("Enter");
+    app.screen("pack");
+    app.click("#pack .primary");
+    app.screen("asking");
+    app.click("[data-answer=replace]");
+    app.screen("done");
+    let beside = "It needs MyGame.zipit. Keep them in the same folder.";
+    assert!(app.seen().contains(beside), "{}", app.seen());
 }
 
 #[test]

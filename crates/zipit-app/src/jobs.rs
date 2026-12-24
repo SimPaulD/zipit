@@ -12,7 +12,7 @@ use zipit_core::format::{Entry, EntryKind};
 use zipit_core::names::has_double_folder;
 use zipit_core::{
     Archive, Error, Existing, ExtractOptions, Mode, Originals, PackOptions, Progress, Skipped,
-    extract, pack, test_archive, winfs,
+    extract, pack, starter, test_archive, winfs,
 };
 
 use crate::options::Options;
@@ -89,6 +89,8 @@ pub struct Summary {
     pub packed: Option<u64>,
     /// How many files it consists of.
     pub parts: usize,
+    /// The archive that the program at `path` needs.
+    pub beside: Option<PathBuf>,
     pub originals: Originals,
     /// Files that stayed as they were, because the user chose that.
     pub kept: u64,
@@ -106,20 +108,26 @@ impl Job {
     fn run(self, progress: &dyn Progress) -> Event {
         match self {
             Job::Pack { paths, mode, options, dest, overwrite } => {
-                let Options { kind, password, split, recycle } = options;
+                let Options { kind, password, split, recycle, exe } = options;
                 let kind = kind.into();
+                let exe = match exe.then(starter).transpose() {
+                    Ok(exe) => exe,
+                    Err(error) => return Error::from(error).into(),
+                };
                 let options = PackOptions {
                     kind,
                     password,
                     split,
                     recycle,
                     overwrite,
+                    exe,
                     ..PackOptions::new(mode)
                 };
                 match pack(&paths, &dest, &options, progress) {
                     Ok(report) => Event::Finished(Summary {
                         not_replaced: report.kept_old.then_some(dest),
                         parts: report.parts,
+                        beside: report.beside,
                         originals: report.originals,
                         path: report.path,
                         files: report.files,
