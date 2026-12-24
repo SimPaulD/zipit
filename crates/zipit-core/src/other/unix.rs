@@ -4,7 +4,7 @@
 //! shown, not what is for the package manager.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
 use super::parts::Parts;
 use super::tar::{Decompressed, decompressed, open_as, text};
@@ -14,6 +14,8 @@ use super::{
 };
 use crate::format::{Entry, EntryKind};
 use crate::{Error, Progress, Result, go_on};
+
+const MORE: &str = "something else follows its files, which zipit can't read";
 
 pub(crate) fn open_deb(mut parts: Parts, progress: &dyn Progress) -> Result<Opened> {
     const START: u64 = 8;
@@ -97,6 +99,12 @@ pub(crate) fn is_cpio(start: &[u8]) -> bool {
 
 const OLD_HEADER: usize = 26;
 
+fn has_old_mark(start: &[u8]) -> bool {
+    let mut header = [0; OLD_HEADER];
+    header.iter_mut().zip(start).for_each(|(to, from)| *to = *from);
+    old_numbers(&header).is_some()
+}
+
 /// The numbers in a header of the oldest form. Which byte of them is first shows in the mark.
 fn old_numbers(header: &[u8; OLD_HEADER]) -> Option<[u16; 13]> {
     const MARK: u16 = 0o070_707;
@@ -136,10 +144,36 @@ impl FileType {
 /// Where a `.cpio` comes from. It has no list, so it is read from start to end.
 enum Source<'a> {
     File(Parts),
-    Compressed(Box<Decompressed<'a>>),
+    Compressed(BufReader<Decompressed<'a>>),
 }
 
 impl Source<'_> {
+    /// Goes to the next byte that isn't zero. `false` if there is none.
+    fn skip_zeros(&mut self) -> io::Result<bool> {
+        loop {
+            let (zeros, len) = match self {
+                Self::File(parts) => {
+                    let at = parts.stream_position()?;
+                    let mut data = Vec::new();
+                    parts.by_ref().take(64 << 10).read_to_end(&mut data)?;
+                    let zeros = data.iter().take_while(|&&byte| byte == 0).count();
+                    parts.seek(SeekFrom::Start(at + zeros as u64))?;
+                    (zeros, data.len())
+                }
+                Self::Compressed(source) => {
+                    let data = source.fill_buf()?;
+                    let zeros = data.iter().take_while(|&&byte| byte == 0).count();
+                    let len = data.len();
+                    source.consume(zeros);
+                    (zeros, len)
+                }
+            };
+            if zeros < len || len == 0 {
+                return Ok(len > 0);
+            }
+        }
+    }
+
     fn skip(&mut self, count: u64) -> io::Result<()> {
         let skipped = match self {
             Self::File(parts) => {
@@ -165,6 +199,8 @@ impl Read for Source<'_> {
 struct Header {
     name: Vec<u8>,
     kind: Option<FileType>,
+    /// Which of several archives, one behind the other, it is in.
+    archive: u32,
     /// The device and the number that all names of the same file share.
     id: (u64, u64),
     links: u32,
@@ -178,17 +214,46 @@ struct Items<'a> {
     source: Source<'a>,
     /// What is left of the item before.
     left: u64,
+    /// Which archive is being read, and how many have ended.
+    archive: u32,
+    ended: u32,
+    /// Whether something that is no `.cpio` follows them.
+    more: bool,
 }
 
 impl Items<'_> {
     /// `None` is the end.
     fn next(&mut self) -> io::Result<Option<Header>> {
         const END: &[u8] = b"TRAILER!!!";
+        while let Some(header) = self.next_of_any()? {
+            if header.name != END {
+                return Ok(Some(header));
+            }
+            self.ended += 1;
+            let left = std::mem::take(&mut self.left);
+            self.source.skip(left)?;
+        }
+        Ok(None)
+    }
+
+    fn next_of_any(&mut self) -> io::Result<Option<Header>> {
         const LONGEST_NAME: u64 = 64 << 10;
         let left = std::mem::take(&mut self.left);
         self.source.skip(left)?;
-        let mut mark = [0; 6];
-        self.source.read_exact(&mut mark)?;
+        // Between two archives, and behind the last one.
+        let is_first = self.ended != self.archive;
+        if is_first && !self.source.skip_zeros()? {
+            return Ok(None);
+        }
+        let mut mark = Vec::new();
+        self.source.by_ref().take(6).read_to_end(&mut mark)?;
+        let is_known = mark.starts_with(b"0707") || mark.len() == 6 && has_old_mark(&mark);
+        if is_first && !is_known {
+            self.more = true;
+            return Ok(None);
+        }
+        self.archive = self.ended;
+        let mark: [u8; 6] = mark.try_into().map_err(|_| io::ErrorKind::UnexpectedEof)?;
         // The size of the header, and to a multiple of what everything is padded.
         let (len, to, name_len, mut header) = match &mark {
             b"070701" | b"070702" => self.new_header()?,
@@ -209,8 +274,9 @@ impl Items<'_> {
         let padding = |len: u64| (to - len % to) % to;
         self.source.skip(padding(len + name_len))?;
         header.padding = padding(header.size);
+        header.archive = self.archive;
         self.left = header.size + header.padding;
-        Ok(Some(header).filter(|header| header.name != END))
+        Ok(Some(header))
     }
 
     fn new_header(&mut self) -> io::Result<(u64, u64, u64, Header)> {
@@ -257,6 +323,7 @@ fn header(mode: u64, id: (u64, u64), links: u64, modified: u64, size: u64) -> He
     Header {
         name: Vec::new(),
         kind: FileType::of(mode as u32),
+        archive: 0,
         id,
         links: links as u32,
         modified: modified as u32,
@@ -285,10 +352,10 @@ impl CpioReader {
             None => Source::File(self.parts.clone()),
             Some(kind) => {
                 let data = decompressed(&self.parts, kind, memory, progress, counts)?;
-                Source::Compressed(Box::new(data))
+                Source::Compressed(BufReader::new(data))
             }
         };
-        Ok(Items { source, left: 0 })
+        Ok(Items { source, left: 0, ended: 0, archive: 0, more: false })
     }
 }
 
@@ -306,7 +373,7 @@ pub(crate) fn open_cpio(
     let mut reader = CpioReader { parts, kind, files: Vec::new() };
     let mut items = reader.items(memory_limit(), progress, true)?;
     let mut list = List::new();
-    let mut same: HashMap<(u64, u64), Same> = HashMap::new();
+    let mut same: HashMap<(u32, (u64, u64)), Same> = HashMap::new();
     for number in 0.. {
         go_on(progress)?;
         let header = match items.next().map_err(problem) {
@@ -354,7 +421,7 @@ pub(crate) fn open_cpio(
         let mut source = number;
         if header.links > 1 {
             // Only one of the names has the data, often the last one.
-            let same = same.entry(header.id).or_default();
+            let same = same.entry((header.archive, header.id)).or_default();
             if size > 0 {
                 same.data = Some((number, size));
                 for waiting in same.waiting.drain(..) {
@@ -370,6 +437,9 @@ pub(crate) fn open_cpio(
             }
         }
         reader.files.push((source, entry));
+    }
+    if items.more {
+        list.leave_out(reader.parts.name(), MORE)?;
     }
     drop(items);
     // They are empty.

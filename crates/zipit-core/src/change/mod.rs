@@ -266,9 +266,11 @@ impl Item<'_> {
 fn plan(entries: &[Entry], changes: &Changes, scan: Scan) -> Result<Plan> {
     let deleted = match &changes.delete[..] {
         [] => Vec::new(),
-        names => Only::new(names).find(entries)?,
+        names => Only::new(names, entries).find(entries)?,
     };
     let deleted: HashSet<usize> = deleted.into_iter().collect();
+    let gone: HashSet<&str> =
+        deleted.iter().filter_map(|&entry| Some(&*entries.get(entry)?.path)).collect();
     let left = entries.iter().enumerate().filter(|(entry, _)| !deleted.contains(entry));
     let mut items: Vec<_> = left
         .map(|(number, entry)| Item {
@@ -280,7 +282,7 @@ fn plan(entries: &[Entry], changes: &Changes, scan: Scan) -> Result<Plan> {
     for (from, to) in &changes.rename {
         rename(&mut items, from, to)?;
     }
-    let add = place_added(&mut items, changes, scan)?;
+    let add = place_added(&mut items, &gone, changes, scan)?;
     Ok(Plan { keep: items.into_iter().map(|item| item.kept).collect(), add })
 }
 
@@ -299,9 +301,15 @@ fn rename(items: &mut [Item], from: &str, to: &str) -> Result<()> {
     if old != new && is_in(&new, &old) {
         return Err(Error::BadName(to.to_owned()));
     }
+    // On Linux, only the same name in the same case is this one.
+    let is_exact = items.iter().any(|item| is_in(&item.kept.path, from));
+    let is_meant = |item: &Item| match is_exact {
+        true => is_in(&item.kept.path, from),
+        false => is_in(&item.folded, &old),
+    };
     let mut found = false;
     for item in &*items {
-        if is_in(&item.folded, &old) {
+        if is_meant(item) {
             found = true;
         } else if is_in(&item.folded, &new) || (!item.is_dir() && is_in(&new, &item.folded)) {
             // It is taken, or it would be inside a file.
@@ -312,17 +320,29 @@ fn rename(items: &mut [Item], from: &str, to: &str) -> Result<()> {
         return Err(Error::NoSuchEntry(from.to_owned()));
     }
     let levels = from.split('/').count();
-    for item in items.iter_mut().filter(|item| is_in(&item.folded, &old)) {
+    // Two of them could get the same name now.
+    let mut names: HashMap<String, String> = HashMap::new();
+    for item in items.iter_mut().filter(|item| is_meant(item)) {
         let inside = item.kept.path.split('/').skip(levels);
         let path = [to].into_iter().chain(inside).collect::<Vec<_>>().join("/");
         check_name(&path)?;
+        let before = names.insert(path.clone(), item.kept.path.clone());
+        if before.is_some_and(|before| before != item.kept.path) {
+            return Err(Error::BadName(to.to_owned()));
+        }
         (item.folded, item.kept.path) = (fold_case(&path), path);
     }
     Ok(())
 }
 
-/// Finds the place of everything that is added, and takes away what it replaces.
-fn place_added(items: &mut Vec<Item>, changes: &Changes, mut scan: Scan) -> Result<Scan> {
+/// Finds the place of everything that is added, and takes away what it replaces. What takes
+/// the place of something in `gone`, which was deleted, needs no other.
+fn place_added(
+    items: &mut Vec<Item>,
+    gone: &HashSet<&str>,
+    changes: &Changes,
+    mut scan: Scan,
+) -> Result<Scan> {
     for (_, folder) in changes.add.iter().filter(|(_, folder)| !folder.is_empty()) {
         check_name(folder)?;
     }
@@ -338,25 +358,26 @@ fn place_added(items: &mut Vec<Item>, changes: &Changes, mut scan: Scan) -> Resu
     }
     // How the archive spells each of its folders. Not all have an entry of their own.
     let mut folders: HashMap<String, String> = HashMap::new();
-    let mut files: HashSet<&str> = HashSet::new();
+    let mut spelled: HashSet<&str> = HashSet::new();
+    let mut files: HashMap<&str, Vec<&str>> = HashMap::new();
     for item in &*items {
-        let path = &item.kept.path;
+        let path = &*item.kept.path;
         let mut ends: Vec<_> = path.match_indices('/').map(|(end, _)| end).collect();
         if item.is_dir() {
             ends.push(path.len());
         } else {
-            files.insert(&item.folded);
+            files.entry(&item.folded).or_default().push(path);
         }
         for end in ends.into_iter().rev() {
             let folder = &path[..end];
-            let folded = fold_case(folder);
-            if folders.contains_key(&folded) {
+            if !spelled.insert(folder) {
                 break;
             }
-            folders.insert(folded, folder.to_owned());
+            folders.entry(fold_case(folder)).or_insert_with(|| folder.to_owned());
         }
     }
-    let mut replaced = Vec::new();
+    // What goes, and the name to ask about.
+    let mut replaced: Vec<(String, String)> = Vec::new();
     let mut added = Vec::with_capacity(scan.items.len());
     for mut item in std::mem::take(&mut scan.items) {
         let (above, name) = item.stored.rsplit_once('/').unwrap_or(("", &item.stored));
@@ -364,15 +385,17 @@ fn place_added(items: &mut Vec<Item>, changes: &Changes, mut scan: Scan) -> Resu
         for part in above.split('/').filter(|part| !part.is_empty()) {
             path = join(&path, part);
             let folded = fold_case(&path);
-            if files.contains(&*folded) {
+            if files.contains_key(&*folded) {
                 return Err(Error::BadName(path));
             }
-            path = folders.entry(folded).or_insert(path).clone();
+            if !spelled.contains(&*path) {
+                path = folders.entry(folded).or_insert(path).clone();
+            }
         }
         let path = join(&path, name);
         let folded = fold_case(&path);
         if item.kind == ItemKind::Dir {
-            if files.contains(&*folded) {
+            if files.contains_key(&*folded) {
                 return Err(Error::BadName(path));
             }
             if folders.contains_key(&folded) {
@@ -381,8 +404,12 @@ fn place_added(items: &mut Vec<Item>, changes: &Changes, mut scan: Scan) -> Resu
             folders.insert(folded, path.clone());
         } else if folders.contains_key(&folded) {
             return Err(Error::BadName(path));
-        } else if files.contains(&*folded) {
-            replaced.push((folded, path.clone()));
+        } else if let Some(there) = files.get(&*folded).filter(|_| !gone.contains(&*path)) {
+            match &there[..] {
+                there if there.contains(&&*path) => replaced.push((path.clone(), path.clone())),
+                [one] => replaced.push(((*one).to_owned(), path.clone())),
+                all => replaced.extend(all.iter().map(|&old| (old.to_owned(), old.to_owned()))),
+            }
         }
         item.stored = path;
         added.push(item);
@@ -390,8 +417,8 @@ fn place_added(items: &mut Vec<Item>, changes: &Changes, mut scan: Scan) -> Resu
     if !replaced.is_empty() && !changes.replace {
         return Err(Error::WouldOverwrite(replaced.into_iter().map(|(_, p)| p.into()).collect()));
     }
-    let replaced: HashSet<_> = replaced.into_iter().map(|(folded, _)| folded).collect();
-    items.retain(|item| item.is_dir() || !replaced.contains(&item.folded));
+    let replaced: HashSet<_> = replaced.into_iter().map(|(old, _)| old).collect();
+    items.retain(|item| item.is_dir() || !replaced.contains(&item.kept.path));
     scan.items = added;
     Ok(scan)
 }
@@ -504,6 +531,49 @@ mod tests {
     fn upper_and_lower_case_can_be_changed() {
         let got = planned(&["a/", "a/x"], &changes(&[], &[("a", "A"), ("A/x", "A/X")]), &[]);
         assert_eq!(got.unwrap(), "A A/X +");
+    }
+
+    /// On Linux, these are different files and folders.
+    #[test]
+    fn a_name_in_another_case_is_another_file() {
+        let old = ["README", "readme", "Docs/", "Docs/1", "docs/", "docs/1", "docs/2"];
+        let replace = |delete: &[&str]| Changes { replace: true, ..changes(delete, &[]) };
+        let all = "README readme Docs Docs/1 docs docs/1 docs/2";
+        for (changes, add, want) in [
+            (changes(&["readme"], &[]), &[][..], "README Docs Docs/1 docs docs/1 docs/2 +"),
+            (changes(&["docs"], &[]), &[], "README readme Docs Docs/1 +"),
+            (changes(&["Docs/2"], &[]), &[], "README readme Docs Docs/1 docs docs/1 +"),
+            (
+                changes(&[], &[("README", "notes"), ("docs", "x")]),
+                &[],
+                "notes readme Docs Docs/1 x x/1 x/2 +",
+            ),
+            (replace(&[]), &["readme"], "README Docs Docs/1 docs docs/1 docs/2 + readme"),
+            (
+                replace(&[]),
+                &["docs/1", "Docs/3"],
+                "README readme Docs Docs/1 docs docs/2 + docs/1 Docs/3",
+            ),
+            (
+                changes(&["readme"], &[]),
+                &["readme"],
+                "README Docs Docs/1 docs docs/1 docs/2 + readme",
+            ),
+            (Changes::default(), &["docs/", "docs/4"], &format!("{all} + docs/4")),
+        ] {
+            assert_eq!(planned(&old, &changes, add).unwrap(), want);
+        }
+        // No two get the same name, and whoever is asked hears about everything that goes.
+        for (from, to) in [("ReadMe", "notes"), ("README", "readme"), ("DOCS", "x")] {
+            let result = planned(&old, &changes(&[], &[(from, to)]), &[]);
+            assert!(matches!(&result, Err(Error::BadName(name)) if name == to), "{result:?}");
+        }
+        let result = planned(&old, &Changes::default(), &["ReadMe"]);
+        let want = ["README", "readme"].map(PathBuf::from);
+        assert!(
+            matches!(&result, Err(Error::WouldOverwrite(files)) if *files == want),
+            "{result:?}"
+        );
     }
 
     #[test]

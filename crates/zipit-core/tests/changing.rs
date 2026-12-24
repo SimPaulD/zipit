@@ -394,6 +394,42 @@ fn a_password_stays_the_same() {
     }
 }
 
+/// Made on Linux, where these are different files.
+#[test]
+fn names_that_differ_only_in_case() {
+    let script = r#"
+import io, sys, tarfile, zipfile
+names = ['src/Makefile', 'src/makefile', 'src/x', 'B', 'b']
+with zipfile.ZipFile(sys.argv[1], 'w') as z:
+    for name in names: z.writestr(name, name)
+with tarfile.open(sys.argv[2], 'w') as t:
+    for name in names:
+        info = tarfile.TarInfo(name); info.size = len(name)
+        t.addfile(info, io.BytesIO(name.encode()))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (zip, tar) = (dir.path().join("a.zip"), dir.path().join("a.tar"));
+    python(script, &[&zip, &tar]);
+    let added = dir.path().join("makefile");
+    fs::write(&added, "new").unwrap();
+    for path in [&zip, &tar] {
+        change_it(path, None, &delete(&["b"])).unwrap();
+        assert_eq!(names(path, None), ["B", "src/Makefile", "src/makefile", "src/x"]);
+        change_it(path, None, &delete(&["B"])).unwrap();
+        change_it(path, None, &Changes { replace: true, ..add(&added, "src") }).unwrap();
+        assert_eq!(names(path, None), ["src/Makefile", "src/makefile", "src/x"]);
+        let error = change_it(path, None, &rename("src/x", "src/MAKEFILE")).unwrap_err();
+        assert!(matches!(error, Error::BadName(_)), "{error}");
+        change_it(path, None, &rename("src/Makefile", "src/old")).unwrap();
+        assert_eq!(names(path, None), ["src/makefile", "src/old", "src/x"]);
+        change_it(path, None, &delete(&["src/makefile"])).unwrap();
+        let out = dir.path().join(format!("{} out", path.extension().unwrap().display()));
+        extract(&open(path, None), &out, &ExtractOptions::default(), &()).unwrap();
+        assert_eq!(fs::read(out.join("src/old")).unwrap(), b"src/Makefile");
+        assert_eq!(names(path, None), ["src/old", "src/x"]);
+    }
+}
+
 #[test]
 fn nothing_may_be_left() {
     for ending in TYPES {

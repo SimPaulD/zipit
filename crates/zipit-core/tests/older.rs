@@ -269,6 +269,28 @@ fn what_a_cpio_can_hold() {
     }
 }
 
+/// Those that Linux starts from are often several, one behind the other.
+#[test]
+fn several_cpio_archives_in_one_file() {
+    let one = |name, data| Item { inode: 5, links: 2, ..item(name, FILE, data) };
+    let first = newc(&[one("a", b""), one("b", b"first")]);
+    let second = newc(&[one("c", b""), one("d", b"second")]);
+    let third = binary(&[item("e", FILE, b"third")], u16::to_le_bytes);
+    let both = [padded(first.clone(), 512), vec![0; 20_000], second, third].concat();
+    for (name, bytes) in [("a.cpio", both.clone()), ("a.rpm", rpm(&gz(&both)))] {
+        let (files, skipped) = extracted(name, &bytes).unwrap();
+        let want =
+            [("a", "first"), ("b", "first"), ("c", "second"), ("d", "second"), ("e", "third")];
+        let want = want.map(|(name, data)| (name.to_owned(), data.as_bytes().to_vec()));
+        assert_eq!((files, skipped.len()), (Files::from(want), 0), "{name}");
+    }
+    // What can't be read isn't forgotten.
+    let (files, skipped) = extracted("a.cpio", &[first, gz(b"more")].concat()).unwrap();
+    assert_eq!(files.len(), 2);
+    let why = "something else follows its files, which zipit can't read";
+    assert_eq!(reasons(&skipped), [("a.cpio", why)]);
+}
+
 #[test]
 fn links_and_names_that_lead_outside() {
     let items = [

@@ -305,13 +305,27 @@ pub fn rows(
     }
     let mut folders: Vec<_> = folders.into_iter().collect();
     if unsaved.count() > 0 {
-        // Something else has the name of what is deleted now.
-        let kept = folders.iter().filter(|(_, inside)| inside.mark() != Mark::Deleted);
-        let mut taken: HashSet<_> = kept.map(|(name, _)| fold_case(name)).collect();
-        let kept = files.iter().filter(|(_, _, mark)| *mark != Mark::Deleted);
-        taken.extend(kept.map(|(name, ..)| fold_case(name)));
-        let is_shown =
-            |name: &str, mark: Mark| mark != Mark::Deleted || !taken.contains(&fold_case(name));
+        // Something else has the name of what is deleted now. What was in the archive before,
+        // spelled in another way, is another file.
+        let old_names = unsaved.old_names();
+        let is_new = |name: &str, mark: Mark| {
+            let path = if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
+            mark == Mark::Added || old_names.contains_key(&path)
+        };
+        let marks = folders.iter().map(|(name, inside)| (name, inside.mark()));
+        let marks = marks.chain(files.iter().map(|(name, _, mark)| (name, *mark)));
+        let mut taken: HashSet<String> = HashSet::new();
+        let mut taken_in_any_case: HashSet<String> = HashSet::new();
+        for (name, mark) in marks.filter(|(_, mark)| *mark != Mark::Deleted) {
+            if is_new(name, mark) {
+                taken_in_any_case.insert(fold_case(name));
+            }
+            taken.insert(name.clone());
+        }
+        let is_shown = |name: &str, mark: Mark| {
+            mark != Mark::Deleted
+                || !(taken.contains(name) || taken_in_any_case.contains(&fold_case(name)))
+        };
         folders.retain(|(name, inside)| is_shown(name, inside.mark()));
         files.retain(|(name, _, mark)| is_shown(name, *mark));
     }
@@ -569,6 +583,23 @@ mod tests {
             [row("deep", "Zebra/deep", 10, true), row("y", "Zebra/y", 1, false)]
         );
         assert_eq!(rows(&entries, &Unsaved::default(), &Picks::default(), "Zeb", 0), []);
+    }
+
+    #[test]
+    fn a_deleted_file_stays_visible_beside_one_in_another_case() {
+        let entries = [entry("README", Some(1)), entry("readme", Some(2)), entry("x", Some(3))];
+        let (none, mut unsaved) = (Picks::default(), Unsaved::default());
+        unsaved.delete(&entries, &none, Some("readme")).unwrap();
+        let states = |unsaved: &Unsaved| {
+            let rows = rows(&entries, unsaved, &none, "", 0).into_iter();
+            rows.map(|row| (row.name, row.state)).collect::<Vec<_>>()
+        };
+        let line = |name: &str, state| (name.to_owned(), state);
+        let mut rows = states(&unsaved);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let want =
+            [line("README", State::Same), line("readme", State::Deleted), line("x", State::Same)];
+        assert_eq!(rows, want);
     }
 
     #[test]

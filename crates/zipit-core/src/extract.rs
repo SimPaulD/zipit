@@ -294,7 +294,7 @@ pub fn extract(
         return Err(Error::PasswordNeeded);
     }
     let entries = archive.entries();
-    let only = Only::new(&opts.only);
+    let only = Only::new(&opts.only, entries);
     let wanted = only.find(entries)?;
     let mark = archive.web_mark.clone();
     let sink =
@@ -340,44 +340,68 @@ pub fn test_archive(archive: &Archive, progress: &dyn Progress) -> Result<Vec<Sk
 }
 
 /// The names that were asked for, each in a form that can be compared, and as it was given.
-pub(crate) struct Only<'a>(HashMap<String, &'a str>, &'a [String]);
+///
+/// On Linux, `README` and `readme` are two files. So a name in another case counts only if there
+/// is nothing with exactly this name.
+pub(crate) struct Only<'a> {
+    exact: HashMap<String, &'a str>,
+    folded: HashMap<String, &'a str>,
+    names: &'a [String],
+}
 
 impl<'a> Only<'a> {
-    pub fn new(names: &'a [String]) -> Self {
-        let normal = |name: &str| fold_case(&name.replace('\\', "/")).trim_matches('/').to_owned();
-        Self(names.iter().map(|name| (normal(name), &**name)).collect(), names)
+    pub fn new(names: &'a [String], entries: &[Entry]) -> Self {
+        let normal = |name: &String| name.replace('\\', "/").trim_matches('/').to_owned();
+        let mut exact: HashMap<_, _> = names.iter().map(|name| (normal(name), &**name)).collect();
+        let mut there = HashSet::new();
+        for entry in entries.iter().filter(|_| !names.is_empty()) {
+            there.extend(ends(&entry.path).filter(|path| exact.contains_key(*path)));
+        }
+        let missing = exact.extract_if(|name, _| !there.contains(&**name));
+        let folded = missing.map(|(name, given)| (fold_case(&name), given)).collect();
+        Self { exact, folded, names }
     }
 
     /// Whether this file or a folder it is in was asked for.
     fn covers(&self, path: &str) -> bool {
-        self.0.is_empty() || self.names_of(&fold_case(path)).next().is_some()
+        self.names.is_empty() || !self.names_of(path).is_empty()
     }
 
-    fn names_of(&self, path: &str) -> impl Iterator<Item = &'a str> {
-        let folders = path.match_indices('/').map(|(end, _)| end);
-        let ends = folders.chain([path.len()]);
-        ends.filter_map(|end| self.0.get(path.get(..end)?).copied())
+    fn names_of(&self, path: &str) -> Vec<&'a str> {
+        let mut names: Vec<_> = ends(path).filter_map(|path| self.exact.get(path)).collect();
+        let folded = if self.folded.is_empty() { String::new() } else { fold_case(path) };
+        names.extend(ends(&folded).filter_map(|path| self.folded.get(path)));
+        names.into_iter().copied().collect()
     }
 
     /// Fails if there is nothing with one of the names.
     pub fn find(&self, entries: &[Entry]) -> Result<Vec<usize>> {
-        if self.0.is_empty() {
+        if self.names.is_empty() {
             return Ok((0..entries.len()).collect());
         }
-        let mut missing: HashSet<&str> = self.0.values().copied().collect();
+        let mut missing: HashSet<&str> =
+            self.exact.values().chain(self.folded.values()).copied().collect();
         let mut found = Vec::new();
         for (i, entry) in entries.iter().enumerate() {
-            let path = fold_case(&entry.path);
-            let names = self.names_of(&path).map(|name| missing.remove(name));
-            if names.count() > 0 {
+            let names = self.names_of(&entry.path);
+            if !names.is_empty() {
                 found.push(i);
             }
+            for name in names {
+                missing.remove(name);
+            }
         }
-        match self.1.iter().find(|name| missing.contains(&***name)) {
+        match self.names.iter().find(|name| missing.contains(&***name)) {
             Some(name) => Err(Error::NoSuchEntry(name.clone())),
             None => Ok(found),
         }
     }
+}
+
+/// A path and all folders it is in.
+fn ends(path: &str) -> impl Iterator<Item = &str> {
+    let folders = path.match_indices('/').map(|(end, _)| end);
+    folders.chain([path.len()]).filter_map(|end| path.get(..end))
 }
 
 /// Part of a file's data, or why it could not be read.
@@ -599,12 +623,17 @@ mod tests {
         });
         let find = |names: &[&str]| {
             let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
-            Only::new(&names).find(&entries).map_err(|e| e.to_string())
+            Only::new(&names, &entries).find(&entries).map_err(|e| e.to_string())
         };
         assert_eq!(find(&[]), Ok(vec![0, 1, 2]));
         assert_eq!(find(&["DATA/x"]), Ok(vec![0]));
         assert_eq!(find(&["data", "data/x", "data/x/1"]), Ok(vec![0, 1]));
         assert!(find(&["data", "dat"]).unwrap_err().contains("dat"));
+        // Only if there is nothing with exactly this name does the case not matter.
+        let entries =
+            ["a/1", "A/1", "A/2"].map(|path| Entry { path: path.into(), ..entries[0].clone() });
+        let find = |name: &str| Only::new(&[name.to_owned()], &entries).find(&entries).unwrap();
+        assert_eq!([find("a"), find("A"), find("a/2")], [vec![0], vec![1, 2], vec![2]]);
     }
 
     #[test]

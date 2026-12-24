@@ -12,6 +12,7 @@ What was decided while teaching zipit to change archives, compare checksums and 
 | A file never replaces a folder of the same name, or the other way round | Everything in the folder would be gone | The folder must be deleted first |
 | Files dropped on an archive that can't be changed start a new one | Nothing is lost | Someone may expect the reason instead |
 | Added files can only be opened after saving, and what appears in an added folder later isn't added | What is shown is what is saved | None |
+| `README` and `readme` in one archive are two files. A name means the one that is spelled exactly like it, and any case only if there is none | Archives from Linux have such pairs, and only the file that was meant may go | None |
 | `zipit rename` takes the whole new path | Moving works too | Whoever types only a name moves the file to the top |
 | For MD5, SHA-1 and CRC-32, "the same" comes with a sentence that they can't show deliberate changes | "Exactly the file it should be" would be wrong | A longer text |
 | Damage in a `.br`, `.Z`, `.cpio` and some others can't always be noticed, and the window says so | These types have no checksum, or only for a part | A damaged file may look fine, as in every other program |
@@ -38,6 +39,9 @@ What was decided while teaching zipit to change archives, compare checksums and 
 - Images of whole CDs (`.bin` with `.cue`) and of discs that were written in several steps can't be opened.
 - `.cab`, `.lzh` and `.arj` files behind a program aren't found.
 - Files in a password-protected `.arj`, and those that continue in another part, are left out with a reason.
+- A `.zip` in which one file is compressed in a way zipit doesn't know can't be changed, except by deleting that file. The message wrongly calls the archive damaged. Nothing is lost.
+- Folders in very old `.tar` files can't be renamed, with the same wrong message.
+- A changed archive isn't "hidden" anymore if it was before.
 - Checksums that only cover names in `.rpm` and some `.cpio` files aren't compared.
 - Extra streams of a file in a `.wim`, such as the mark for files from the internet, aren't extracted.
 - The methods XPRESS and LZX in a `.wim` were compared with Windows' own compressor and with `.cab` files, but not yet with a `.wim` that uses them.

@@ -1,7 +1,8 @@
 //! The changes to an open archive that aren't saved yet, and what is in it with them.
 //!
 //! Paths are the ones that the list shows: a renamed folder and everything in it already
-//! have the new name.
+//! have the new name. Names that differ only in case are different files on Linux, so a path
+//! means only what is spelled like it.
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry as Place;
@@ -30,7 +31,7 @@ pub struct Unsaved {
 struct Edits {
     /// The numbers of entries. With a folder, everything in it is here too.
     deleted: Arc<HashSet<usize>>,
-    /// By the path in the archive, as Windows compares it.
+    /// By the path in the archive.
     renamed: Arc<BTreeMap<String, Renamed>>,
     added: Arc<Vec<Added>>,
 }
@@ -77,7 +78,14 @@ pub enum Content {
 pub struct ToAdd {
     new: Vec<ScanItem>,
     /// Files with names that are there already.
-    taken: Vec<ScanItem>,
+    taken: Vec<Taken>,
+}
+
+#[derive(Debug)]
+struct Taken {
+    item: ScanItem,
+    /// The paths of what has its name. An archive from Linux may have `README` and `readme`.
+    by: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,8 +96,13 @@ pub enum IfTaken {
 }
 
 impl ToAdd {
+    /// The names to ask about.
     pub fn taken(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.taken.iter().map(|item| &*item.stored)
+        let names = self.taken.iter().flat_map(|Taken { item, by }| match &by[..] {
+            [_] => vec![&*item.stored],
+            all => all.iter().map(|path| &**path).collect(),
+        });
+        names.collect::<Vec<_>>().into_iter()
     }
 }
 
@@ -119,9 +132,9 @@ impl Unsaved {
         let names: HashSet<String> = match path {
             _ if !picks.is_empty() => {
                 let picked = |line: &Line| picks.takes(&line.path, line.folder);
-                self.lines(entries).filter(picked).map(|line| fold_case(&line.path)).collect()
+                self.lines(entries).filter(picked).map(|line| line.path.into_owned()).collect()
             }
-            Some(path) => [fold_case(path)].into(),
+            Some(path) => [path.to_owned()].into(),
             None => return Ok(()),
         };
         let mut edits = self.now.clone();
@@ -137,12 +150,11 @@ impl Unsaved {
         }
         let mut edits = self.now.clone();
         if let Some(from) = edits.in_archive(entries, path) {
-            let key = fold_case(&from);
             let renamed = Arc::make_mut(&mut edits.renamed);
             if last(&from) == name {
-                renamed.remove(&key);
+                renamed.remove(&from);
             } else {
-                renamed.insert(key, Renamed { from, name: name.to_owned() });
+                renamed.insert(from.clone(), Renamed { from, name: name.to_owned() });
             }
         }
         edits.move_added(path, &join(above(path), name));
@@ -151,28 +163,27 @@ impl Unsaved {
 
     /// Takes back what the list says about this line.
     pub fn undo(&mut self, entries: &[Entry], path: &str) -> Result<()> {
-        let inside = fold_case(path);
         let mut edits = self.now.clone();
         let (mut kept, mut added) = (false, false);
-        for line in self.lines(entries).filter(|line| is_in(&fold_case(&line.path), &inside)) {
+        for line in self.lines(entries).filter(|line| is_in(&line.path, path)) {
             kept |= line.mark == Mark::Kept;
             added |= line.mark == Mark::Added;
         }
         if kept {
             if let Some(from) = edits.in_archive(entries, path) {
-                Arc::make_mut(&mut edits.renamed).remove(&fold_case(&from));
+                Arc::make_mut(&mut edits.renamed).remove(&from);
                 edits.move_added(path, &join(above(path), last(&from)));
             }
         } else if added {
-            let is_undone = |added: &Added| is_in(&fold_case(&added.item.stored), &inside);
+            let is_undone = |added: &Added| is_in(&added.item.stored, path);
             let (undone, rest) = edits.added.iter().cloned().partition(is_undone);
             let undone: Vec<Added> = undone;
             edits.added = Arc::new(rest);
             for one in undone.iter().filter(|added| added.replaces) {
-                edits.restore(entries, &fold_case(&one.item.stored));
+                edits.restore(entries, &one.item.stored);
             }
         } else {
-            edits.restore(entries, &inside);
+            edits.restore(entries, path);
         }
         self.set(entries, edits)
     }
@@ -193,21 +204,24 @@ impl Unsaved {
     pub fn place(&self, entries: &[Entry], items: Vec<ScanItem>) -> Result<ToAdd> {
         // How each folder is spelled, and where each file comes from if it is new.
         let mut folders: HashMap<String, String> = HashMap::new();
-        let mut files: HashSet<String> = HashSet::new();
+        let mut spelled: HashSet<String> = HashSet::new();
+        let mut files: HashMap<String, Vec<String>> = HashMap::new();
         for line in self.lines(entries).filter(|line| line.mark != Mark::Deleted) {
             let mut folder = if line.folder { &*line.path } else { above(&line.path) };
             while !folder.is_empty() {
-                let folded = fold_case(folder);
-                if folders.contains_key(&folded) {
+                if !spelled.insert(folder.to_owned()) {
                     break;
                 }
-                folders.insert(folded, folder.to_owned());
+                folders.entry(fold_case(folder)).or_insert_with(|| folder.to_owned());
                 folder = above(folder);
             }
             if !line.folder {
-                files.insert(fold_case(&line.path));
+                let path = line.path.into_owned();
+                files.entry(fold_case(&path)).or_default().push(path);
             }
         }
+        let deleted = self.lines(entries).filter(|line| line.mark == Mark::Deleted);
+        let gone: HashSet<_> = deleted.map(|line| line.path).collect();
         let added = self.now.added.iter();
         let sources: HashMap<_, _> =
             added.map(|added| (fold_case(&added.item.stored), &added.item.source)).collect();
@@ -217,26 +231,36 @@ impl Unsaved {
             for part in above(&item.stored).split('/').filter(|part| !part.is_empty()) {
                 path = join(&path, part);
                 let folded = fold_case(&path);
-                if files.contains(&folded) {
+                if files.contains_key(&folded) {
                     return Err(Error::BadName(path));
+                }
+                if spelled.contains(&path) {
+                    continue;
                 }
                 path = folders.entry(folded).or_insert(path).clone();
             }
             item.stored = join(&path, last(&item.stored));
             let folded = fold_case(&item.stored);
             let is_folder = item.kind == ItemKind::Dir;
-            if if is_folder { files.contains(&folded) } else { folders.contains_key(&folded) } {
+            if if is_folder { files.contains_key(&folded) } else { folders.contains_key(&folded) } {
                 return Err(Error::BadName(item.stored));
             } else if is_folder {
                 if let Place::Vacant(place) = folders.entry(folded) {
                     place.insert(item.stored.clone());
                     to_add.new.push(item);
                 }
-            } else if !files.contains(&folded) {
-                files.insert(folded);
+            } else if let Some(there) = files
+                .get(&folded)
+                .filter(|there| there.contains(&item.stored) || !gone.contains(&*item.stored))
+            {
+                if sources.get(&folded).is_none_or(|source| **source != item.source) {
+                    let same = there.iter().find(|path| **path == item.stored);
+                    let by = same.map_or_else(|| there.clone(), |path| vec![path.clone()]);
+                    to_add.taken.push(Taken { item, by });
+                }
+            } else {
+                files.insert(folded, vec![item.stored.clone()]);
                 to_add.new.push(item);
-            } else if sources.get(&folded).is_none_or(|source| **source != item.source) {
-                to_add.taken.push(item);
             }
         }
         Ok(to_add)
@@ -248,14 +272,14 @@ impl Unsaved {
         match if_taken {
             IfTaken::Skip => taken.clear(),
             IfTaken::Replace => {
-                let names = taken.iter().map(|item| fold_case(&item.stored)).collect();
+                let names = taken.iter().flat_map(|taken| taken.by.iter().cloned()).collect();
                 edits.delete(entries, &names);
             }
             IfTaken::Rename => {
                 let there = self.lines(entries).filter(|line| line.mark != Mark::Deleted);
                 let mut names: HashSet<_> = there.map(|line| fold_case(&line.path)).collect();
                 names.extend(new.iter().map(|item| fold_case(&item.stored)));
-                for item in &mut taken {
+                for Taken { item, .. } in &mut taken {
                     let folder = above(&item.stored);
                     let in_folder = |name: &Path| join(folder, &name.to_string_lossy());
                     let is_free = |name: &Path| !names.contains(&fold_case(&in_folder(name)));
@@ -267,7 +291,7 @@ impl Unsaved {
         }
         let new = new.into_iter().map(|item| Added { item, replaces: false });
         let replaces = if_taken == IfTaken::Replace;
-        let taken = taken.into_iter().map(|item| Added { item, replaces });
+        let taken = taken.into_iter().map(|taken| Added { item: taken.item, replaces });
         Arc::make_mut(&mut edits.added).extend(new.chain(taken));
         self.set(entries, edits)
     }
@@ -344,23 +368,19 @@ impl Edits {
         if self.renamed.is_empty() {
             return Cow::Borrowed(path);
         }
-        let mut folded = String::new();
         let mut parts = Vec::new();
-        for (level, part) in path.split('/').enumerate() {
-            if level > 0 {
-                folded.push('/');
-            }
-            folded.push_str(&fold_case(part));
-            parts.push(self.renamed.get(&folded).map_or(part, |renamed| &renamed.name));
+        let ends = path.match_indices('/').map(|(end, _)| end).chain([path.len()]);
+        for (part, end) in path.split('/').zip(ends) {
+            let renamed = path.get(..end).and_then(|path| self.renamed.get(path));
+            parts.push(renamed.map_or(part, |renamed| &renamed.name));
         }
         Cow::Owned(parts.join("/"))
     }
 
     /// The path in the archive of something that isn't deleted.
     fn in_archive(&self, entries: &[Entry], path: &str) -> Option<String> {
-        let folded = fold_case(path);
         let is_it = |(number, entry): &(usize, &Entry)| {
-            !self.deleted.contains(number) && is_in(&fold_case(&self.path(&entry.path)), &folded)
+            !self.deleted.contains(number) && is_in(&self.path(&entry.path), path)
         };
         let (_, entry) = entries.iter().enumerate().find(is_it)?;
         let levels = path.split('/').count();
@@ -370,9 +390,8 @@ impl Edits {
     /// Deletes everything with one of these names, or in a folder with one.
     fn delete(&mut self, entries: &[Entry], names: &HashSet<String>) {
         let is_named = |path: &str| {
-            let path = fold_case(path);
             let ends = path.match_indices('/').map(|(end, _)| end).chain([path.len()]);
-            ends.into_iter().any(|end| path.get(..end).is_some_and(|name| names.contains(name)))
+            { ends }.any(|end| path.get(..end).is_some_and(|name| names.contains(name)))
         };
         let numbers = (0..).zip(entries).filter(|(_, entry)| is_named(&self.path(&entry.path)));
         let numbers: Vec<usize> = numbers.map(|(number, _)| number).collect();
@@ -380,12 +399,20 @@ impl Edits {
         Arc::make_mut(&mut self.added).retain(|added| !is_named(&added.item.stored));
     }
 
-    /// Brings back everything with this name, and the folders it is in.
-    fn restore(&mut self, entries: &[Entry], folded: &str) {
+    /// Brings back everything with this name, and the folders it is in. What was replaced may
+    /// have been spelled in another way.
+    fn restore(&mut self, entries: &[Entry], name: &str) {
+        let path = |number: &usize| entries.get(*number).map(|entry| self.path(&entry.path));
+        let mut deleted = self.deleted.iter().filter_map(path);
+        let is_exact = deleted.any(|path| is_in(&path, name));
+        let folded = fold_case(name);
         let is_back = |number: &usize| {
-            let Some(entry) = entries.get(*number) else { return false };
-            let path = fold_case(&self.path(&entry.path));
-            is_in(&path, folded) || is_in(folded, &path)
+            let Some(path) = path(number) else { return false };
+            let is_same = match is_exact {
+                true => is_in(&path, name),
+                false => is_in(&fold_case(&path), &folded),
+            };
+            is_same || is_in(name, &path)
         };
         let back: HashSet<_> = self.deleted.iter().copied().filter(is_back).collect();
         let deleted = Arc::make_mut(&mut self.deleted);
@@ -394,12 +421,12 @@ impl Edits {
 
     /// What was added to a folder goes with it when it gets another name.
     fn move_added(&mut self, from: &str, to: &str) {
-        let (folded, levels) = (fold_case(from), from.split('/').count());
-        if !self.added.iter().any(|added| is_in(&fold_case(&added.item.stored), &folded)) {
+        let levels = from.split('/').count();
+        if !self.added.iter().any(|added| is_in(&added.item.stored, from)) {
             return;
         }
         for Added { item, .. } in Arc::make_mut(&mut self.added) {
-            if is_in(&fold_case(&item.stored), &folded) {
+            if is_in(&item.stored, from) {
                 let inside = item.stored.split('/').skip(levels);
                 item.stored = [to].into_iter().chain(inside).collect::<Vec<_>>().join("/");
             }
@@ -410,10 +437,7 @@ impl Edits {
         let deleted = |(number, _): &(usize, &Entry)| self.deleted.contains(number);
         let (deleted, kept): (Vec<_>, Vec<_>) = entries.iter().enumerate().partition(deleted);
         // Names of what is deleted don't matter any more.
-        let matters = |one: &&Renamed| {
-            let from = fold_case(&one.from);
-            kept.iter().any(|(_, entry)| is_in(&fold_case(&entry.path), &from))
-        };
+        let matters = |one: &&Renamed| kept.iter().any(|(_, entry)| is_in(&entry.path, &one.from));
         let mut renamed: Vec<_> = self.renamed.values().filter(matters).collect();
         renamed.sort_by_key(|one| one.from.split('/').count());
         let rename = match &renamed[..] {
@@ -551,7 +575,7 @@ mod tests {
     fn a_folder_with_everything_in_it_is_one_change() {
         let old = entries(&OLD);
         let mut unsaved = Unsaved::default();
-        delete(&mut unsaved, &old, "A");
+        delete(&mut unsaved, &old, "a");
         assert_eq!(seen(&unsaved, &old), "-a -a/1 -a/2 -a/b -a/b/3 c/4 5");
         assert_eq!(unsaved.count(), 1);
         // Folders need not be listed themselves.
@@ -570,6 +594,44 @@ mod tests {
             assert_eq!(unsaved.count(), count);
         }
         assert_eq!(seen(&unsaved, &old), "a a/1 a/2 a/b a/b/3 c/4 5");
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case() {
+        let old = entries(&["README", "readme", "Docs/", "Docs/1", "docs/", "docs/1"]);
+        let mut unsaved = Unsaved::default();
+        delete(&mut unsaved, &old, "readme");
+        delete(&mut unsaved, &old, "Docs");
+        unsaved.rename(&old, "docs", "x").unwrap();
+        assert_eq!(seen(&unsaved, &old), "README -readme -Docs -Docs/1 x x/1");
+        assert_eq!(unsaved.to_save(&old).rename, [("docs".into(), "x".into())]);
+        unsaved.undo(&old, "readme").unwrap();
+        unsaved.undo(&old, "x").unwrap();
+        assert_eq!(seen(&unsaved, &old), "README readme -Docs -Docs/1 docs docs/1");
+        unsaved.discard(&old).unwrap();
+        delete(&mut unsaved, &old, "README");
+        delete(&mut unsaved, &old, "readme");
+        unsaved.undo(&old, "readme").unwrap();
+        assert_eq!(seen(&unsaved, &old), "-README readme Docs Docs/1 docs docs/1");
+        unsaved.discard(&old).unwrap();
+        // Only the one with this name is replaced, and comes back.
+        add(&mut unsaved, &old, &["readme", "docs/2"], IfTaken::Replace);
+        assert_eq!(seen(&unsaved, &old), "README -readme Docs Docs/1 docs docs/1 +docs/2 +readme");
+        unsaved.undo(&old, "readme").unwrap();
+        assert_eq!(seen(&unsaved, &old), "README readme Docs Docs/1 docs docs/1 +docs/2");
+        unsaved.discard(&old).unwrap();
+        // What was deleted can be added again, and the other one stays.
+        delete(&mut unsaved, &old, "readme");
+        let to_add = unsaved.place(&old, items(&["readme"])).unwrap();
+        assert_eq!(to_add.taken().len(), 0);
+        unsaved.add(&old, to_add, IfTaken::Skip).unwrap();
+        assert_eq!(seen(&unsaved, &old), "README -readme Docs Docs/1 docs docs/1 +readme");
+        unsaved.discard(&old).unwrap();
+        // The question names all that would go.
+        let to_add = unsaved.place(&old, items(&["ReadMe"])).unwrap();
+        assert_eq!(to_add.taken().collect::<Vec<_>>(), ["README", "readme"]);
+        unsaved.add(&old, to_add, IfTaken::Replace).unwrap();
+        assert_eq!(seen(&unsaved, &old), "-README -readme Docs Docs/1 docs docs/1 +ReadMe");
     }
 
     #[test]
