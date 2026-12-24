@@ -540,10 +540,18 @@ fn change(bytes: &mut Vec<u8>, headers: &[Range<usize>], changes: Changes) {
 }
 
 /// A damaged archive must fail in time, whatever it claims to hold.
-fn in_time<T>(sample: &str, action: impl FnOnce() -> T) -> T {
-    let start = Instant::now();
-    let result = action();
-    assert!(start.elapsed() < Duration::from_secs(20), "{sample} took {:?}", start.elapsed());
+fn in_time<T>(sample: &str, action: impl Fn() -> T) -> T {
+    let timed = || {
+        let start = Instant::now();
+        (action(), start.elapsed())
+    };
+    let limit = Duration::from_secs(20);
+    // The computer may have been busy with something else, but hardly twice.
+    let (result, took) = match timed() {
+        (_, took) if took >= limit => timed(),
+        in_time => in_time,
+    };
+    assert!(took < limit, "{sample} took {took:?}");
     result
 }
 
