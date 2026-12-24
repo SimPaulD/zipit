@@ -167,7 +167,7 @@ fn cancelling_leaves_nothing_behind() {
     fs::write(src.join("big"), noise("big", 30_000_000)).unwrap();
     let out = dir.path().join("a.zipit");
     let result = pack(&[src], &out, &PackOptions::new(Mode::Fast), &CancelSoon::default());
-    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
     assert_eq!(listing(dir.path()), ["src"]);
 }
 
