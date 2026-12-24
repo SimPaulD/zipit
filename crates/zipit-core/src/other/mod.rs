@@ -4,11 +4,13 @@
 //! Everything is written by the [`Sink`](crate::sink::Sink), like the files of a
 //! `.zipit` archive.
 
+mod iso;
 mod old;
 pub(crate) mod parts;
 mod rar;
 pub(crate) mod seven;
 pub(crate) mod tar;
+mod udf;
 
 pub(crate) use parts::numbered_parts;
 pub(crate) use tar::unpacked_size;
@@ -18,6 +20,7 @@ use std::any::Any;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek};
+use std::os::windows::fs::FileExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,12 +55,14 @@ pub enum Kind {
     Lz,
     /// Of the old Unix program `compress`.
     Z,
+    /// An image of a CD or DVD.
+    Iso,
 }
 
 impl Kind {
     /// Whether damage is always noticed. In some types a checksum is optional.
     pub fn has_checksums(self) -> bool {
-        !matches!(self, Kind::Tar | Kind::Zst | Kind::Lz4 | Kind::Br | Kind::Z)
+        !matches!(self, Kind::Tar | Kind::Zst | Kind::Lz4 | Kind::Br | Kind::Z | Kind::Iso)
     }
 
     /// Looks at how the file starts; its name doesn't matter.
@@ -68,7 +73,8 @@ impl Kind {
             return Ok(Some(Kind::Zipit));
         }
         file.by_ref().take(TAR_HEADER as u64).read_to_end(&mut start)?;
-        Ok(Self::of_start(&start))
+        let is_image = || is_image(|mark| file.seek_read(mark, iso::MARK_AT));
+        Ok(Self::of_start(&start).or_else(|| is_image().then_some(Kind::Iso)))
     }
 
     /// Like [`of`](Self::of), and goes back to the start. This also finds types that have no
@@ -77,8 +83,14 @@ impl Kind {
         let mut start = Vec::new();
         parts.take(TAR_HEADER as u64).read_to_end(&mut start)?;
         parts.rewind()?;
-        let is_br = || parts.name().to_lowercase().ends_with(".br");
-        Ok(Self::of_start(&start).or_else(|| is_br().then_some(Kind::Br)))
+        if let Some(kind) = Self::of_start(&start) {
+            return Ok(Some(kind));
+        }
+        if is_image(|mark| parts.read_at(mark, iso::MARK_AT)) {
+            return Ok(Some(Kind::Iso));
+        }
+        let is_br = parts.name().to_lowercase().ends_with(".br");
+        Ok(is_br.then_some(Kind::Br))
     }
 
     fn of_start(start: &[u8]) -> Option<Kind> {
@@ -101,6 +113,12 @@ impl Kind {
 }
 
 const TAR_HEADER: usize = 512;
+
+/// An image has its mark far behind its start. Without it, this isn't one, for whatever reason.
+fn is_image(read_mark: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> bool {
+    let mut mark = [0; 5];
+    read_mark(&mut mark).is_ok_and(|len| len == mark.len()) && iso::is_image(mark)
+}
 
 /// Old versions have no signature, but every header has the sum of its bytes.
 pub(crate) fn is_tar(start: &[u8]) -> bool {
@@ -344,6 +362,7 @@ pub(crate) fn open(
         Kind::Tar | Kind::Gz | Kind::Bz2 | Kind::Xz | Kind::Zst => tar::open(parts, kind, progress),
         Kind::Lz4 | Kind::Br | Kind::Lz | Kind::Z => tar::open(parts, kind, progress),
         Kind::Rar => rar::open(parts, password, progress),
+        Kind::Iso => iso::open(parts, progress),
         Kind::Zipit => Err(Error::NotAnArchive),
     }
 }

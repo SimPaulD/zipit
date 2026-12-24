@@ -366,9 +366,7 @@ pub(crate) fn decompressed<'a>(
         Kind::Br => Box::new(Br::new(source)),
         Kind::Lz => Box::new(LzipReader::new(BufReader::new(source))),
         Kind::Z => Box::new(Unix::new(BufReader::new(source)).map_err(problem)?),
-        Kind::Zipit | Kind::Zip | Kind::SevenZip | Kind::Rar | Kind::Tar => {
-            return Err(Error::NotAnArchive);
-        }
+        _ => return Err(Error::NotAnArchive),
     };
     Ok(Decompressed { decoder, position, total: parts.len(), progress, counts })
 }

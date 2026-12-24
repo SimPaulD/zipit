@@ -6,6 +6,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -386,8 +387,15 @@ const TARS: &[Sample] = &[
     ("tar/notes.txt.lz4", ""),
 ];
 /// Damage in these can't always be seen.
-const UNCHECKED: &[Sample] =
-    &[("tar/nanazip.tar.br", ""), ("tar/windows.tar.Z", ""), ("tar/notes.txt.br", "")];
+const UNCHECKED: &[Sample] = &[
+    ("tar/nanazip.tar.br", ""),
+    ("tar/windows.tar.Z", ""),
+    ("tar/notes.txt.br", ""),
+    ("iso/windows.iso.xz", ""),
+    ("iso/windows-links.iso.xz", ""),
+    ("iso/imapi-joliet.iso.xz", ""),
+    ("iso/imapi-udf102.iso.xz", ""),
+];
 const ZIPS: &[Sample] = &[
     ("zip/explorer.zip", ""),
     ("zip/nanazip-bzip2.zip", ""),
@@ -441,7 +449,7 @@ fn good(sample: Sample) -> &'static (Vec<u8>, Files) {
     if let Some(good) = GOOD.lock().unwrap().get(file) {
         return good;
     }
-    let bytes = fs::read(Path::new("tests/fixtures").join(file)).unwrap();
+    let bytes = fixture(file);
     let (files, _) = open_and_extract_as(file_name(file), password, &bytes).unwrap();
     assert!(!files.is_empty(), "{file}");
     let good = Box::leak(Box::new((bytes, files)));
@@ -449,8 +457,20 @@ fn good(sample: Sample) -> &'static (Vec<u8>, Files) {
     good
 }
 
+/// Disc images are mostly empty, so they are kept compressed.
+fn fixture(file: &str) -> Vec<u8> {
+    let bytes = fs::read(Path::new("tests/fixtures").join(file)).unwrap();
+    if !file.ends_with(".iso.xz") {
+        return bytes;
+    }
+    let mut image = Vec::new();
+    lzma_rust2::XzReader::new(&bytes[..], true).read_to_end(&mut image).unwrap();
+    image
+}
+
 fn file_name(file: &str) -> &str {
-    file.rsplit('/').next().unwrap()
+    let name = file.rsplit('/').next().unwrap();
+    if name.ends_with(".iso.xz") { "a.iso" } else { name }
 }
 
 /// One change to the bytes of an archive.
@@ -580,6 +600,8 @@ proptest! {
             "rar/rar5_win32.rar",
             "rar/rar_compress_best.rar",
             "rar/rar_unicode.rar",
+            "iso/imapi-udf102.iso.xz",
+            "iso/imapi-udf250.iso.xz",
         ]),
         changes in changes(true),
         password in select(vec!["", "password"]),
@@ -587,7 +609,7 @@ proptest! {
         let mut bytes = match sample {
             "a.tar" | "a.tar.gz" => many_kinds_of_tar_entries(),
             "a.7z" => seven_zip_with(&["a.txt", "folder/b.txt"]),
-            _ => fs::read(Path::new("tests/fixtures").join(sample)).unwrap(),
+            _ => fixture(sample),
         };
         let headers = headers(sample, &bytes);
         change(&mut bytes, &headers, changes);
@@ -661,6 +683,15 @@ fn headers(name: &str, bytes: &[u8]) -> Vec<Range<usize>> {
         headers.push(little_endian(&bytes[len - 6..len - 2])..len);
     } else if name.ends_with(".7z") {
         headers.extend([0..32, 32 + little_endian(&bytes[12..20])..len]);
+    } else if name.contains("udf") {
+        let is_tag = |&at: &usize| udf_tag(bytes, at).is_some_and(|tag| tag == bytes[at..at + 16]);
+        let tags = (0..len - 16).step_by(4).filter(is_tag);
+        headers.extend(tags.map(|at| at..at + 16 + little_endian(&bytes[at + 10..at + 12])));
+    } else if name.contains(".iso") {
+        // The lists come first.
+        let sectors = (16..(len / 2048).min(100)).map(|number| number * 2048..(number + 1) * 2048);
+        headers
+            .extend(sectors.filter(|sector| bytes[sector.clone()].iter().any(|&byte| byte != 0)));
     } else if name.starts_with("a.tar") {
         let mut at = 0;
         while bytes[at] != 0 {
@@ -695,6 +726,24 @@ fn headers(name: &str, bytes: &[u8]) -> Vec<Range<usize>> {
     headers
 }
 
+/// The tag that belongs here if this is a part of a UDF image.
+fn udf_tag(bytes: &[u8], at: usize) -> Option<[u8; 16]> {
+    let mut tag: [u8; 16] = *bytes[at..].first_chunk()?;
+    let covered = bytes.get(at + 16..)?.get(..little_endian(&tag[10..12]))?;
+    if covered.is_empty() || !matches!(little_endian(&tag[..2]), 1..=8 | 256..=266) {
+        return None;
+    }
+    let crc = covered.iter().fold(0u16, |crc, &byte| {
+        (0..8).fold(crc ^ u16::from(byte) << 8, |crc, _| {
+            if crc & 0x8000 != 0 { crc << 1 ^ 0x1021 } else { crc << 1 }
+        })
+    });
+    tag[8..10].copy_from_slice(&crc.to_le_bytes());
+    tag[4] = 0;
+    tag[4] = tag.iter().fold(0, |sum, &byte| sum.wrapping_add(byte));
+    Some(tag)
+}
+
 fn make_checksums_right(name: &str, headers: &[Range<usize>], bytes: &mut [u8]) {
     let len = bytes.len();
     let crc = |data: &[u8]| {
@@ -711,8 +760,13 @@ fn make_checksums_right(name: &str, headers: &[Range<usize>], bytes: &mut [u8]) 
         bytes[8..12].copy_from_slice(&sum);
         return;
     }
-    for Range { start: at, .. } in headers.iter().cloned() {
-        if name.starts_with("a.tar") {
+    // From the end, because one may be inside of another.
+    for Range { start: at, .. } in headers.iter().rev().cloned() {
+        if name.contains("udf") {
+            if let Some(tag) = udf_tag(bytes, at) {
+                bytes[at..at + 16].copy_from_slice(&tag);
+            }
+        } else if name.starts_with("a.tar") {
             bytes[at + 148..at + 156].fill(b' ');
             let sum: u32 = bytes[at..at + 512].iter().map(|&byte| u32::from(byte)).sum();
             bytes[at + 148..at + 155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
@@ -736,6 +790,8 @@ fn checksums_can_be_made_right() {
         ("7z/nanazip-plain-header.7z", &b"n\0o\0t\0e\0s\0"[..], &b"v\0o\0t\0e\0s\0"[..]),
         ("rar/rar5_win32.rar", b"test1", b"best1"),
         ("rar/rar_windows.rar", b"test.txt", b"best.txt"),
+        ("iso/imapi-udf102.iso.xz", b"\0n\0o\0t\0e\0s", b"\0v\0o\0t\0e\0s"),
+        ("iso/imapi-udf250.iso.xz", b"\0n\0o\0t\0e\0s", b"\0v\0o\0t\0e\0s"),
     ] {
         let (whole, files) = good((file, ""));
         let headers = headers(file, whole);

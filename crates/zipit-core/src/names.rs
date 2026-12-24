@@ -8,9 +8,9 @@ use crate::safe_path::fold_case;
 
 /// The endings of archives zipit opens. Many other files, such as documents, are archives
 /// inside too, but nobody thinks of them that way.
-const ENDINGS: [&str; 24] = [
+const ENDINGS: [&str; 25] = [
     "zipit", "zip", "zipx", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz",
-    "zst", "tzst", "cbz", "cbr", "cb7", "lz4", "br", "lz", "tlz", "z", "taz",
+    "zst", "tzst", "cbz", "cbr", "cb7", "lz4", "br", "lz", "tlz", "z", "taz", "iso",
 ];
 
 /// Whether a file with this name should be an archive.
@@ -234,6 +234,7 @@ mod tests {
             "a.tlz",
             "a.Z",
             "a.taz",
+            "a.iso",
             "a.part2.rar",
             "a.r00",
             "a.R15",

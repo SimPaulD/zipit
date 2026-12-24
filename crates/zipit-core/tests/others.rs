@@ -127,7 +127,7 @@ fn compress(data: &[u8], most: u32) -> Vec<u8> {
             since += 1;
         }
         // Now and then it starts anew.
-        if since == 1000 {
+        if since == 1003 {
             put(256, true);
             table.clear();
             (next, since) = (257, 0);
@@ -181,6 +181,15 @@ fn several_compressed_files_in_a_row_are_one() {
     std::io::Write::write_all(&mut lz, &notes).unwrap();
     let lz = lz.finish().unwrap();
     assert!(unpacked("a.lz", &[&lz[..], &lz].concat()).unwrap() == twice);
+}
+
+#[test]
+fn what_follows_a_br_file_is_noticed() {
+    let mut br = fs::read(fixtures("tar/notes.txt.br")).unwrap();
+    assert!(unpacked("a.br", &br).is_ok());
+    br.push(b'x');
+    let result = unpacked("a.br", &br);
+    assert!(matches!(result, Err(Error::NotAnArchive)), "{result:?}");
 }
 
 #[test]
