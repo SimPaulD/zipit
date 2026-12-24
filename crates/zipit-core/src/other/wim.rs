@@ -38,7 +38,7 @@ impl Resource {
         let packed = u64_at(bytes, 0)?;
         Ok(Self {
             at: u64_at(bytes, 8)?,
-            packed: packed & (1 << 56) - 1,
+            packed: packed & ((1 << 56) - 1),
             size: u64_at(bytes, 16)?,
             flags: (packed >> 56) as u8,
         })

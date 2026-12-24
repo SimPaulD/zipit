@@ -202,9 +202,15 @@ enum Block {
     /// Before the first one.
     None,
     /// With the codes for the last 3 bits of a distance, if there are any.
-    Codes { main: Codes, lengths: Codes, low: Option<Codes> },
+    Codes(Box<BlockCodes>),
     /// As it is, and whether a byte follows that means nothing.
     Stored { is_odd: bool },
+}
+
+struct BlockCodes {
+    main: Codes,
+    lengths: Codes,
+    low: Option<Codes>,
 }
 
 impl Lzx {
@@ -303,7 +309,7 @@ impl Lzx {
                 read_lengths(bits, others)?;
                 read_lengths(bits, &mut self.lengths)?;
                 let (main, lengths) = (Codes::new(&self.main)?, Codes::new(&self.lengths)?);
-                Block::Codes { main, lengths, low }
+                Block::Codes(Box::new(BlockCodes { main, lengths, low }))
             }
             3 => {
                 // It starts with the next unit, even if this one was used up.
@@ -325,8 +331,8 @@ impl Lzx {
 
     fn read_block(&mut self, bits: &mut Bits, most: usize) -> Result<()> {
         let end = self.out.len() + most;
-        let (main, lengths, low) = match &self.block {
-            Block::Codes { main, lengths, low } => (main, lengths, low),
+        let BlockCodes { main, lengths, low } = match &self.block {
+            Block::Codes(codes) => &**codes,
             Block::None => return Err(Wrong),
             Block::Stored { .. } => {
                 let at = bits.at - bits.count as usize / 8;
@@ -427,5 +433,56 @@ fn restore_jumps(piece: &mut [u8], position: i32, size: i32) {
             }
         }
         at += 5;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block of data as it is, with a byte that means nothing after an odd one.
+    fn stored(is_first: bool, is_wim: bool, content: &[u8]) -> Vec<u8> {
+        let mut bits = String::from(if is_first && !is_wim { "0" } else { "" });
+        bits += "011";
+        bits += &if is_wim {
+            format!("0{:016b}", content.len())
+        } else {
+            format!("{:024b}", content.len())
+        };
+        while bits.len() % 16 != 0 {
+            bits.push('0');
+        }
+        let units = bits.as_bytes().chunks(16);
+        let units =
+            units.map(|unit| u16::from_str_radix(str::from_utf8(unit).unwrap(), 2).unwrap());
+        let mut block: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
+        block.extend([1u32, 1, 1].iter().flat_map(|recent| recent.to_le_bytes()));
+        block.extend(content);
+        block.resize(block.len().next_multiple_of(2), 0xff);
+        block
+    }
+
+    #[test]
+    fn blocks_that_are_stored() {
+        for is_wim in [false, true] {
+            let (a, b, c) = (vec![b'a'; 3], vec![b'b'; FRAME - 3], vec![b'c'; 7]);
+            let first = [stored(true, is_wim, &a), stored(false, is_wim, &b)].concat();
+            let mut lzx = Lzx::new(15, is_wim).unwrap();
+            assert!(lzx.next(&first, FRAME).unwrap() == [a, b].concat(), "{is_wim}");
+            // An odd one before was the last of its piece.
+            assert_eq!(lzx.next(&stored(false, is_wim, &c), 7).unwrap(), c, "{is_wim}");
+        }
+    }
+
+    #[test]
+    fn a_stored_block_can_go_on_in_the_next_piece() {
+        let (a, b) = (vec![b'a'; FRAME + 5], vec![b'b'; 4]);
+        let whole = stored(true, false, &a);
+        let header = whole.len() - a.len() - 1;
+        let (first, second) = whole.split_at(header + FRAME);
+        let second = [second, &stored(false, false, &b)].concat();
+        let mut lzx = Lzx::new(16, false).unwrap();
+        assert!(lzx.next(first, FRAME).unwrap() == a[..FRAME]);
+        assert_eq!(lzx.next(&second, 9).unwrap(), b"aaaaabbbb");
     }
 }
