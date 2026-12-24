@@ -64,6 +64,27 @@ h1 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; 
 .dest .path { direction: rtl; text-align: left; }
 .dest .path bdi { direction: ltr; unicode-bidi: isolate; }
 
+/* Under the name, not under "Save to" */
+.screen > .chosen { margin: 6px 0 0 4.6em; }
+
+/* Options */
+.options { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 14px 16px; margin-top: 18px; }
+.options > .muted { padding-top: 8px; }
+.options > .check { grid-column: 2; }
+.options .modes { grid-template-columns: repeat(4, 1fr); margin: 0; }
+.options .modes button { padding: 8px; text-align: center; }
+.options .modes button[aria-pressed="true"] { font-weight: 600; }
+.options .secret { margin: 0; }
+.options #other-size { margin-top: 8px; }
+.options p { margin-top: 5px; font-size: .8125rem; }
+.options .problem { font-weight: 600; }
+.options p:empty { display: none; }
+.check { display: flex; align-items: center; gap: 12px; }
+.check input { appearance: none; flex: none; display: grid; place-items: center; width: 16px; height: 16px; margin: 0; border-radius: 4px;
+               border: 1.5px solid color-mix(in srgb, var(--muted) 65%, var(--bg)); }
+.check input:checked { border-color: var(--accent); background: var(--accent); }
+.check input:checked::after { content: "✓" / ""; font-size: .75rem; font-weight: 700; line-height: 1; color: var(--on-accent); }
+
 /* The squeeze bar: full width = original size, solid = packed size, tint = read so far */
 .squeeze { position: relative; height: 28px; margin: 24px 0 12px; border-radius: 6px; overflow: hidden; background: var(--surface); border: 1px solid var(--line); forced-color-adjust: none; }
 .squeeze i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--accent); }
@@ -76,6 +97,7 @@ h1 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; 
 .secret { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 18px; }
 .secret input { flex: 1 1 140px; min-width: 0; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--muted) 65%, var(--bg)); border-radius: 6px;
                 background: var(--surface); color: inherit; font: inherit; user-select: text; }
+.secret :disabled { opacity: .5; }
 .secret input:focus-visible { outline-offset: -1px; }
 .secret input::-ms-reveal { display: none; }
 .secret p { flex-basis: 100%; font-weight: 600; }
@@ -132,6 +154,8 @@ dialog h2 { font-size: 1.125rem; font-weight: 600; }
   .screen { padding: 12px 20px 20px; }
   .modes { grid-template-columns: 1fr; }
   .modes button + button { border-left: 0; border-top: 1px solid var(--line); }
+  .options { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .options > .check { grid-column: 1; margin-top: 8px; }
   .themes { right: 8px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

@@ -11,10 +11,11 @@ use std::{fs, io};
 use zipit_core::format::{Entry, EntryKind};
 use zipit_core::names::has_double_folder;
 use zipit_core::{
-    Archive, Error, Existing, ExtractOptions, Mode, PackOptions, Progress, Skipped, extract, pack,
-    test_archive, winfs,
+    Archive, Error, Existing, ExtractOptions, Mode, Originals, PackOptions, Progress, Skipped,
+    extract, pack, test_archive, winfs,
 };
 
+use crate::options::Options;
 use crate::picks::Picks;
 use crate::words::{Message, cant_be_opened, explain, plain};
 
@@ -22,6 +23,7 @@ pub enum Job {
     Pack {
         paths: Vec<PathBuf>,
         mode: Mode,
+        options: Options,
         dest: PathBuf,
         overwrite: bool,
     },
@@ -69,6 +71,8 @@ pub struct Position {
     pub packed: u64,
     pub packed_from: u64,
     pub seconds_left: Option<u64>,
+    /// How much of the finished archive was read back, in percent.
+    pub checked: Option<u64>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -83,6 +87,9 @@ pub struct Summary {
     pub bytes: u64,
     /// The size of the new archive.
     pub packed: Option<u64>,
+    /// How many files it consists of.
+    pub parts: usize,
+    pub originals: Originals,
     /// Files that stayed as they were, because the user chose that.
     pub kept: u64,
     /// The type of the archive has no checksums that would show damage.
@@ -98,11 +105,22 @@ pub struct Summary {
 impl Job {
     fn run(self, progress: &dyn Progress) -> Event {
         match self {
-            Job::Pack { paths, mode, dest, overwrite } => {
-                let options = PackOptions { overwrite, ..PackOptions::new(mode) };
+            Job::Pack { paths, mode, options, dest, overwrite } => {
+                let Options { kind, password, split, recycle } = options;
+                let kind = kind.into();
+                let options = PackOptions {
+                    kind,
+                    password,
+                    split,
+                    recycle,
+                    overwrite,
+                    ..PackOptions::new(mode)
+                };
                 match pack(&paths, &dest, &options, progress) {
                     Ok(report) => Event::Finished(Summary {
-                        not_replaced: (report.path != dest).then_some(dest),
+                        not_replaced: report.kept_old.then_some(dest),
+                        parts: report.parts,
+                        originals: report.originals,
                         path: report.path,
                         files: report.files,
                         bytes: report.raw_bytes,
@@ -300,6 +318,14 @@ impl<S: Fn(Event) + Send> Progress for Report<S> {
         self.shown().moved(done, total);
     }
 
+    fn checking(&self, done: u64, total: u64) {
+        let mut shown = self.shown();
+        let percent = (done as f64 / total.max(1) as f64 * 100.0) as u64;
+        shown.at.checked = Some(percent.min(100).max(shown.at.checked.unwrap_or(0)));
+        (shown.at.done, shown.at.seconds_left) = (shown.at.total, None);
+        shown.send_sometimes();
+    }
+
     fn cancelled(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -314,16 +340,20 @@ impl<S: Fn(Event)> Shown<S> {
         let now = Instant::now();
         let started = *self.started.get_or_insert(now);
         (self.at.done, self.at.total) = (done.max(self.at.done), total);
+        self.at.seconds_left = seconds_left(self.at.done, total, (now - started).as_secs_f64());
+        self.send_sometimes();
+    }
+
+    fn send_sometimes(&mut self) {
+        let now = Instant::now();
         if self.last.is_none_or(|last| now - last >= PAUSE) {
             self.last = Some(now);
-            let seconds = (now - started).as_secs_f64();
-            self.at.seconds_left = seconds_left(self.at.done, total, seconds);
             (self.send)(Event::Progress(self.at));
         }
     }
 
     fn finish(&mut self) {
-        (self.at.done, self.at.seconds_left) = (self.at.total, None);
+        (self.at.done, self.at.seconds_left, self.at.checked) = (self.at.total, None, None);
         (self.send)(Event::Progress(self.at));
     }
 }
@@ -354,7 +384,14 @@ mod tests {
     use zipit_testkit::{compare_trees, hex_noise, noise, sample_tree};
 
     fn pack_job(path: PathBuf, dest: &Path) -> Job {
-        Job::Pack { paths: vec![path], mode: Mode::Fast, dest: dest.into(), overwrite: false }
+        let options = Options::default();
+        Job::Pack {
+            paths: vec![path],
+            mode: Mode::Fast,
+            options,
+            dest: dest.into(),
+            overwrite: false,
+        }
     }
 
     fn extract_job(archive: &Path, dest: &Path, existing: Existing) -> Job {
@@ -522,8 +559,13 @@ mod tests {
         let Event::Conflict { count, examples } = last else { panic!("{last:?}") };
         assert_eq!((count, examples), (1, vec!["a.zipit".to_owned()]));
         assert_eq!(fs::read(&archive).unwrap(), b"old");
-        let overwrite =
-            |paths| Job::Pack { paths, mode: Mode::Fast, dest: archive.clone(), overwrite: true };
+        let overwrite = |paths| Job::Pack {
+            paths,
+            mode: Mode::Fast,
+            options: Options::default(),
+            dest: archive.clone(),
+            overwrite: true,
+        };
         finished(overwrite(vec![src.clone()]));
         assert!(Archive::open(&archive).is_ok());
         // Replacing it would lose one of the files to pack.

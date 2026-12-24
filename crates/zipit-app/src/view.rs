@@ -14,6 +14,7 @@ use zipit_core::words::{count, size};
 use zipit_core::{Archive, Error, Password, Progress};
 
 use crate::looks::origin;
+use crate::options::{Options, Type};
 use crate::picks::{Picked, Picks};
 use crate::words::{Message, explain};
 
@@ -33,6 +34,7 @@ pub struct PackView {
     pub unreadable: u64,
     pub paths: Vec<PathBuf>,
     pub dest: PathBuf,
+    pub options: Options,
 }
 
 pub struct ArchiveView {
@@ -78,7 +80,7 @@ pub fn describe(paths: Vec<PathBuf>, progress: &dyn Progress) -> Result<Screen, 
     match &*paths {
         [] => Ok(Screen::Start),
         [path] if is_archive(path) => open(path, false, progress),
-        _ => to_pack(paths, progress),
+        _ => to_pack(paths, Type::default(), progress),
     }
 }
 
@@ -93,8 +95,12 @@ pub fn open(path: &Path, here: bool, progress: &dyn Progress) -> Result<Screen, 
 }
 
 /// Packs even a single archive.
-pub fn to_pack(paths: Vec<PathBuf>, progress: &dyn Progress) -> Result<Screen, Message> {
-    describe_pack(paths, progress).map(Screen::Pack).map_err(|error| explain(&error))
+pub fn to_pack(
+    paths: Vec<PathBuf>,
+    kind: Type,
+    progress: &dyn Progress,
+) -> Result<Screen, Message> {
+    describe_pack(paths, kind, progress).map(Screen::Pack).map_err(|error| explain(&error))
 }
 
 /// The name of the item, or how many there are.
@@ -138,15 +144,22 @@ impl LockedView {
     }
 }
 
-fn describe_pack(paths: Vec<PathBuf>, progress: &dyn Progress) -> zipit_core::Result<PackView> {
+fn describe_pack(
+    paths: Vec<PathBuf>,
+    kind: Type,
+    progress: &dyn Progress,
+) -> zipit_core::Result<PackView> {
     let list = scan::list(&paths, &[], progress)?;
+    let options = Options { kind, ..Options::default() };
+    let dest = default_archive(&paths).unwrap_or_else(|| unnamed_archive(&paths));
     let is_file = |item: &&ScanItem| matches!(item.kind, ItemKind::File { .. });
     Ok(PackView {
         title: title(&paths),
         files: list.items.iter().filter(is_file).count() as u64,
         bytes: list.total_bytes,
         unreadable: list.skipped.len() as u64,
-        dest: default_archive(&paths).unwrap_or_else(|| unnamed_archive(&paths)),
+        dest: options.rename(Type::default(), &dest, &paths),
+        options,
         paths,
     })
 }

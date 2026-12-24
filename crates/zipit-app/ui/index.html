@@ -54,7 +54,47 @@
     <button data-mode="max" aria-pressed="false"><b>Max</b><span>Smallest, takes longer</span></button>
   </div>
   <div class="dest"><span class="muted">Save to</span><span class="path"><bdi data-text="dest"></bdi></span><button class="link" data-call="change_dest" aria-label="Change where to save">Change</button></div>
-  <div class="foot"><button class="quiet" data-call="home" data-escape>Cancel</button><button class="primary" data-go data-first>Pack</button></div>
+  <p class="muted num chosen" data-text="chosen"></p>
+  <div class="foot"><button class="quiet aside" id="show-options">Options</button><button class="quiet" data-call="home" data-escape>Cancel</button><button class="primary" data-go data-first>Pack</button></div>
+</section>
+
+<section class="screen" id="options" hidden>
+  <h1>Options</h1>
+  <div class="options">
+    <span class="muted" id="type-label">Type</span>
+    <div>
+      <div class="modes" role="group" aria-labelledby="type-label" aria-describedby="about-type">
+        <button data-kind="zipit" aria-pressed="true">.zipit</button>
+        <button data-kind="zip" aria-pressed="false">.zip</button>
+        <button data-kind="sevenZip" aria-pressed="false">.7z</button>
+        <button data-kind="tarGz" aria-pressed="false">.tar.gz</button>
+      </div>
+      <p class="muted" id="about-type"></p>
+    </div>
+    <label class="muted" for="new-password">Password</label>
+    <div>
+      <div class="secret">
+        <input id="new-password" type="password" autocomplete="off" spellcheck="false" aria-describedby="about-password password-problem">
+        <input id="again" type="password" autocomplete="off" spellcheck="false" placeholder="Again" aria-label="Password again" aria-describedby="password-problem">
+        <button class="link" id="show-new" aria-label="Show the password">Show</button>
+      </div>
+      <p class="problem" id="password-problem" role="alert"></p>
+      <p class="muted" id="about-password"></p>
+    </div>
+    <span class="muted" id="split-label">Split</span>
+    <div>
+      <div class="modes" role="group" aria-labelledby="split-label">
+        <button data-split="" aria-pressed="true">No</button>
+        <button data-split="25 MB" aria-pressed="false">25 MB</button>
+        <button data-split="4 GB" aria-pressed="false">4 GB</button>
+        <button data-split="other" aria-pressed="false">Other</button>
+      </div>
+      <div class="secret" id="other-size" hidden><input id="part-size" autocomplete="off" spellcheck="false" placeholder="700 MB" aria-label="Size of each part" aria-describedby="split-problem"></div>
+      <p class="problem" id="split-problem" role="alert"></p>
+    </div>
+    <label class="check"><input type="checkbox" id="recycle">Move the originals to the recycle bin afterwards</label>
+  </div>
+  <div class="foot"><button class="primary" id="done-options" data-escape>Done</button></div>
 </section>
 
 <section class="screen" id="open" hidden>
@@ -77,6 +117,7 @@
   <div class="squeeze" id="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><i class="read" id="read"></i><i id="packed"></i></div>
   <div class="row num"><span id="percent"></span><span class="muted" id="left"></span></div>
   <p class="muted num gap" id="so-far"></p>
+  <p class="muted" data-text="note"></p>
   <div class="foot"><button class="quiet" data-call="back">Cancel</button></div>
 </section>
 

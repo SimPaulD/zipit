@@ -61,6 +61,8 @@ pub struct PackReport {
     pub packed_bytes: u64,
     pub skipped: Vec<Skipped>,
     pub originals: Originals,
+    /// The new archive got another name, because it is too incomplete to replace the old one.
+    pub kept_old: bool,
 }
 
 /// Packs `inputs` into a new archive at `out`.
@@ -160,7 +162,16 @@ fn pack_with(
             move_away(inputs, packed, &parts, progress, &winfs::recycle_bin_room)
         }
     };
-    Ok(PackReport { path, parts: parts.len(), files, raw_bytes, packed_bytes, skipped, originals })
+    Ok(PackReport {
+        path,
+        parts: parts.len(),
+        files,
+        raw_bytes,
+        packed_bytes,
+        skipped,
+        originals,
+        kept_old: keep_old,
+    })
 }
 
 /// The output reports its own problems as I/O errors.

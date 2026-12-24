@@ -47,12 +47,13 @@ function show(message) {
   }
   // It is only kept to be corrected, or if just the destination was changed.
   if (message.is === "open" ? message.fresh : message.is !== "reading") forget();
+  if (["start", "open", "done"].includes(message.is) || (message.is === "pack" && message.fresh)) resetOptions(message.kind);
   fill[message.is]?.(message);
   for (const other of screens) other.hidden = other !== screen;
   if ($("stop").open) $("stop").close();
   menu(false);
   screen.scrollTop = 0;
-  const before = message.is === "open" && !message.fresh && !message.wrong && returnTo;
+  const before = ["open", "pack"].includes(message.is) && !message.fresh && !message.wrong && returnTo;
   const first = before?.offsetParent ? before : all("[data-first]", screen).find((element) => !element.hidden);
   first?.focus({ preventScroll: true });
   if (first === password) password.select();
@@ -60,6 +61,9 @@ function show(message) {
 }
 
 const fill = {
+  options() {
+    for (const button of all("[data-kind]")) button.toggleAttribute("data-first", isPressed(button));
+  },
   start({ ask }) {
     $("ask").hidden = !ask;
   },
@@ -250,6 +254,87 @@ function start(command, args) {
   call(command, { ...args, password: secret ? password.value : null });
 }
 
+// Options for a new archive. They stay as they are until there is another one.
+const secrets = [$("new-password"), $("again")];
+
+const isPressed = (button) => button.ariaPressed === "true";
+const pressedIn = (selector) => all(selector).find(isPressed);
+
+/** Chooses one of several buttons. */
+function press(selector, chosen) {
+  for (const button of all(selector)) button.setAttribute("aria-pressed", button === chosen);
+}
+
+function openOptions() {
+  show({ is: "options", title: "Options" });
+}
+
+function resetOptions(kind = "zipit") {
+  for (const input of secrets) input.value = "";
+  $("part-size").value = "";
+  $("recycle").checked = false;
+  revealNew(false);
+  split($("options").querySelector('[data-split=""]'));
+  problems({ password: "", split: "" });
+  pickType(kind);
+}
+
+async function pickType(kind) {
+  press("[data-kind]", document.querySelector(`[data-kind="${kind}"]`));
+  const about = await call("about_type", { kind });
+  if (!about || pressedIn("[data-kind]").dataset.kind !== kind) return;
+  $("about-type").textContent = about.kind;
+  $("about-password").textContent = about.password;
+  for (const element of [...secrets, $("show-new")]) {
+    element.disabled = !about.canHavePassword;
+    if (element.disabled) element.value = "";
+  }
+  if (!about.canHavePassword) $("password-problem").textContent = "";
+  if (!$("options").hidden) say(`${about.kind} ${about.password}`);
+}
+
+function split(button) {
+  press("[data-split]", button);
+  $("other-size").hidden = button.dataset.split !== "other";
+  $("split-problem").textContent = "";
+}
+
+function revealNew(shown) {
+  for (const input of secrets) input.type = shown ? "text" : "password";
+  // What can be read doesn't have to be typed twice.
+  $("again").hidden = shown;
+  $("again").value = shown ? "" : $("new-password").value;
+  $("show-new").textContent = shown ? "Hide" : "Show";
+  $("show-new").setAttribute("aria-label", `${$("show-new").textContent} the password`);
+}
+
+function problems({ password, split }) {
+  $("password-problem").textContent = password;
+  $("split-problem").textContent = split;
+}
+
+async function useOptions() {
+  const parts = pressedIn("[data-split]").dataset.split;
+  returnTo = $("show-options");
+  const found = await call("use_options", { choices: {
+    kind: pressedIn("[data-kind]").dataset.kind,
+    password: secrets[0].value,
+    again: $("again").hidden ? null : $("again").value,
+    split: parts === "other" ? $("part-size").value : parts || null,
+    recycle: $("recycle").checked,
+  } });
+  if (!found) return;
+  problems(found);
+  if (found.password) $("again").focus();
+  else if (found.split) $("part-size").focus();
+}
+
+for (const input of [...secrets, $("part-size")]) {
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") useOptions();
+  });
+}
+
 const go = () => start("go", { packing: mode });
 
 password.addEventListener("keydown", (event) => {
@@ -320,14 +405,21 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("click", ({ target }) => {
   const button = target.closest("button");
-  const { call: command, answer, mode: picked, pick: newTheme, go: main, show: file } = button?.dataset ?? {};
+  const { call: command, answer, mode: picked, kind, split: parts, pick: newTheme, go: main, show: file } = button?.dataset ?? {};
   if (button === $("settings")) return menu($("themes").hidden);
   if (!target.closest("#themes")) menu(false);
   if (command) call(command);
   else if (main !== undefined) go();
   else if (button === $("test")) start("test");
   else if (answer) call("answer", { choice: answer });
-  else if (button === $("reveal")) reveal(password.type === "password");
+  else if (button === $("show-options")) openOptions();
+  else if (button === $("done-options")) useOptions();
+  else if (button === $("show-new")) revealNew($("new-password").type === "password");
+  else if (kind) pickType(kind);
+  else if (parts !== undefined) {
+    split(button);
+    if (parts === "other") $("part-size").focus();
+  } else if (button === $("reveal")) reveal(password.type === "password");
   else if (button === $("go-on")) $("stop").close();
   else if (button === $("about-zipit")) about();
   else if (button === $("about-close")) $("about").close();
@@ -338,7 +430,7 @@ document.addEventListener("click", ({ target }) => {
   else if (newTheme) pickTheme(newTheme);
   else if (picked) {
     mode = picked;
-    for (const other of all("[data-mode]")) other.setAttribute("aria-pressed", other === button);
+    press("[data-mode]", button);
   }
 });
 

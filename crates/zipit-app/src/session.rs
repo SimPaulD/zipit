@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use zipit_core::names::{another_name, default_folder};
 use zipit_core::safe_path::fold_case;
 use zipit_core::words::{count, saving, size};
-use zipit_core::{Error, Existing, Mode, Password, Progress};
+use zipit_core::{Error, Existing, Mode, Originals, Password, Progress};
 
 use crate::jobs::{Event, Job, Position, Runner, Summary};
 use crate::looks::{Looks, is_harmless, origin};
+use crate::options::{Choices, Options, Problems, Type};
 use crate::several::Several;
 use crate::start::Start;
 use crate::view::{self, ArchiveView, Row, Screen, describe, rows, title, to_pack};
@@ -35,6 +36,11 @@ pub enum ToPage {
         about: String,
         note: String,
         dest: String,
+        kind: Type,
+        /// The options in one line, or nothing.
+        chosen: String,
+        /// Other files than before. Nothing was chosen for them yet.
+        fresh: bool,
     },
     Open {
         title: String,
@@ -53,6 +59,7 @@ pub enum ToPage {
         packing: bool,
         /// This may only take a moment.
         quick: bool,
+        note: String,
     },
     /// Something exists already. The first choice is the safe one.
     Asking {
@@ -251,7 +258,12 @@ impl Session {
         match start {
             Start::Empty => self.home(),
             Start::Open(paths) => self.open(paths),
-            Start::Pack(paths) => self.read(title(&paths), None, |stop| to_pack(paths, stop)),
+            Start::Pack(paths) => {
+                self.read(title(&paths), None, |stop| to_pack(paths, Type::default(), stop))
+            }
+            Start::PackZip(paths) => {
+                self.read(title(&paths), None, |stop| to_pack(paths, Type::Zip, stop));
+            }
             Start::ExtractHere(paths) => self.start_with(paths, Task::Extract, true),
             Start::ExtractToFolder(paths) => self.start_with(paths, Task::Extract, false),
             Start::Test(paths) => self.start_with(paths, Task::Test, false),
@@ -488,6 +500,9 @@ impl Session {
                     n => format!("{} can't be packed", count(n, "item")),
                 },
                 dest: view.dest.display().to_string(),
+                kind: view.options.kind,
+                chosen: view.options.in_words(),
+                fresh,
             },
             Screen::Open(view) => ToPage::Open {
                 title: view.title.clone(),
@@ -553,13 +568,31 @@ impl Session {
         let mut state = self.state();
         match &mut state.view {
             Screen::Start | Screen::Locked(_) => return,
-            Screen::Pack(view) => view.dest = with_extension(path),
+            Screen::Pack(view) => view.dest = view.options.use_name(path),
             Screen::Open(view) => {
                 (view.dest, view.here) = (own_folder(path, &view.title), false);
             }
         }
         if !self.0.runner.busy() {
             self.show(&state);
+        }
+    }
+
+    /// Uses these options for what is going to be packed, unless something is wrong with them.
+    pub fn use_options(&self, choices: Choices) -> Problems {
+        let mut state = self.state();
+        if self.0.runner.busy() {
+            return Problems::default();
+        }
+        let Screen::Pack(view) = &mut state.view else { return Problems::default() };
+        match Options::try_from(choices) {
+            Err(problems) => problems,
+            Ok(options) => {
+                view.dest = options.rename(view.options.kind, &view.dest, &view.paths);
+                view.options = options;
+                self.show(&state);
+                Problems::default()
+            }
         }
     }
 
@@ -607,7 +640,7 @@ impl Session {
         if self.0.runner.busy() || state.reading.is_some() {
             return;
         }
-        let mut quick = false;
+        let (mut quick, mut note) = (false, "");
         let (job, title, packing) = match &mut state.view {
             Screen::Start | Screen::Locked(_) => return,
             Screen::Pack(view) => {
@@ -617,9 +650,13 @@ impl Session {
                 let job = Job::Pack {
                     paths: view.paths.clone(),
                     mode: state.packing.into(),
+                    options: view.options.clone(),
                     dest: view.dest.clone(),
                     overwrite: choice == Some(Choice::Replace),
                 };
+                if view.options.recycle {
+                    note = "If everything is fine, the originals go to the recycle bin.";
+                }
                 (job, format!("Packing {}", view.title), true)
             }
             Screen::Open(view) => {
@@ -668,7 +705,7 @@ impl Session {
                 }
             }
         };
-        self.send(ToPage::Working { title, packing, quick });
+        self.send(ToPage::Working { title, packing, quick, note: note.to_owned() });
         let session = self.clone();
         self.0.runner.start(job, move |event| session.heard(event, packing));
     }
@@ -807,16 +844,6 @@ impl Session {
     }
 }
 
-/// Without it, a double click wouldn't open the archive.
-fn with_extension(path: PathBuf) -> PathBuf {
-    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zipit")) {
-        return path;
-    }
-    let mut name = path.into_os_string();
-    name.push(".zipit");
-    name.into()
-}
-
 /// A new folder in the chosen one, so that the files don't end up between others.
 fn own_folder(chosen: PathBuf, archive: &str) -> PathBuf {
     let own = default_folder(&chosen.join(archive));
@@ -841,6 +868,9 @@ fn progress(at: &Position, packing: bool) -> ToPage {
         read,
         packed: if packing { percent(at.packed, at.total) } else { read },
         left: match at.seconds_left {
+            _ if at.checked.is_some() => {
+                format!("Checking the archive, {}%", at.checked.unwrap_or_default())
+            }
             _ if at.done == at.total => "Finishing".to_owned(),
             Some(seconds) => left(seconds),
             None => String::new(),
@@ -926,6 +956,18 @@ fn done(summary: Summary) -> ToPage {
         let (old, new) = (name(&old), name(&path));
         lines.push(format!("So {old} was not replaced. The new archive is called {new}."));
     }
+    if summary.parts > 1 {
+        let parts = count(summary.parts as u64, "part");
+        lines.push(format!("In {parts}. All of them are needed to open it."));
+    }
+    match summary.originals {
+        Originals::Kept => {}
+        Originals::Moved => lines.push("The originals are in the recycle bin.".to_owned()),
+        Originals::KeptBecause(why) => {
+            let why = plain(&why);
+            lines.push(format!("The originals stay where they are, because {why}."));
+        }
+    }
     if kept > 0 {
         let they = if kept == 1 { "it" } else { "they" };
         lines.push(format!("{} stayed as {they} {}.", count(kept, "file"), was(kept)));
@@ -953,7 +995,7 @@ mod tests {
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
-    use zipit_core::{PackOptions, pack};
+    use zipit_core::{Archive, PackOptions, pack};
     use zipit_testkit::{hex_noise, noise};
 
     use crate::picks::Picked;
@@ -1072,12 +1114,21 @@ mod tests {
         let page = Page::new();
         page.write("My Game/a.txt", &[b'a'; 3000]);
         page.write("My Game/b.txt", &[b'b'; 1000]);
-        let ToPage::Pack { title, about, note, dest } = page.open(&["My Game"]) else { panic!() };
+        let ToPage::Pack { title, about, note, dest, kind, chosen, fresh } =
+            page.open(&["My Game"])
+        else {
+            panic!()
+        };
         assert_eq!((&*title, &*about, &*note), ("My Game", "3.9 KB in 2 files", ""));
+        assert_eq!((kind, &*chosen, fresh), (Type::Zipit, "", true));
         assert_eq!(Path::new(&dest), page.path("My Game.zipit"));
         page.session.go(Packing::Balanced, None);
-        let working =
-            ToPage::Working { title: "Packing My Game".into(), packing: true, quick: false };
+        let working = ToPage::Working {
+            title: "Packing My Game".into(),
+            packing: true,
+            quick: false,
+            note: String::new(),
+        };
         assert_eq!(page.next(), working);
         let ToPage::Done { big, about, percent, lines, left_out } = page.next() else { panic!() };
         let packed = fs::metadata(page.path("My Game.zipit")).unwrap().len();
@@ -1109,8 +1160,12 @@ mod tests {
         assert_eq!(names(page.session.rows("", 0)), ["sub", "a.txt"]);
         assert_eq!(names(page.session.rows("sub", 0)), ["b.txt"]);
         page.session.go(Packing::Balanced, None);
-        let working =
-            ToPage::Working { title: "Extracting x.zipit".into(), packing: false, quick: false };
+        let working = ToPage::Working {
+            title: "Extracting x.zipit".into(),
+            packing: false,
+            quick: false,
+            note: String::new(),
+        };
         assert_eq!(page.next(), working);
         let ToPage::Done { big, about, percent, lines, .. } = page.next() else { panic!() };
         assert_eq!((&*big, &*about, percent), ("2.9 KB", "2 files extracted", None));
@@ -1303,7 +1358,10 @@ mod tests {
             assert_eq!(page.next(), ToPage::Reading { title: name.into() });
             if name != "2.zipit" {
                 let title = format!("Extracting {name}, {} of 3", at + 1);
-                assert_eq!(page.next(), ToPage::Working { title, packing: false, quick: false });
+                assert_eq!(
+                    page.next(),
+                    ToPage::Working { title, packing: false, quick: false, note: String::new() }
+                );
             }
         }
         let ToPage::Done { big, about, lines, left_out, .. } = page.next() else { panic!() };
@@ -1496,6 +1554,7 @@ mod tests {
             packed: 12 << 30,
             packed_from: 22 << 30,
             seconds_left: Some(180),
+            checked: None,
         };
         let shown = progress(&at, true);
         assert_eq!(
@@ -1512,6 +1571,54 @@ mod tests {
         let finishing = Position { done: 5, total: 5, seconds_left: None, ..at };
         let ToPage::Progress { left, .. } = progress(&finishing, false) else { panic!() };
         assert_eq!(left, "Finishing");
+        let checking = Position { checked: Some(45), ..finishing };
+        let ToPage::Progress { left, read, .. } = progress(&checking, true) else { panic!() };
+        assert_eq!((&*left, read), ("Checking the archive, 45%", 100.0));
+    }
+
+    /// Options for one archive never reach the next one.
+    #[test]
+    fn options_belong_to_what_is_packed() {
+        let page = Page::new();
+        page.write("src/a", &noise("options", 5000));
+        page.write("b", b"b");
+        let choices = |again: &str| Choices {
+            kind: Type::SevenZip,
+            password: "correct horse".into(),
+            again: Some(again.into()),
+            split: Some("2 KB".into()),
+            recycle: false,
+        };
+        // Nothing is packed yet.
+        assert_eq!(page.session.use_options(choices("correct horse")), Problems::default());
+        page.open(&["src"]);
+        let problems = page.session.use_options(choices("another one"));
+        assert_eq!(problems.password, "The two passwords are different");
+        assert_eq!(page.session.use_options(choices("correct horse")), Problems::default());
+        let ToPage::Pack { chosen, dest, kind, fresh, .. } = page.next() else { panic!() };
+        assert_eq!(chosen, "With a password, in parts of 2 KB");
+        assert_eq!((Path::new(&dest), kind, fresh), (&*page.path("src.7z"), Type::SevenZip, false));
+        // They stay after a question.
+        page.write("src.7z.001", b"mine");
+        assert!(matches!(page.go(Packing::Fast), ToPage::Asking { .. }));
+        page.session.back();
+        assert!(matches!(page.next(), ToPage::Pack { fresh: false, .. }));
+        page.go(Packing::Fast);
+        page.session.answer(Choice::KeepBoth);
+        let ToPage::Done { lines, .. } = page.after_working() else { panic!() };
+        assert_eq!(
+            lines,
+            [
+                "Checked: every file can be restored exactly.",
+                "In 3 parts. All of them are needed to open it."
+            ]
+        );
+        assert_eq!(page.session.result(), Some(page.path("src (2).7z.001")));
+        assert!(matches!(page.open(&["src (2).7z.001"]), ToPage::Open { lock: Lock::Names, .. }));
+        let ToPage::Pack { chosen, kind, .. } = page.open(&["b"]) else { panic!() };
+        assert_eq!((&*chosen, kind), ("", Type::Zipit));
+        assert!(matches!(page.go(Packing::Fast), ToPage::Done { .. }));
+        assert!(!Archive::open(&page.path("b.zipit")).unwrap().locked());
     }
 
     #[test]
@@ -1713,8 +1820,12 @@ mod tests {
         fs::write(page.path("x.zipit:Zone.Identifier"), mark).unwrap();
         page.open(&["x.zipit"]);
         page.session.view("data/deep/ü.txt".into(), None);
-        let working =
-            ToPage::Working { title: "Opening ü.txt".into(), packing: false, quick: true };
+        let working = ToPage::Working {
+            title: "Opening ü.txt".into(),
+            packing: false,
+            quick: true,
+            note: String::new(),
+        };
         assert_eq!(page.next(), working);
         assert!(matches!(page.next(), ToPage::Open { fresh: false, .. }));
         let shown = page.shown.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1831,7 +1942,10 @@ mod tests {
     fn all_fine(page: &Page, name: &str) -> ToPage {
         page.session.test(None);
         let title = format!("Testing {name}");
-        assert_eq!(page.next(), ToPage::Working { title, packing: false, quick: false });
+        assert_eq!(
+            page.next(),
+            ToPage::Working { title, packing: false, quick: false, note: String::new() }
+        );
         page.next()
     }
 

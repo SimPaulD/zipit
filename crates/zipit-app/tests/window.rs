@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket};
 use zipit_core::format::{Entry, EntryKind, Index, write_header, write_index};
-use zipit_core::{Mode, PackOptions, pack};
+use zipit_core::{Archive, Mode, PackOptions, Password, pack};
 use zipit_testkit::hex_noise;
 
 /// Every window needs several browser processes, so only a few are open at once.
@@ -361,6 +361,152 @@ fn a_folder_is_packed_with_the_mouse() {
     assert!(dir.path().join("MyGame.zipit").is_file());
     app.click("#done .quiet");
     app.screen("start");
+}
+
+/// What the button with this selector is, and whether it is the chosen one.
+fn pressed(app: &App, selector: &str) -> bool {
+    app.string(&format!("document.querySelector({selector:?}).ariaPressed")) == "true"
+}
+
+#[test]
+fn options_are_chosen_with_the_mouse() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &[dir.game().as_ref()]);
+    app.screen("pack");
+    assert_eq!(app.text("#pack [data-text=chosen]"), "");
+    app.click("#show-options");
+    app.screen("options");
+    assert!(pressed(&app, "[data-kind=zipit]") && pressed(&app, "[data-split='']"));
+    app.wait("document.querySelector('#about-type').innerText.startsWith('Smallest')");
+    app.click("[data-kind=zip]");
+    app.wait("document.querySelector('#about-type').innerText.includes('every PC')");
+    assert!(app.text("#about-password").contains("Explorer"), "{}", app.seen());
+    app.click("#new-password");
+    app.type_in("correct horse");
+    app.click("#options .primary");
+    let problem = |text: &str| {
+        app.wait(&format!("document.querySelector('#password-problem').innerText === {text:?}"));
+        assert_eq!(app.eval("document.activeElement.id"), "again");
+        app.screen("options");
+    };
+    problem("Type the password again");
+    app.type_in("correct house");
+    app.press("Enter");
+    problem("The two passwords are different");
+    app.eval("document.activeElement.select()");
+    app.type_in("correct horse");
+    app.click("[data-split=other]");
+    assert_eq!(app.eval("document.activeElement.id"), "part-size");
+    app.press("Enter");
+    app.wait("document.querySelector('#split-problem').innerText !== ''");
+    assert_eq!(app.text("#split-problem"), "Enter a size, such as 700 MB");
+    app.type_in("2 kb");
+    app.press("Enter");
+    app.screen("pack");
+    assert_eq!(app.text("#pack [data-text=chosen]"), "With a password, in parts of 2 KB");
+    assert_eq!(Path::new(&app.text("#pack .path")), dir.path().join("MyGame.zip"));
+    // Nothing is lost by looking again.
+    app.click("#show-options");
+    app.screen("options");
+    assert!(pressed(&app, "[data-kind=zip]"));
+    assert_eq!(app.eval("document.querySelector('#new-password').value"), "correct horse");
+    app.click("[data-split='']");
+    app.click("#options .primary");
+    app.screen("pack");
+    assert_eq!(app.text("#pack [data-text=chosen]"), "With a password");
+    app.click("#pack .primary");
+    app.screen("done");
+    let archive = Archive::open(&dir.path().join("MyGame.zip")).unwrap();
+    assert!(archive.locked());
+    archive.unlock(&Password::new("correct horse".to_owned())).unwrap();
+    // For the next archive, all is forgotten.
+    let left =
+        "[...document.querySelectorAll('#options input')].map((e) => e.value + e.checked).join()";
+    assert_eq!(app.string(left), "false,false,false,onfalse");
+    assert!(pressed(&app, "[data-kind=zipit]"));
+}
+
+#[test]
+fn options_are_chosen_with_the_keyboard() {
+    let dir = Folder::new();
+    let app = App::start(dir.path(), &["--pack-zip".as_ref(), dir.game().as_ref()]);
+    app.screen("pack");
+    assert_eq!(Path::new(&app.text("#pack .path")), dir.path().join("MyGame.zip"));
+    app.eval("document.querySelector('#show-options').focus()");
+    app.press("Enter");
+    app.screen("options");
+    assert_eq!(app.focus(), ".zip");
+    let mut names = vec![app.focus()];
+    let labels = "(({ activeElement: e }) => (e.labels?.[0]?.innerText ?? e.ariaLabel ?? e.innerText).trim())(document)";
+    for _ in 0..11 {
+        app.press("Tab");
+        names.push(app.string(labels));
+    }
+    assert_eq!(
+        names,
+        [
+            ".zip",
+            ".7z",
+            ".tar.gz",
+            "Password",
+            "Password again",
+            "Show the password",
+            "No",
+            "25 MB",
+            "4 GB",
+            "Other",
+            "Move the originals to the recycle bin afterwards",
+            "Done"
+        ]
+    );
+    // Looking at it is as good as typing it twice.
+    app.click("#new-password");
+    app.type_in("pä55");
+    app.click("#show-new");
+    assert_eq!(app.eval("!!document.querySelector('#again').offsetParent"), false);
+    app.press("Escape");
+    app.screen("pack");
+    assert_eq!(app.text("#pack [data-text=chosen]"), "With a password");
+    assert_eq!(app.focus(), "Options");
+    // This type can't have one.
+    app.press("Enter");
+    app.screen("options");
+    app.click("[data-kind=tarGz]");
+    app.wait("document.querySelector('#new-password').disabled");
+    assert_eq!(app.text("#about-password"), "A .tar.gz can't have a password.");
+    assert_eq!(app.eval("document.querySelector('#new-password').value"), "");
+    app.press("Escape");
+    app.screen("pack");
+    assert_eq!(app.text("#pack [data-text=chosen]"), "");
+    assert_eq!(Path::new(&app.text("#pack .path")), dir.path().join("MyGame.tar.gz"));
+    // Going back to the start forgets everything.
+    app.press("Escape");
+    app.screen("start");
+    assert!(pressed(&app, "[data-kind=zipit]"));
+    assert_eq!(app.eval("document.querySelector('#new-password').type"), "password");
+}
+
+#[test]
+fn what_happens_to_the_originals_is_said() {
+    let dir = Folder::new();
+    let game = dir.game();
+    // In use by a program, so Windows can't move it.
+    let hold = File::options().read(true).share_mode(1).open(game.join("readme.txt")).unwrap();
+    let app = App::start(dir.path(), &[game.as_ref()]);
+    app.screen("pack");
+    app.click("#show-options");
+    app.screen("options");
+    app.click("#recycle");
+    app.click("#options .primary");
+    app.screen("pack");
+    assert_eq!(app.text("#pack [data-text=chosen]"), "The originals go to the recycle bin");
+    app.click("#pack .primary");
+    app.screen("done");
+    let working = "document.querySelector('#working [data-text=note]').textContent";
+    assert_eq!(app.string(working), "If everything is fine, the originals go to the recycle bin.");
+    assert!(app.seen().contains("The originals stay where they are, because"), "{}", app.seen());
+    drop(hold);
+    assert!(game.join("readme.txt").exists() && game.join("data/sound.ogg").exists());
 }
 
 #[test]
@@ -1139,6 +1285,17 @@ fn everything_fits_with_very_large_text() {
     );
     app.screen("pack");
     assert_eq!(app.eval(wide), true);
+    app.click("#show-options");
+    app.screen("options");
+    app.click("[data-kind=sevenZip]");
+    app.click("[data-split=other]");
+    app.type_in("1 GB");
+    app.click("#recycle");
+    app.click("#recycle");
+    assert_eq!(app.eval(wide), true);
+    app.click("#options .primary");
+    app.screen("pack");
+    assert_eq!(app.eval(wide), true);
     app.click("[data-mode=fast]");
     app.click("#pack .primary");
     app.screen("done");
@@ -1195,8 +1352,13 @@ fn pictures() {
         ("hidden", "hear({ is: 'open', title: 'MyGame.7z', about: 'Enter its password to see what is inside.', dest: '', action: 'Open', lock: 'names', wrong: false })"),
         ("start", "hear({ is: 'start', ask: false })"),
         ("ask", "hear({ is: 'start', ask: true })"),
-        ("pack", r"hear({ is: 'pack', title: 'MyGame', about: '48.2 GB in 12,418 files', note: '', dest: 'D:\\Archives\\MyGame.zipit' })"),
-        ("working", "hear({ is: 'working', title: 'Packing MyGame', packing: true });
+        ("pack", r"hear({ is: 'pack', title: 'MyGame', about: '48.2 GB in 12,418 files', note: '', chosen: '', dest: 'D:\\Archives\\MyGame.zipit' })"),
+        ("chosen", r"hear({ is: 'pack', title: 'MyGame', about: '48.2 GB in 12,418 files', note: '', dest: 'D:\\Archives\\MyGame.zipit',
+                        chosen: 'With a password, in parts of 4 GB. The originals go to the recycle bin' })"),
+        ("options", "openOptions(); $('new-password').value = $('again').value = 'correct horse'; document.querySelector('[data-split=\"4 GB\"]').click()"),
+        ("options-problem", "$('again').value = 'x'; $('recycle').click(); document.querySelector('[data-split=other]').click(); $('done-options').click()"),
+        ("options-tar", "document.querySelector('[data-kind=tarGz]').click()"),
+        ("working", "hear({ is: 'working', title: 'Packing MyGame', packing: true, note: 'If everything is fine, the originals go to the recycle bin.' });
                      hear({ is: 'progress', read: 58, packed: 38, left: 'About 5 min left', soFar: '28.0 GB packed into 18.5 GB' })"),
         ("done", "hear({ is: 'done', big: '31.8 GB', about: 'was 48.2 GB, now 34% smaller', percent: 66,
                         lines: ['Checked: every file can be restored exactly.'], leftOut: [] })"),
@@ -1212,7 +1374,7 @@ fn pictures() {
         ("failed", r"hear({ is: 'failed', title: 'There isn\'t enough space', detail: '48.2 GB needed, 12.0 GB free.' })"),
         ("settings", "hear({ is: 'start', ask: false }); menu(true)"),
         ("about", "hear({ is: 'start', ask: false }); about()"),
-        ("stop", "$('about').close(); hear({ is: 'working', title: 'Packing MyGame', packing: true }); hear({ is: 'askToStop', title: 'Stop packing?' })"),
+        ("stop", "$('about').close(); hear({ is: 'working', title: 'Packing MyGame', packing: true, note: '' }); hear({ is: 'askToStop', title: 'Stop packing?' })"),
     ];
     for (name, script) in screens {
         app.eval(script);

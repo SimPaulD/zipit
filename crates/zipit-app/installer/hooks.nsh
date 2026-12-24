@@ -91,6 +91,8 @@ Var ZipitOlderApp
 
   !insertmacro ZIPIT_ADD_MENU "${ZIPIT_CLASSES}\*" "zipit.pack" "Pack with zipit" "--pack"
   !insertmacro ZIPIT_ADD_MENU "${ZIPIT_CLASSES}\Directory" "zipit.pack" "Pack with zipit" "--pack"
+  !insertmacro ZIPIT_ADD_MENU "${ZIPIT_CLASSES}\*" "zipit.packzip" "Pack as .zip" "--pack-zip"
+  !insertmacro ZIPIT_ADD_MENU "${ZIPIT_CLASSES}\Directory" "zipit.packzip" "Pack as .zip" "--pack-zip"
   !insertmacro ZIPIT_ADD_MENUS "zipit"
   !insertmacro ZIPIT_EACH_TYPE ZIPIT_ADD_TYPE
 
@@ -109,6 +111,8 @@ Var ZipitOlderApp
 !macro NSIS_HOOK_POSTUNINSTALL
   !insertmacro ZIPIT_REMOVE_MENU "${ZIPIT_CLASSES}\*" "zipit.pack"
   !insertmacro ZIPIT_REMOVE_MENU "${ZIPIT_CLASSES}\Directory" "zipit.pack"
+  !insertmacro ZIPIT_REMOVE_MENU "${ZIPIT_CLASSES}\*" "zipit.packzip"
+  !insertmacro ZIPIT_REMOVE_MENU "${ZIPIT_CLASSES}\Directory" "zipit.packzip"
   !insertmacro ZIPIT_REMOVE_MENUS "zipit"
   !insertmacro ZIPIT_EACH_TYPE ZIPIT_REMOVE_TYPE
   DeleteRegValue HKCU "Software\RegisteredApplications" "zipit"

@@ -11,6 +11,8 @@ pub enum Start {
     /// Show these, like files dropped on the window.
     Open(Vec<PathBuf>),
     Pack(Vec<PathBuf>),
+    /// As a .zip, for people without zipit.
+    PackZip(Vec<PathBuf>),
     /// Extract each archive into the folder it is in.
     ExtractHere(Vec<PathBuf>),
     /// Extract each archive into a folder of its own beside it.
@@ -26,6 +28,7 @@ impl Start {
         match self {
             Start::Empty | Start::Open(_) => None,
             Start::Pack(paths) => Some(("pack", paths)),
+            Start::PackZip(paths) => Some(("pack-zip", paths)),
             Start::ExtractHere(paths) => Some(("extract-here", paths)),
             Start::ExtractToFolder(paths) => Some(("extract-to-folder", paths)),
             Start::Test(paths) => Some(("test", paths)),
@@ -47,6 +50,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Start {
     match option.as_ref().map(|option| option.to_str()) {
         None => some(paths.collect(), Start::Open),
         Some(Some("--pack")) => some(paths.collect(), Start::Pack),
+        Some(Some("--pack-zip")) => some(paths.collect(), Start::PackZip),
         Some(Some("--extract-here")) => some(paths.collect(), Start::ExtractHere),
         Some(Some("--extract-to-folder")) => some(paths.collect(), Start::ExtractToFolder),
         Some(Some("--test")) => some(paths.collect(), Start::Test),
@@ -81,6 +85,7 @@ mod tests {
         assert_eq!(start(&["--extract-here", r"C:\a b\ü.zipit"]), Start::ExtractHere(all.clone()));
         let to_folder = start(&["--extract-to-folder", r"C:\a b\ü.zipit"]);
         assert_eq!(to_folder, Start::ExtractToFolder(all.clone()));
+        assert_eq!(start(&["--pack-zip", r"C:\a b\ü.zipit"]), Start::PackZip(all.clone()));
         assert_eq!(start(&["--test", r"C:\a b\ü.zipit"]), Start::Test(all));
     }
 

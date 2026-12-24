@@ -98,7 +98,7 @@ pub(crate) fn is_tar(start: &[u8]) -> bool {
 }
 
 /// Never saved, never shown in a message, and wiped from memory when dropped.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Password(Zeroizing<String>);
 
 impl Password {

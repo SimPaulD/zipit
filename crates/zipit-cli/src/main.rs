@@ -14,10 +14,10 @@ use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use zipit_core::format::EntryKind;
 use zipit_core::names::{default_archive, default_folder, from_shell, has_double_folder};
 use zipit_core::winfs::read_hidden_line;
-use zipit_core::words::{count, saving, size};
+use zipit_core::words::{count, part_size, saving, size};
 use zipit_core::{
-    Archive, Error, Existing, ExtractOptions, Mode, PackKind, PackOptions, Password, Progress,
-    Skipped, extract, pack, test_archive,
+    Archive, Error, Existing, ExtractOptions, Mode, Originals, PackKind, PackOptions, Password,
+    Progress, Skipped, extract, pack, test_archive,
 };
 
 /// Packs files and folders into small archives, and extracts archives of many types.
@@ -42,6 +42,15 @@ enum Command {
         /// Replace the archive if it exists
         #[arg(long)]
         overwrite: bool,
+        /// Ask for a password, for .zipit, .7z and .zip. In a .zip the names stay visible
+        #[arg(short, long)]
+        password: bool,
+        /// Split the archive into parts of this size, like 700MB or 4GB
+        #[arg(short, long, value_name = "SIZE", value_parser = split_size)]
+        split: Option<u64>,
+        /// Move the originals to the recycle bin if everything went well
+        #[arg(long)]
+        recycle: bool,
     },
     /// Extract an archive into a folder: .zipit, .zip, .7z, .rar, .tar, .tar.gz and more
     Extract {
@@ -80,6 +89,18 @@ enum ModeArg {
 enum Failure {
     Failed(String),
     WrongUsage(String),
+    /// The archive is fine, but not everything was done. The reason was shown.
+    Partly,
+}
+
+impl From<ModeArg> for Mode {
+    fn from(mode: ModeArg) -> Self {
+        match mode {
+            ModeArg::Fast => Mode::Fast,
+            ModeArg::Balanced => Mode::Balanced,
+            ModeArg::Max => Mode::Max,
+        }
+    }
 }
 
 type Outcome = Result<Vec<Skipped>, Failure>;
@@ -96,8 +117,9 @@ fn main() -> ExitCode {
         }
     });
     let outcome = match cli.command {
-        Command::Pack { paths, output, mode, overwrite } => {
-            run_pack(paths, output, mode, overwrite)
+        Command::Pack { paths, output, mode, overwrite, password, split, recycle } => {
+            let opts = PackOptions { overwrite, split, recycle, ..PackOptions::new(mode.into()) };
+            run_pack(paths, output, opts, password)
         }
         Command::Extract { archive, output, only, overwrite, skip_existing } => {
             let existing = match (overwrite, skip_existing) {
@@ -127,14 +149,15 @@ fn main() -> ExitCode {
             eprintln!("{message}");
             ExitCode::from(2)
         }
+        Err(Failure::Partly) => ExitCode::from(3),
     }
 }
 
 fn run_pack(
     paths: Vec<PathBuf>,
     output: Option<PathBuf>,
-    mode: ModeArg,
-    overwrite: bool,
+    mut opts: PackOptions,
+    with_password: bool,
 ) -> Outcome {
     let paths: Vec<_> = paths.into_iter().map(from_shell).collect();
     let out = match output {
@@ -146,21 +169,21 @@ fn run_pack(
         })?,
     };
     let ending = out.extension().map(|ending| ending.to_string_lossy().into_owned());
-    let kind = match (PackKind::from_name(&out), ending) {
+    opts.kind = match (PackKind::from_name(&out), ending) {
         (Some(kind), _) => kind,
         (None, None) => PackKind::Zipit,
         (None, Some(ending)) => {
             return Err(Failure::WrongUsage(Error::CantCreate(ending).to_string()));
         }
     };
-    let mode = match mode {
-        ModeArg::Fast => Mode::Fast,
-        ModeArg::Balanced => Mode::Balanced,
-        ModeArg::Max => Mode::Max,
-    };
+    if with_password {
+        if !opts.kind.can_have_password() {
+            return Err(Failure::WrongUsage(Error::NoPasswordPossible.to_string()));
+        }
+        opts.password = Some(new_password()?);
+    }
     let bar = Bar::new();
-    let report =
-        pack(&paths, &out, &PackOptions { overwrite, kind, ..PackOptions::new(mode) }, &bar);
+    let report = pack(&paths, &out, &opts, &bar);
     bar.0.finish_and_clear();
     let report = report.map_err(|e| match e {
         Error::OutputExists(path) if path.is_dir() => {
@@ -179,10 +202,48 @@ fn run_pack(
         size(report.raw_bytes),
         saving(report.raw_bytes, report.packed_bytes)
     );
-    if report.path != out {
+    if report.parts > 1 {
+        let parts = count(report.parts as u64, "part");
+        println!("In {parts}. All of them are needed to open it.");
+    }
+    if report.kept_old {
         eprintln!("{} was not replaced, because the new archive is incomplete.", name_of(&out));
     }
+    match report.originals {
+        Originals::Kept => {}
+        Originals::Moved => println!("The originals are in the recycle bin."),
+        Originals::KeptBecause(why) => {
+            eprintln!("The originals stay where they are, because {why}.");
+            if report.skipped.is_empty() {
+                return Err(Failure::Partly);
+            }
+        }
+    }
     Ok(report.skipped)
+}
+
+fn split_size(text: &str) -> Result<u64, String> {
+    part_size(text).ok_or_else(|| "enter a size like 700MB or 4GB".to_owned())
+}
+
+/// Asks twice, because nobody could open the archive after a typing mistake.
+fn new_password() -> Result<Password, Failure> {
+    let failed = |e: Error| match e {
+        Error::PasswordNeeded => Failure::Failed("Nothing was typed.".to_owned()),
+        Error::Cancelled => Failure::Failed("Cancelled.".to_owned()),
+        e => Failure::Failed(e.to_string()),
+    };
+    let password = read_password("Password: ").map_err(failed)?;
+    let same = match read_password("Again: ") {
+        Ok(again) => again == password,
+        Err(Error::PasswordNeeded) => false,
+        Err(e) => return Err(failed(e)),
+    };
+    if same {
+        Ok(password)
+    } else {
+        Err(Failure::Failed("The two passwords are different.".to_owned()))
+    }
 }
 
 /// Asks for the password if the names need one, or the content and that is what `for_content` says.
@@ -194,17 +255,19 @@ fn open(path: &Path, for_content: bool) -> Result<Archive, Failure> {
         archive
     };
     let archive = match open(None) {
-        Err(Error::PasswordNeeded) => ask_password().and_then(|password| open(Some(&password))),
-        Ok(archive) if for_content && archive.locked() => {
-            ask_password().and_then(|password| archive.unlock(&password)).map(|()| archive)
+        Err(Error::PasswordNeeded) => {
+            read_password("Password: ").and_then(|password| open(Some(&password)))
         }
+        Ok(archive) if for_content && archive.locked() => read_password("Password: ")
+            .and_then(|password| archive.unlock(&password))
+            .map(|()| archive),
         archive => archive,
     };
     archive.map_err(|e| explain(e, path))
 }
 
-fn ask_password() -> zipit_core::Result<Password> {
-    eprint!("Password: ");
+fn read_password(prompt: &str) -> zipit_core::Result<Password> {
+    eprint!("{prompt}");
     let password = read_hidden_line();
     // Nobody saw the end of the line either.
     eprintln!();
@@ -337,12 +400,13 @@ struct Bar(ProgressBar);
 
 impl Bar {
     fn new() -> Self {
-        let style = ProgressStyle::with_template("{bar:30} {percent:>3}%  {speed}  {eta} left")
-            .unwrap_or_else(|_| ProgressStyle::default_bar())
-            .with_key("speed", |state: &ProgressState, w: &mut dyn std::fmt::Write| {
-                // Only the bar is affected if this fails.
-                let _ = write!(w, "{}/s", size(state.per_sec() as u64));
-            });
+        let style =
+            ProgressStyle::with_template("{msg}{bar:30} {percent:>3}%  {speed}  {eta} left")
+                .unwrap_or_else(|_| ProgressStyle::default_bar())
+                .with_key("speed", |state: &ProgressState, w: &mut dyn std::fmt::Write| {
+                    // Only the bar is affected if this fails.
+                    let _ = write!(w, "{}/s", size(state.per_sec() as u64));
+                });
         let bar = ProgressBar::new(0).with_style(style);
         bar.enable_steady_tick(Duration::from_millis(200));
         Self(bar)
@@ -358,6 +422,16 @@ impl Progress for Bar {
         self.0.set_length(total);
         // The threads may report in a different order than they counted.
         self.0.set_position(done.max(self.0.position()));
+    }
+
+    fn checking(&self, done: u64, total: u64) {
+        // Only the first time.
+        if self.0.message().is_empty() {
+            self.0.set_message("Checking ");
+            self.0.reset();
+        }
+        self.0.set_length(total);
+        self.0.set_position(done);
     }
 
     fn cancelled(&self) -> bool {

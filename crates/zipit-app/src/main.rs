@@ -7,6 +7,7 @@ mod defaults;
 mod gather;
 mod jobs;
 mod looks;
+mod options;
 mod picks;
 mod session;
 mod settings;
@@ -27,10 +28,12 @@ use tauri_plugin_dialog::{DialogExt, FilePath};
 
 use gather::Gathering;
 use looks::Looks;
+use options::{About, Choices, Problems, Type};
 use session::{Choice, Dest, Packing, Session, ToPage};
 use settings::{Settings, Theme};
 use start::Start;
 use view::Row;
+use zipit_core::PackKind;
 
 type Page = Arc<Mutex<Option<Channel<ToPage>>>>;
 
@@ -88,7 +91,13 @@ fn change_dest(app: State<App>, window: WebviewWindow) {
         None => return,
         Some(Dest::Archive(path)) => {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let dialog = dialog.set_file_name(name).add_filter("zipit archive", &["zipit"]);
+            let mut dialog = dialog.set_file_name(name);
+            // Windows would add only the last part of `.tar.gz`.
+            if let Some(ending) = PackKind::from_name(&path).map(PackKind::ending)
+                && !ending.contains('.')
+            {
+                dialog = dialog.add_filter(format!(".{ending} archive"), &[ending]);
+            }
             dialog.set_directory(path.parent().unwrap_or(&path)).blocking_save_file()
         }
         Some(Dest::Folder(path)) => {
@@ -109,6 +118,17 @@ fn rows(app: State<App>, folder: &str, from: usize) -> Vec<Row> {
 #[tauri::command]
 fn go(app: State<App>, packing: Packing, password: Option<String>) {
     app.session.go(packing, password);
+}
+
+#[tauri::command]
+fn about_type(kind: Type) -> About {
+    kind.about()
+}
+
+/// Uses these options for the new archive, or tells what is wrong with them.
+#[tauri::command]
+fn use_options(app: State<App>, choices: Choices) -> Problems {
+    app.session.use_options(choices)
 }
 
 /// Returns what the main button does then.
@@ -328,6 +348,8 @@ fn main() {
             change_dest,
             rows,
             go,
+            about_type,
+            use_options,
             pick,
             view,
             test,

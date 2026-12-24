@@ -316,6 +316,61 @@ fn a_password_is_asked_for_and_never_shown() {
 }
 
 #[test]
+fn archives_are_created_with_a_password_and_in_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = game(dir.path());
+    let typed = "pä55 word\r\npä55 word\r\n";
+    let args = ["pack", "MyGame", "-o", "a.7z", "--password", "--split", "100kb"];
+    let (code, out, err) = zipit_with(dir.path(), &args, typed);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("Password: ") && err.contains("Again: "), "{err}");
+    assert!(!out.contains("pä55") && !err.contains("pä55"), "{out}{err}");
+    assert!(out.starts_with("a.7z.001: ") && out.contains("In 3 parts"), "{out}");
+    assert_eq!(fs::metadata(dir.path().join("a.7z.001")).unwrap().len(), 100 << 10);
+    let (code, _, err) =
+        zipit_with(dir.path(), &["extract", "a.7z.001", "-o", "out"], "pä55 word\n");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(compare_trees(&game, &dir.path().join("out")), Ok(()));
+}
+
+#[test]
+fn a_password_that_was_typed_wrong_locks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    game(dir.path());
+    let args = ["pack", "MyGame", "--password"];
+    for (typed, code, want) in [
+        ("one\ntwo\n", 1, "The two passwords are different."),
+        ("one\n", 1, "The two passwords are different."),
+        ("", 1, "Nothing was typed."),
+        ("\n\n", 1, "Nothing was typed."),
+    ] {
+        let (found, _, err) = zipit_with(dir.path(), &args, typed);
+        assert_eq!((found, err.contains(want)), (code, true), "{typed:?}: {err}");
+    }
+    let args = ["pack", "MyGame", "--password", "-o", "a.tar.gz"];
+    let (code, _, err) = zipit_with(dir.path(), &args, "");
+    assert_eq!(code, 2);
+    // Without asking first.
+    assert!(err.contains("can have a password") && !err.contains("Password: "), "{err}");
+    let (code, _, err) = zipit(dir.path(), &["pack", "MyGame", "--split", "5 apples"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("a size like 700MB or 4GB"), "{err}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn originals_that_stay_are_mentioned() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = game(dir.path());
+    let args = ["pack", "MyGame", "-o", r"MyGame\a.zip", "--recycle"];
+    let (code, _, err) = zipit(dir.path(), &args);
+    assert_eq!(code, 3, "{err}");
+    let want = "The originals stay where they are, because the new archive is in the same folder.";
+    assert!(err.contains(want), "{err}");
+    assert!(game.join("readme.txt").exists());
+}
+
+#[test]
 fn what_an_archive_lacks_is_listed() {
     let dir = tempfile::tempdir().unwrap();
     let whole = fs::read(sample(r"tar\nanazip.tar")).unwrap();
