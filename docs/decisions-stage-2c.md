@@ -11,7 +11,8 @@ What was decided while teaching zipit to create other types, passwords, parts an
 | "Hidden" and "read-only" aren't kept in `.tar` files | The format has no place for them that Windows programs read | Another type keeps them |
 | "4 GB" is one byte less | USB sticks with FAT32 can't hold exactly 4 GB | None |
 | "Replace" for a split archive also covers a whole one with the same name, and the other way round | Otherwise old and new parts would lie side by side | Who kept both on purpose is asked once, not twice |
-| Originals go to the recycle bin only after the archive was read back from the disk. They stay if anything was left out, if the bin is too small, or if they are links | Nothing may be lost | Takes as long as a test |
+| Files that only look like parts, such as `backup.7z.2024`, are never replaced. zipit asks for another name | They may be backups, and the new parts couldn't be opened beside them | One more question |
+| Originals go to the recycle bin only after the archive was read back from the disk. They stay if anything was left out, if one of them is open in another program, if the bin is too small, or if they are links | Nothing may be lost | Takes as long as a test |
 | Options last for one archive only | A password must not reach the next one unnoticed | They must be chosen again |
 | Escape in Options does the same as "Done" | Packing without the password that was just typed would be worse | Someone may expect "cancel" |
 | A name typed under "Change" chooses the type, unless the password would be lost | `photos.zip` shouldn't become `photos.zip.zipit` | None |
@@ -27,7 +28,7 @@ What was decided while teaching zipit to create other types, passwords, parts an
 | Decision | Why | Cost |
 |---|---|---|
 | zipit writes `.zip` files itself, in pieces of 1 MB on all cores | The library compresses a large file on one core only | More code of our own. NanaZip, Windows and Python read the results in the tests |
-| Every new archive is checked before it gets its name | Whatever a library does wrong must be noticed before anybody relies on it | Takes as long as a test. A plain `.tar` has no checksums, so its whole content is compared |
+| Every new archive is checked before it gets its name, for all types also the last file and the very end | Whatever a library does wrong must be noticed before anybody relies on it | Takes as long as a test. A plain `.tar` has no checksums, so its whole content is compared |
 | A `.zipit` password goes through Argon2id with 64 MB, and the data is sealed with XChaCha20-Poly1305 | Guessing passwords becomes slow, and changed data is always noticed | A moment and 64 MB when it is opened |
 | Damage to a locked `.zipit` is told apart from a wrong password before the slow calculation | "That password is wrong" must be true | None |
 | The format accepts at most 1 GB, 16 passes and 16 lanes for a password | An archive made to stop the PC is refused at once | None: zipit never makes one |
@@ -39,7 +40,8 @@ What was decided while teaching zipit to create other types, passwords, parts an
 
 ## Known gaps
 
-- If a self-extracting archive is over 4 GB, "Replace" for `a.exe` also replaces an `a.zipit` that was there for another reason.
+- Making a self-extracting archive needs twice its size on the drive for a moment, because the finished archive is copied behind the program.
+- If Windows stops in the middle of moving the originals, some are in the recycle bin and some aren't. zipit looks for open files first, and says which ones are left.
 - People who hand out self-extracting archives also hand out zipit's program, whose libraries ask for their licence notices to come along. The archive doesn't contain them yet.
 - Self-extracting archives of other programs can't be opened. That is planned for stage 2d.
 - `.tar.xz` is slow for music and pictures.

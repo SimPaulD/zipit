@@ -978,6 +978,17 @@ fn done(summary: Summary) -> ToPage {
             let why = plain(&why);
             lines.push(format!("The originals stay where they are, because {why}."));
         }
+        Originals::PartlyMoved { left, reason } => {
+            let left = match &left[..] {
+                [path] => path.file_name().unwrap_or_default().display().to_string(),
+                _ => count(left.len() as u64, "original"),
+            };
+            let why = plain(&reason);
+            lines.push(format!(
+                "Only a part of the originals is in the recycle bin, because {why}. Not \
+                 completely moved: {left}."
+            ));
+        }
     }
     if kept > 0 {
         let they = if kept == 1 { "it" } else { "they" };

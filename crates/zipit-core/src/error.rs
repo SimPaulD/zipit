@@ -28,6 +28,9 @@ pub enum Error {
     NewerVersion,
     #[error("{} already exists", .0.display())]
     OutputExists(PathBuf),
+    /// It has a number like a part, but no first part before it.
+    #[error("{} looks like a part of this archive, but isn't; choose another name", .0.display())]
+    NoPart(PathBuf),
     #[error("{} is one of the files to pack; choose another name for the archive", .0.display())]
     OutputIsInput(PathBuf),
     #[error("{} existing files would be overwritten", .0.len())]

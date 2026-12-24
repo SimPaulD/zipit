@@ -1,8 +1,8 @@
 //! Moves what was packed to the recycle bin, if nothing in it could be lost by that.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use crate::scan::{ItemKind, Scan, ScanItem, list};
 use crate::{Error, Progress, winfs};
@@ -17,6 +17,8 @@ pub enum Originals {
     Moved,
     /// They should have been moved. The reason fits after "because".
     KeptBecause(String),
+    /// Windows moved only some of them, and stopped. The reason fits after "because".
+    PartlyMoved { left: Vec<PathBuf>, reason: String },
 }
 
 /// Everything that was packed, as it was then.
@@ -46,18 +48,35 @@ impl State {
 }
 
 /// Call this only once the archive is complete and was read back from the disk.
-/// `room` tells how much fits into the recycle bin for a path, if it has one.
+/// `room` tells how much fits into the recycle bin for a path, if it has one, and `recycle`
+/// moves things there.
 pub(crate) fn move_away(
     inputs: &[PathBuf],
     packed: Snapshot,
     archive: &[PathBuf],
     progress: &dyn Progress,
     room: &dyn Fn(&Path) -> Option<u64>,
+    recycle: &dyn Fn(&[PathBuf]) -> io::Result<()>,
 ) -> Originals {
-    let moved = check(inputs, packed, archive, progress, room).and_then(|paths| {
-        winfs::recycle(&paths).map_err(|e| format!("Windows couldn't move them: {e}"))
-    });
-    moved.map_or_else(Originals::KeptBecause, |()| Originals::Moved)
+    let ToMove { paths, everything } = match check(inputs, packed, archive, progress, room) {
+        Ok(to_move) => to_move,
+        Err(reason) => return Originals::KeptBecause(reason),
+    };
+    let Err(e) = recycle(&paths) else { return Originals::Moved };
+    let reason = format!("Windows couldn't move them: {e}");
+    let is_there = |path: &PathBuf| path.symlink_metadata().is_ok();
+    if everything.iter().all(is_there) {
+        return Originals::KeptBecause(reason);
+    }
+    let left = paths.into_iter().filter(is_there).collect();
+    Originals::PartlyMoved { left, reason }
+}
+
+#[derive(Debug)]
+struct ToMove {
+    paths: Vec<PathBuf>,
+    /// Also what is inside.
+    everything: Vec<PathBuf>,
 }
 
 /// What to move, or why that isn't safe.
@@ -67,7 +86,7 @@ fn check(
     archive: &[PathBuf],
     progress: &dyn Progress,
     room: &dyn Fn(&Path) -> Option<u64>,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<ToMove, String> {
     let real = |path: &Path| fs::canonicalize(path).map_err(|e| format!("{}: {e}", shown(path)));
     let archive = archive.iter().map(|path| real(path)).collect::<Result<Vec<_>, _>>()?;
     let mut paths: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -117,7 +136,15 @@ fn check(
     if now.total_bytes > room {
         return Err("they are too large for the recycle bin".to_owned());
     }
-    Ok(to_move)
+    // Windows moves one after the other, and would stop in the middle.
+    let everything: Vec<_> = now.items.into_iter().map(|item| item.source).collect();
+    for path in to_move.iter().chain(&everything) {
+        winfs::can_be_moved(path).map_err(|e| match e.raw_os_error() {
+            Some(winfs::IN_USE) => format!("{} is open in another program", shown(path)),
+            _ => format!("{} can't be moved: {e}", shown(path)),
+        })?;
+    }
+    Ok(ToMove { paths: to_move, everything })
 }
 
 fn shown(path: &Path) -> String {
@@ -140,7 +167,31 @@ mod tests {
         (dir, src, archive)
     }
 
-    fn why(result: Result<Vec<PathBuf>, String>) -> String {
+    /// Whatever goes wrong at the last moment, nobody is told that all is as before.
+    #[test]
+    fn it_says_if_only_some_were_moved() {
+        let run = |recycle: &dyn Fn(&[PathBuf]) -> io::Result<()>| {
+            let (_dir, src, archive) = setup();
+            let inputs = [src.join("one.txt"), src.join("sub")];
+            let packed = Snapshot::of(&scan(&inputs, &[], &()).unwrap());
+            let room = |_: &Path| Some(u64::MAX);
+            let result = move_away(&inputs, packed, &[archive], &(), &room, recycle);
+            (result, src.join("sub"))
+        };
+        let fail = || Err(io::Error::other("no"));
+        let reason = "Windows couldn't move them: no".to_owned();
+        assert_eq!(run(&|_| fail()).0, Originals::KeptBecause(reason.clone()));
+        let (result, sub) = run(&|paths| fs::remove_file(&paths[0]).and_then(|()| fail()));
+        assert_eq!(result, Originals::PartlyMoved { left: vec![sub], reason: reason.clone() });
+        // Also if it is something in a folder.
+        let (result, sub) =
+            run(&|paths| fs::remove_file(paths[1].join("two.txt")).and_then(|()| fail()));
+        let left = vec![sub.with_file_name("one.txt"), sub];
+        assert_eq!(result, Originals::PartlyMoved { left, reason });
+        assert_eq!(run(&|_| Ok(())).0, Originals::Moved);
+    }
+
+    fn why(result: Result<ToMove, String>) -> String {
         result.unwrap_err()
     }
 
@@ -185,7 +236,7 @@ mod tests {
             let packed = Snapshot::of(&scan(&inputs, &[], &()).unwrap());
             check(&inputs, packed, std::slice::from_ref(&archive), &(), room)
         };
-        assert_eq!(result(&|_| Some(8)).unwrap(), inputs);
+        assert_eq!(result(&|_| Some(8)).unwrap().paths, inputs);
         assert_eq!(why(result(&|_| Some(7))), "they are too large for the recycle bin");
         assert_eq!(why(result(&|_| None)), "this drive has no recycle bin");
         let only_one = |path: &Path| path.ends_with("sub").then_some(u64::MAX);
@@ -215,6 +266,6 @@ mod tests {
         let inputs = [src.join("sub/two.txt"), src.clone(), src.clone()];
         let packed = Snapshot::of(&scan(&inputs[..2], &[], &()).unwrap());
         let result = check(&inputs[..2], packed, &[archive], &(), &|_| Some(u64::MAX));
-        assert_eq!(result.unwrap(), [src]);
+        assert_eq!(result.unwrap().paths, [src]);
     }
 }

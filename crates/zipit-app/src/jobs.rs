@@ -140,6 +140,15 @@ impl Job {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         Event::Conflict { count: 1, examples: vec![name.into_owned()] }
                     }
+                    Err(Error::WouldOverwrite(files)) if !overwrite => {
+                        let name = |file: &PathBuf| {
+                            file.file_name().unwrap_or_default().display().to_string()
+                        };
+                        Event::Conflict {
+                            count: files.len() as u64,
+                            examples: files.iter().take(5).map(name).collect(),
+                        }
+                    }
                     Err(error) => error.into(),
                 }
             }

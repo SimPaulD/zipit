@@ -121,6 +121,26 @@ fn if_something_was_left_out_all_stay() {
     assert_eq!(take_from_bin(&src), Vec::<PathBuf>::new());
 }
 
+/// Windows moves one after the other, and stops at the one that is in use.
+#[test]
+fn if_one_of_several_is_in_use_all_stay() {
+    let (_dir, dir) = folder();
+    let files = ["one.txt", "two.txt", "three.txt"].map(|name| dir.join(name));
+    for file in &files {
+        fs::write(file, "text").unwrap();
+    }
+    let hold = File::options().read(true).share_mode(1).open(&files[1]).unwrap();
+    let report = pack_and_recycle(&files, &dir.join("a.zip"));
+    drop(hold);
+    // Out of the real bin again first, if they did move.
+    let moved: Vec<_> = files.iter().flat_map(|file| take_from_bin(file)).collect();
+    moved.iter().for_each(|file| fs::remove_file(file).unwrap());
+    assert_eq!(moved, Vec::<PathBuf>::new());
+    let reason = "two.txt is open in another program";
+    assert_eq!(report.originals, Originals::KeptBecause(reason.into()));
+    assert_eq!(listing(&dir), ["a.zip", "one.txt", "three.txt", "two.txt"]);
+}
+
 #[test]
 fn an_archive_in_the_folder_keeps_it() {
     let (_dir, dir) = folder();

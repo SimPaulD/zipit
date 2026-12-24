@@ -1,5 +1,6 @@
 //! The unfinished archive on the disk, in one file or in parts of a certain size.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
@@ -31,16 +32,39 @@ struct Part {
     path: Unfinished,
 }
 
-/// The files that a new archive replaces.
+/// The files that a new archive replaces: a whole one, and all parts from the first one on.
 pub(crate) fn existing(out: &Path, is_split: bool) -> Vec<PathBuf> {
-    let parts = if is_split { numbered_parts(out) } else { Vec::new() };
-    out.symlink_metadata().is_ok().then(|| out.to_path_buf()).into_iter().chain(parts).collect()
+    let exists = |path: &PathBuf| path.symlink_metadata().is_ok();
+    let parts = (1..).map(|number| part_name(out, number)).take_while(exists);
+    let parts = parts.take(if is_split { usize::MAX } else { 0 });
+    Some(out.to_path_buf()).filter(exists).into_iter().chain(parts).collect()
+}
+
+/// Files with a number at the end that don't follow the first part, like a backup with a
+/// year. They aren't ours to replace, but opening the parts beside them would fail.
+pub(crate) fn no_parts(out: &Path) -> Vec<PathBuf> {
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let parts: HashSet<_> = existing(out, true).iter().map(|path| lower(path)).collect();
+    let mut others = numbered_parts(out);
+    others.retain(|path| !parts.contains(&lower(path)));
+    others
+}
+
+/// Whether there is a file with this name, or anything that looks like a part of it.
+pub(crate) fn is_taken(out: &Path) -> bool {
+    out.symlink_metadata().is_ok() || !numbered_parts(out).is_empty()
+}
+
+/// What a crashed run may have left of this archive.
+pub(crate) fn left(out: &Path) -> Vec<PathBuf> {
+    let name = unfinished(out);
+    [numbered_parts(&name), vec![name]].concat()
 }
 
 pub(crate) const UNFINISHED: &str = ".zipit-part";
 
 /// What an unfinished archive is called.
-pub(crate) fn unfinished(out: &Path) -> PathBuf {
+fn unfinished(out: &Path) -> PathBuf {
     with_end(out, UNFINISHED)
 }
 

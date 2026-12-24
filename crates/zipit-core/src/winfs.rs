@@ -18,9 +18,10 @@ use windows_sys::Win32::Globalization::{
     CP_ACP, CP_OEMCP, MultiByteToWideChar, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_WRITE_ATTRIBUTES,
-    FileBasicInfo, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW,
-    GetVolumePathNameW, MoveFileExW, SetFileInformationByHandle,
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, FileBasicInfo, GetDiskFreeSpaceExW,
+    GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW,
+    SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Console::{ENABLE_ECHO_INPUT, GetConsoleMode, SetConsoleMode};
 use windows_sys::Win32::System::Power::{
@@ -300,6 +301,16 @@ fn current_user_number(key: &str, name: &str) -> Option<u32> {
         )
     };
     (result == 0).then_some(value)
+}
+
+/// What Windows reports if another program doesn't share a file.
+pub const IN_USE: i32 = 32;
+
+/// Fails if a program has it open in a way that prevents moving it.
+pub fn can_be_moved(path: &Path) -> io::Result<()> {
+    const DELETE: u32 = 0x1_0000;
+    const FLAGS: u32 = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    File::options().access_mode(DELETE).custom_flags(FLAGS).open(path).map(drop)
 }
 
 /// Moves files and folders to the recycle bin. Before deleting anything for good, Windows

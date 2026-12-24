@@ -69,6 +69,10 @@ pub fn explain(error: &Error) -> Message {
             ("This archive needs a newer zipit", "It was made by a later version.".to_owned())
         }
         Error::OutputExists(path) => ("This name is already taken", at(path)),
+        Error::NoPart(path) => (
+            "Choose another name",
+            format!("{}\nThis looks like a part of the new archive, but isn't.", at(path)),
+        ),
         Error::OutputIsInput(path) => (
             "Choose another name",
             format!("{}\nThis is one of the files to pack, and would be replaced.", at(path)),
@@ -165,6 +169,7 @@ mod tests {
             (Error::NewerVersion, "This archive needs a newer zipit", ""),
             (Error::OutputExists(path()), "This name is already taken", r"D:\MyGame.zipit"),
             (Error::OutputIsInput(path()), "Choose another name", r"D:\MyGame.zipit"),
+            (Error::NoPart(path()), "Choose another name", r"D:\MyGame.zipit"),
             (Error::WouldOverwrite(vec![path()]), "1 file already exists", r"D:\MyGame.zipit"),
             (
                 Error::NotEnoughSpace { needed: 2048, free: 1024 },

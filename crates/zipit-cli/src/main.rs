@@ -208,6 +208,10 @@ fn run_pack(
         Error::OutputExists(path) => {
             Failure::Failed(format!("{} already exists. --overwrite replaces it.", shown(&path)))
         }
+        Error::WouldOverwrite(files) => {
+            let head = format!("{} already exist", count(files.len() as u64, "file"));
+            Failure::Failed(listed(&head, &files, "--overwrite replaces them."))
+        }
         other => explain(other, &out),
     })?;
     let name_of = |path: &Path| shown(path.file_name().map_or(path, Path::new));
@@ -244,8 +248,26 @@ fn run_pack(
                 return Err(Failure::Partly);
             }
         }
+        Originals::PartlyMoved { left, reason } => {
+            eprintln!("Only a part of the originals is in the recycle bin, because {reason}.");
+            eprintln!("Not completely moved:");
+            left.iter().for_each(|path| eprintln!("  {}", shown(path)));
+            return Err(Failure::Partly);
+        }
     }
     Ok(report.skipped)
+}
+
+fn listed(head: &str, files: &[PathBuf], end: &str) -> String {
+    const SHOWN: usize = 10;
+    let mut message = format!("{head}:\n");
+    for file in files.iter().take(SHOWN) {
+        message += &format!("  {}\n", shown(file));
+    }
+    if files.len() > SHOWN {
+        message += &format!("  ... and {} more\n", files.len() - SHOWN);
+    }
+    message + end
 }
 
 fn split_size(text: &str) -> Result<u64, String> {
@@ -331,17 +353,10 @@ fn run_extract(
     bar.0.finish_and_clear();
     let report = report.map_err(|e| match e {
         Error::WouldOverwrite(files) => {
-            const SHOWN: usize = 10;
-            let mut message = format!("{} already there:\n", count(files.len() as u64, "file"));
-            for file in files.iter().take(SHOWN) {
-                message += &format!("  {}\n", shown(file));
-            }
-            if files.len() > SHOWN {
-                message += &format!("  ... and {} more\n", files.len() - SHOWN);
-            }
-            message +=
+            let head = format!("{} already there", count(files.len() as u64, "file"));
+            let end =
                 "Nothing was extracted. --overwrite replaces them, --skip-existing keeps them.";
-            Failure::Failed(message)
+            Failure::Failed(listed(&head, &files, end))
         }
         Error::OutputExists(path) => {
             Failure::Failed(format!("{} is a file, not a folder", shown(&path)))

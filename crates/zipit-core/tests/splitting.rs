@@ -119,7 +119,7 @@ fn more_than_999_parts() {
 fn existing_parts_are_not_replaced_without_asking() {
     let (dir, src) = setup();
     let out = dir.path().join("a.7z");
-    for existing in ["a.7z", "a.7z.001", "a.7z.005", "A.7Z.1000"] {
+    for existing in ["a.7z", "a.7z.001"] {
         let existing = dir.path().join(existing);
         fs::write(&existing, "old").unwrap();
         let result = pack_split(&src, &out, 100_000);
@@ -136,6 +136,37 @@ fn existing_parts_are_not_replaced_without_asking() {
     pack(std::slice::from_ref(&src), &out, &PackOptions { split: None, ..options(&out, 1) }, &())
         .unwrap();
     assert!(dir.path().join("a.7z.004").exists() && dir.path().join("a.7z.01").exists());
+}
+
+/// Backups may have a year at the end. Nothing without a first part is an old archive, and
+/// beside such files, the new parts couldn't be opened.
+#[test]
+fn numbered_files_that_are_no_parts_are_never_replaced() {
+    let (dir, src) = setup();
+    let out = dir.path().join("a.7z");
+    pack_split(&src, &out, 100_000).unwrap();
+    for other in ["a.7z.2024", "A.7Z.006"] {
+        let other = dir.path().join(other);
+        fs::write(&other, "mine").unwrap();
+        let before = listing(dir.path());
+        for result in [pack_split(&src, &out, 100_000), replace(&src, &out, 100_000)] {
+            assert!(result.is_err());
+            assert_eq!(listing(dir.path()), before);
+            assert_eq!(fs::read(&other).unwrap(), b"mine");
+        }
+        fs::remove_file(other).unwrap();
+    }
+}
+
+/// So that nobody says yes to less than what happens.
+#[test]
+fn the_question_names_all_old_parts() {
+    let (dir, src) = setup();
+    let out = dir.path().join("a.7z");
+    let parts = pack_split(&src, &out, 100_000).unwrap().parts;
+    let all: Vec<_> = (1..=parts).map(|n| dir.path().join(format!("a.7z.{n:03}"))).collect();
+    let result = pack_split(&src, &out, 100_000);
+    assert!(matches!(&result, Err(Error::WouldOverwrite(files)) if *files == all), "{result:?}");
 }
 
 #[test]

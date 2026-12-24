@@ -11,7 +11,7 @@ use crate::other::parts::{Parts, is_part_of_archive};
 use crate::other::unpacked_size;
 use crate::program::read_program;
 use crate::scan::{ItemKind, Scan, ScanItem, scan};
-use crate::write::split::{Finished, Output, UNFINISHED, existing, unfinished};
+use crate::write::split::{Finished, Output, UNFINISHED, existing, is_taken, left, no_parts};
 use crate::write::{self, PackKind, Target, Written};
 use crate::{
     Archive, Error, Kind, Mode, Originals, Password, Progress, Result, Skipped, go_on,
@@ -126,23 +126,40 @@ fn pack_up_to(
     // The archive's own name while it isn't in the program yet, or if it stays outside.
     let archive_name =
         if opts.exe.is_some() { out.with_extension("zipit") } else { out.to_path_buf() };
-    let free = |old: &[PathBuf]| {
-        let in_the_way = old.iter().find(|old| !opts.overwrite || old.is_dir());
-        in_the_way.map_or(Ok(()), |path| Err(Error::OutputExists(path.clone())))
+    let free = |old: &[PathBuf]| match old {
+        _ if let Some(folder) = old.iter().find(|old| old.is_dir()) => {
+            Err(Error::OutputExists(folder.clone()))
+        }
+        [] => Ok(()),
+        _ if opts.overwrite => Ok(()),
+        [path] => Err(Error::OutputExists(path.clone())),
+        _ => Err(Error::WouldOverwrite(old.to_vec())),
     };
     let mut old = existing(out, is_split);
-    if is_split && opts.exe.is_some() {
-        old.extend(existing(&archive_name, true));
+    if is_split {
+        if opts.exe.is_some() {
+            old.extend(existing(&archive_name, true));
+        }
+        if let Some(path) = no_parts(&archive_name).into_iter().next() {
+            return Err(Error::NoPart(path));
+        }
     }
-    free(&old)?;
-    let mut unfinished_files = existing(&unfinished(out), is_split);
+    let may_be_beside = opts.exe.is_some() && !is_split;
+    if !may_be_beside {
+        free(&old)?;
+    }
+    let mut unfinished_files = left(out);
     if opts.exe.is_some() {
-        unfinished_files.extend(existing(&unfinished(&archive_name), is_split));
+        unfinished_files.extend(left(&archive_name));
     }
     let scan = scan(inputs, &[&old[..], &unfinished_files].concat(), progress)?;
     // Almost never smaller than that if it comes close.
-    if opts.exe.is_some() && !is_split && scan.total_bytes >= largest_exe - largest_exe / 64 {
-        free(&existing(&archive_name, false))?;
+    let mut asked = old.clone();
+    if may_be_beside && scan.total_bytes >= largest_exe - largest_exe / 64 {
+        asked.extend(existing(&archive_name, false));
+    }
+    if may_be_beside {
+        free(&asked)?;
     }
     // It would be replaced without being packed. An older archive in one of the folders
     // may be: it is what `overwrite` is for.
@@ -203,14 +220,14 @@ fn pack_up_to(
     // The program finds its archive by the name.
     let archive_of =
         |path: &Path| if is_beside { path.with_extension("zipit") } else { path.to_path_buf() };
-    // Nor may there be parts with that name, even if these files have none.
-    let is_free = |path: &Path| {
-        existing(path, true).is_empty() && existing(&archive_of(path), true).is_empty()
-    };
-    let is_old =
-        !existing(out, is_split).is_empty() || !existing(&archive_of(out), is_split).is_empty();
+    let is_free = |path: &Path| !is_taken(path) && !is_taken(&archive_of(path));
+    let archives = existing(&archive_of(out), is_split);
+    let is_old = !existing(out, is_split).is_empty() || !archives.is_empty();
     let keep_old = written.unreadable && opts.overwrite && is_old;
-    let path = if keep_old { another_name_if(out, is_free) } else { out.to_path_buf() };
+    // The archive was expected to fit into the program, so nobody was asked about these.
+    let is_surprise = is_beside && archives.iter().any(|path| !asked.contains(path));
+    let path =
+        if keep_old || is_surprise { another_name_if(out, is_free) } else { out.to_path_buf() };
     let rename = |finished: Finished, to: &Path| {
         finished.rename_to(to, opts.overwrite).map_err(|e| e.or_gone(folder, out))
     };
@@ -231,7 +248,7 @@ fn pack_up_to(
             Originals::KeptBecause(reason)
         }
         (Some(packed), None) => {
-            move_away(inputs, packed, &files, progress, &winfs::recycle_bin_room)
+            move_away(inputs, packed, &files, progress, &winfs::recycle_bin_room, &winfs::recycle)
         }
     };
     Ok(PackReport {
@@ -303,6 +320,13 @@ fn check(
         return if size == written.raw_bytes { Ok(()) } else { Err(incomplete()) };
     }
     let archive = Archive::open_with(path, opts.password.as_ref(), progress)?;
+    let damaged = |Skipped { path, reason }: &Skipped| {
+        Error::damaged(format!("{} in the new archive: {reason}", path.display()))
+    };
+    // A compressed tar is read completely to open it, and what is damaged is noted here.
+    if let Some(problem) = archive.left_out().first() {
+        return Err(damaged(problem));
+    }
     let files = archive.entries().iter().filter(|entry| entry.file_size().is_some()).count();
     let found = (archive.entries().len() as u64, files as u64, archive.total_size());
     if found != (written.entries, written.files, written.raw_bytes) {
@@ -312,14 +336,9 @@ fn check(
         return if hash_of(path, progress)? == hash { Ok(()) } else { Err(incomplete()) };
     }
     if !matches!(opts.kind, PackKind::Zipit | PackKind::Zip | PackKind::SevenZip) {
-        return Ok(()); // A compressed tar has to be read completely to open it.
+        return Ok(());
     }
-    match test_archive(&archive, progress)?.first() {
-        Some(Skipped { path, reason }) => {
-            Err(Error::damaged(format!("{} in the new archive: {reason}", path.display())))
-        }
-        None => Ok(()),
-    }
+    test_archive(&archive, progress)?.first().map_or(Ok(()), |problem| Err(damaged(problem)))
 }
 
 fn hash_of(path: &Path, progress: &dyn Progress) -> Result<blake3::Hash> {
@@ -404,6 +423,21 @@ mod tests {
         assert_eq!(fs::metadata(&out).unwrap().len(), program);
         assert_eq!(fs::metadata(&archive).unwrap().len(), whole - program);
         assert!(Archive::open(&archive).is_ok());
+        // If that comes as a surprise, nobody was asked about an older archive.
+        fs::remove_file(&out).unwrap();
+        fs::write(&archive, "mine").unwrap();
+        for overwrite in [false, true] {
+            let report = pack(105_000, &PackOptions { overwrite, ..opts.clone() }).unwrap();
+            assert_eq!(report.path, dir.path().join("a (2).exe"));
+            assert_eq!(fs::read(&archive).unwrap(), b"mine");
+            fs::remove_file(report.path).unwrap();
+            fs::remove_file(report.beside.unwrap()).unwrap();
+        }
+        // The question is about both.
+        fs::write(&out, "mine too").unwrap();
+        let result = pack(100_000, &opts);
+        let both = [out.clone(), archive.clone()];
+        assert!(matches!(&result, Err(Error::WouldOverwrite(files)) if *files == both));
         // An older archive with this name is only replaced if the user wants that.
         fs::remove_file(&out).unwrap();
         fs::write(&archive, "mine").unwrap();
@@ -413,6 +447,36 @@ mod tests {
         pack(100_000, &PackOptions { overwrite: true, ..opts }).unwrap();
         assert!(Archive::open(&archive).is_ok() && out.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    /// The last file and the very end: nothing after them would look wrong.
+    #[test]
+    fn no_type_is_finished_with_damage_on_the_disk() {
+        let endings = [
+            "zipit", "zip", "7z", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2",
+            "xz", "zst",
+        ];
+        for (ending, from_end) in endings.iter().flat_map(|e| [(e, 6), (e, 60_000)]) {
+            let dir = tempfile::tempdir().unwrap();
+            let (src, out) = (dir.path().join("src.bin"), dir.path().join(format!("a.{ending}")));
+            // Shrinks a little, so that it is compressed.
+            let mut data = zipit_testkit::noise("damage", 200_000);
+            data.iter_mut().for_each(|byte| *byte &= 0x7f);
+            fs::write(&src, data).unwrap();
+            let kind = PackKind::from_name(&out).unwrap();
+            // A .zipit is only read back for this.
+            let recycle = kind == PackKind::Zipit;
+            let opts = PackOptions { kind, recycle, ..PackOptions::new(Mode::Fast) };
+            let result =
+                pack_with(std::slice::from_ref(&src), &out, &opts, &(), &|scan, file, o, p| {
+                    let written = write::write(scan, file, o, p)?;
+                    file.seek(io::SeekFrom::End(-from_end))?;
+                    file.write_all(b"\xd5\x3b\x91")?;
+                    Ok(written)
+                });
+            assert!(result.is_err(), "{ending}, {from_end} from the end");
+            assert!(src.exists() && !out.exists(), "{ending}");
+        }
     }
 
     /// Whatever a library does wrong must be noticed before anybody relies on the archive.
