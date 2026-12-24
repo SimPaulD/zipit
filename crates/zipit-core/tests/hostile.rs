@@ -395,7 +395,13 @@ const UNCHECKED: &[Sample] = &[
     ("iso/windows-links.iso.xz", ""),
     ("iso/imapi-joliet.iso.xz", ""),
     ("iso/imapi-udf102.iso.xz", ""),
+    ("cab/stored.cab", ""),
+    ("cab/mszip.cab", ""),
+    ("cab/lzx15.cab", ""),
+    ("cab/lzx21.cab", ""),
 ];
+/// The hashes in a `.wim` are only about contents and lists as a whole.
+const WIMS: &[Sample] = &[("wim/nanazip.wim", "")];
 const ZIPS: &[Sample] = &[
     ("zip/explorer.zip", ""),
     ("zip/nanazip-bzip2.zip", ""),
@@ -559,6 +565,13 @@ proptest! {
     #[test]
     fn damaged_files_without_checksums(sample in select(UNCHECKED), changes in changes(false), cut in maybe_cut()) {
         let _ = damaged(sample, changes, cut);
+    }
+
+    #[test]
+    fn damaged_wim_files(sample in select(WIMS), changes in changes(false), cut in maybe_cut()) {
+        for (name, data) in damaged(sample, changes, cut).unwrap_or_default().0 {
+            prop_assert!(good(sample).1.get(&name) == Some(&data), "{name} is wrong");
+        }
     }
 
     /// Nothing protects the names.

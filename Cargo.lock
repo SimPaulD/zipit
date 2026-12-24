@@ -2484,12 +2484,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lzxd"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c17f346186eccb574ba5581acefc514f0c70a642db4f96e245034a0a158a7168"
-
-[[package]]
 name = "markup5ever"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5664,7 +5658,6 @@ dependencies = [
  "hmac",
  "lz4_flex",
  "lzma-rust2 0.27.0",
- "lzxd",
  "md-5",
  "pbkdf2",
  "postcard",

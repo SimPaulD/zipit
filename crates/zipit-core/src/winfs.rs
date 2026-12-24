@@ -56,12 +56,21 @@ pub fn upcase(letter: u16) -> u16 {
 /// Reads text in the encoding this PC used before Unicode, as Explorer does for the names
 /// in old archives.
 pub fn from_oem(text: &[u8]) -> String {
+    decode(text, CP_OEMCP)
+}
+
+/// Like [`from_oem`], with the encoding of programs that had windows.
+pub fn from_ansi(text: &[u8]) -> String {
+    decode(text, CP_ACP)
+}
+
+fn decode(text: &[u8], encoding: u32) -> String {
     let Ok(len) = i32::try_from(text.len()) else { return String::new() };
     // No encoding makes more units than it has bytes.
     let mut wide = vec![0u16; text.len()];
     // SAFETY: both buffers are valid for the lengths given, and don't overlap.
     let written =
-        unsafe { MultiByteToWideChar(CP_OEMCP, 0, text.as_ptr(), len, wide.as_mut_ptr(), len) };
+        unsafe { MultiByteToWideChar(encoding, 0, text.as_ptr(), len, wide.as_mut_ptr(), len) };
     String::from_utf16_lossy(&wide[..usize::try_from(written).unwrap_or(0)])
 }
 

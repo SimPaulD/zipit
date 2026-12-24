@@ -32,7 +32,6 @@ hmac = { version = "0.13", default-features = false }
 indicatif = "0.18"
 lz4_flex = "0.14"
 lzma-rust2 = "0.27"
-lzxd = "0.2"
 md-5 = { version = "0.11", default-features = false }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }

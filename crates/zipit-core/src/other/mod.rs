@@ -4,13 +4,16 @@
 //! Everything is written by the [`Sink`](crate::sink::Sink), like the files of a
 //! `.zipit` archive.
 
+mod cab;
 mod iso;
+mod lzx;
 mod old;
 pub(crate) mod parts;
 mod rar;
 pub(crate) mod seven;
 pub(crate) mod tar;
 mod udf;
+mod wim;
 
 pub(crate) use parts::numbered_parts;
 pub(crate) use tar::unpacked_size;
@@ -57,12 +60,18 @@ pub enum Kind {
     Z,
     /// An image of a CD or DVD.
     Iso,
+    Cab,
+    /// Images of Windows itself.
+    Wim,
 }
 
 impl Kind {
     /// Whether damage is always noticed. In some types a checksum is optional.
     pub fn has_checksums(self) -> bool {
-        !matches!(self, Kind::Tar | Kind::Zst | Kind::Lz4 | Kind::Br | Kind::Z | Kind::Iso)
+        !matches!(
+            self,
+            Kind::Tar | Kind::Zst | Kind::Lz4 | Kind::Br | Kind::Z | Kind::Iso | Kind::Cab
+        )
     }
 
     /// Looks at how the file starts; its name doesn't matter.
@@ -106,6 +115,8 @@ impl Kind {
             [4, 0x22, 0x4d, 0x18, ..] | [2, 0x21, 0x4c, 0x18, ..] => Kind::Lz4,
             [b'L', b'Z', b'I', b'P', ..] => Kind::Lz,
             [0x1f, 0x9d, ..] => Kind::Z,
+            [b'M', b'S', b'C', b'F', 0, 0, 0, 0, ..] => Kind::Cab,
+            [b'M', b'S', b'W', b'I', b'M', 0, 0, 0, ..] => Kind::Wim,
             _ if is_tar(start) => Kind::Tar,
             _ => return None,
         })
@@ -363,6 +374,8 @@ pub(crate) fn open(
         Kind::Lz4 | Kind::Br | Kind::Lz | Kind::Z => tar::open(parts, kind, progress),
         Kind::Rar => rar::open(parts, password, progress),
         Kind::Iso => iso::open(parts, progress),
+        Kind::Cab => cab::open(parts, progress),
+        Kind::Wim => wim::open(parts, progress),
         Kind::Zipit => Err(Error::NotAnArchive),
     }
 }
@@ -792,6 +805,8 @@ mod tests {
             (b"\x02\x21\x4c\x18".to_vec(), Some(Kind::Lz4)), // its first version
             (b"LZIP\x01".to_vec(), Some(Kind::Lz)),
             (b"\x1f\x9d\x90".to_vec(), Some(Kind::Z)),
+            (b"MSCF\0\0\0\0".to_vec(), Some(Kind::Cab)),
+            (b"MSWIM\0\0\0".to_vec(), Some(Kind::Wim)),
             (tar, Some(Kind::Tar)),
             (posix, Some(Kind::Tar)),
             (wrong_sum, None),
