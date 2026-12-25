@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read};
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -20,10 +21,15 @@ use windows_sys::Win32::Globalization::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
-    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW, SetFileInformationByHandle,
+    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW,
+    SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Console::{ENABLE_ECHO_INPUT, GetConsoleMode, SetConsoleMode};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    FILE_SET_SPARSE_BUFFER, FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA,
+};
 use windows_sys::Win32::System::Power::{
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
@@ -222,6 +228,122 @@ pub fn free_space(folder: &Path) -> io::Result<u64> {
     Ok(free)
 }
 
+/// Windows gives back the space of a sparse file in pieces of this size.
+pub const FREE_UNIT: u64 = 64 << 10;
+
+/// From now on, parts of the file that were never written or were freed take no space. It can
+/// only be turned off for a file that has no such parts.
+pub fn make_sparse(file: &File, on: bool) -> io::Result<()> {
+    control(file, FSCTL_SET_SPARSE, &FILE_SET_SPARSE_BUFFER { SetSparse: on.into() })
+}
+
+/// Replaces this part of a sparse file by zeros. Whole units of [`FREE_UNIT`] give their
+/// space back.
+pub fn free_range(file: &File, range: Range<u64>) -> io::Result<()> {
+    if range.is_empty() {
+        return Ok(());
+    }
+    let place = |at| i64::try_from(at).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
+    let range = FILE_ZERO_DATA_INFORMATION {
+        FileOffset: place(range.start)?,
+        BeyondFinalZero: place(range.end)?,
+    };
+    control(file, FSCTL_SET_ZERO_DATA, &range)
+}
+
+fn control<T>(file: &File, code: u32, input: &T) -> io::Result<()> {
+    let mut written = 0;
+    // SAFETY: the handle is open, `input` is what the code calls for, with its size, there is
+    // no output, and `written` is writable.
+    succeeded(unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            code,
+            (&raw const *input).cast(),
+            size_of::<T>() as u32,
+            null_mut(),
+            0,
+            &mut written,
+            null_mut(),
+        )
+    })
+}
+
+/// How much space a file takes on its drive.
+pub fn disk_use(path: &Path) -> io::Result<u64> {
+    let name = wide(path)?;
+    let mut high = 0;
+    // SAFETY: `name` ends with a zero and `high` is writable; both outlive the call.
+    let low = unsafe { GetCompressedFileSizeW(name.as_ptr(), &mut high) };
+    if low == u32::MAX {
+        let error = io::Error::last_os_error();
+        // It may also be the size.
+        if error.raw_os_error() != Some(0) {
+            return Err(error);
+        }
+    }
+    Ok(u64::from(high) << 32 | u64::from(low))
+}
+
+/// The top folder of the drive that holds `path`, with a zero at the end.
+fn drive_of(path: &Path) -> io::Result<Vec<u16>> {
+    let path = plain(std::path::absolute(path)?.as_os_str())?;
+    let mut drive = vec![0u16; path.len() + 1];
+    // SAFETY: the name ends with a zero, and the buffer has the length given.
+    succeeded(unsafe {
+        GetVolumePathNameW(path.as_ptr(), drive.as_mut_ptr(), drive.len() as u32)
+    })?;
+    Ok(drive)
+}
+
+/// Whether both are on one drive, however its letters and folders are set up.
+pub fn same_drive(a: &Path, b: &Path) -> io::Result<bool> {
+    let name = |path| {
+        let drive = drive_of(path)?;
+        let mut name = [0u16; 64];
+        // SAFETY: `drive` ends with a zero, and the buffer has the length given.
+        succeeded(unsafe {
+            GetVolumeNameForVolumeMountPointW(drive.as_ptr(), name.as_mut_ptr(), name.len() as u32)
+        })?;
+        io::Result::Ok(name)
+    };
+    Ok(name(a)? == name(b)?)
+}
+
+/// Whether the drive with this file or folder can free parts of files, and store the note about it.
+pub fn can_free(path: &Path) -> io::Result<bool> {
+    const SPARSE_FILES: u32 = 0x40;
+    const NAMED_STREAMS: u32 = 0x4_0000;
+    let drive = drive_of(path)?;
+    let mut flags = 0;
+    // SAFETY: `drive` ends with a zero and `flags` is writable. The other results are optional.
+    succeeded(unsafe {
+        GetVolumeInformationW(
+            drive.as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    })?;
+    Ok(flags & SPARSE_FILES != 0 && flags & NAMED_STREAMS != 0)
+}
+
+/// How many more names (hard links) this file has.
+pub fn other_names(file: &File) -> io::Result<u32> {
+    Ok(about(file)?.nNumberOfLinks.saturating_sub(1))
+}
+
+fn about(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open as long as `file` is borrowed, and `info` is writable.
+    succeeded(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
+    Ok(info)
+}
+
 /// Tells whether a file is still the same one, with the same content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileId {
@@ -233,9 +355,7 @@ pub struct FileId {
 
 impl FileId {
     pub fn of(file: &File) -> io::Result<Self> {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the handle is open as long as `file` is borrowed, and `info` is writable.
-        succeeded(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
+        let info = about(file)?;
         let join = |high, low| u64::from(high) << 32 | u64::from(low);
         let modified = info.ftLastWriteTime;
         Ok(Self {
@@ -292,13 +412,11 @@ pub fn forget_cached(path: &Path) -> io::Result<()> {
 pub fn recycle_bin_room(path: &Path) -> Option<u64> {
     const FIXED: u32 = 3;
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
-    let path = plain(std::path::absolute(path).ok()?.as_os_str()).ok()?;
-    let mut drive = vec![0u16; path.len() + 1];
+    let drive = drive_of(path).ok()?;
     let mut volume = [0u16; 64];
-    // SAFETY: the names end with a zero, and the buffers have the lengths given.
+    // SAFETY: `drive` ends with a zero, and the buffer has the length given.
     let found = unsafe {
-        GetVolumePathNameW(path.as_ptr(), drive.as_mut_ptr(), drive.len() as u32) != 0
-            && GetDriveTypeW(drive.as_ptr()) == FIXED
+        GetDriveTypeW(drive.as_ptr()) == FIXED
             && GetVolumeNameForVolumeMountPointW(
                 drive.as_ptr(),
                 volume.as_mut_ptr(),
@@ -496,6 +614,8 @@ fn succeeded(result: i32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::FileExt;
+
     use super::*;
 
     /// Shows that the settings are found: this drive has a recycle bin of some size.
@@ -606,5 +726,85 @@ mod tests {
         assert_eq!(fs::read(&b).unwrap(), b"b");
         rename_new(&a, &c).unwrap();
         assert_eq!(fs::read(&c).unwrap(), b"a");
+    }
+
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+
+    fn for_writing(path: &Path) -> File {
+        OpenOptions::new().read(true).write(true).open(path).unwrap()
+    }
+
+    #[test]
+    fn freed_ranges_give_their_space_back() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(can_free(dir.path()).unwrap());
+        let path = dir.path().join("a.bin");
+        let data = zipit_testkit::noise("free", 4 * MIB as usize);
+        fs::write(&path, &data).unwrap();
+        let reader = File::open(&path).unwrap();
+        let file = for_writing(&path);
+        assert_eq!(disk_use(&path).unwrap(), 4 * MIB);
+        make_sparse(&file, true).unwrap();
+        free_range(&file, 0..0).unwrap();
+        assert_eq!(disk_use(&path).unwrap(), 4 * MIB);
+        free_range(&file, 0..3 * MIB).unwrap();
+        assert_eq!(disk_use(&path).unwrap(), MIB);
+        assert_eq!(reader.metadata().unwrap().len(), 4 * MIB);
+        let mut rest = vec![0; MIB as usize];
+        assert_eq!(reader.seek_read(&mut rest, 3 * MIB).unwrap(), rest.len());
+        assert!(rest == data[3 * MIB as usize..]);
+    }
+
+    #[test]
+    fn only_whole_units_are_freed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        fs::write(&path, zipit_testkit::noise("units", MIB as usize)).unwrap();
+        let file = for_writing(&path);
+        make_sparse(&file, true).unwrap();
+        free_range(&file, 10 * KIB..110 * KIB).unwrap();
+        assert_eq!(disk_use(&path).unwrap(), MIB);
+        free_range(&file, 0..200 * KIB).unwrap();
+        assert_eq!(disk_use(&path).unwrap(), MIB - 3 * FREE_UNIT);
+    }
+
+    #[test]
+    fn a_sparse_file_takes_only_what_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let file = File::create(&path).unwrap();
+        make_sparse(&file, true).unwrap();
+        file.set_len(4 << 30).unwrap();
+        file.seek_write(&vec![7; MIB as usize], 3 << 30).unwrap();
+        assert!(disk_use(&path).unwrap() <= MIB + FREE_UNIT);
+
+        const SPARSE: u32 = 0x200;
+        let path = dir.path().join("full.bin");
+        let file = for_writing_new(&path);
+        make_sparse(&file, true).unwrap();
+        let data = zipit_testkit::noise("full", 8 * MIB as usize + 5);
+        file.set_len(data.len() as u64).unwrap();
+        file.seek_write(&data[MIB as usize..], MIB).unwrap();
+        file.seek_write(&data[..MIB as usize], 0).unwrap();
+        assert!(file.metadata().unwrap().file_attributes() & SPARSE != 0);
+        make_sparse(&file, false).unwrap();
+        assert!(file.metadata().unwrap().file_attributes() & SPARSE == 0);
+        assert!(fs::read(&path).unwrap() == data);
+    }
+
+    fn for_writing_new(path: &Path) -> File {
+        OpenOptions::new().read(true).write(true).create_new(true).open(path).unwrap()
+    }
+
+    #[test]
+    fn other_names_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        fs::write(&path, "x").unwrap();
+        assert_eq!(other_names(&File::open(&path).unwrap()).unwrap(), 0);
+        fs::hard_link(&path, dir.path().join("b.bin")).unwrap();
+        assert_eq!(other_names(&File::open(&path).unwrap()).unwrap(), 1);
+        assert!(same_drive(&path, dir.path()).unwrap());
     }
 }

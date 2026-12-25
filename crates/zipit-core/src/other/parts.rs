@@ -1,8 +1,9 @@
 //! A file, or the numbered parts of one, read as a whole.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::windows::fs::FileExt;
+use std::ops::Range;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -10,7 +11,7 @@ use std::time::SystemTime;
 use super::Kind;
 use crate::program::{archive_start, find_other};
 use crate::winfs::FileId;
-use crate::{Error, Result};
+use crate::{Error, Result, winfs};
 
 const BUFFER: usize = 64 << 10;
 
@@ -34,8 +35,8 @@ struct Files {
     skip: u64,
     is_program: bool,
     len: u64,
-    /// The first part.
-    path: PathBuf,
+    /// All parts. The first one stands for the archive.
+    paths: Vec<PathBuf>,
     /// Its name.
     name: String,
     modified: Option<SystemTime>,
@@ -66,13 +67,13 @@ impl Parts {
             }
             next = Some(part(missing));
         }
-        let first = paths.first().cloned().unwrap_or_default();
-        let name = first.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = paths.first().map(PathBuf::as_path).unwrap_or(path);
+        let name = name.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let (mut parts, mut len, mut modified) = (Vec::new(), 0, None);
         let (mut skip, mut behind) = (0, None);
-        for path in paths {
+        for path in &paths {
             let io_error = |source| Error::Io { path: path.clone(), source };
-            let file = File::open(&path).map_err(io_error)?;
+            let file = File::open(path).map_err(io_error)?;
             let meta = file.metadata().map_err(io_error)?;
             modified = modified.or(meta.modified().ok());
             if next.is_none() {
@@ -89,7 +90,7 @@ impl Parts {
             len += meta.len().saturating_sub(skip);
         }
         let is_program = skip > 0 || behind.is_some();
-        let files = Files { parts, skip, is_program, len, path: first, name, modified, next };
+        let files = Files { parts, skip, is_program, len, paths, name, modified, next };
         Ok(Self { behind, ..Self::new(files.into()) })
     }
 
@@ -123,7 +124,29 @@ impl Parts {
 
     /// The file, or the first part.
     pub fn path(&self) -> &Path {
-        &self.files.path
+        self.files.paths.first().map_or(Path::new(""), PathBuf::as_path)
+    }
+
+    /// All parts, in order.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.files.paths
+    }
+
+    /// Opens all parts so that nobody else can change them, and parts of them can be freed.
+    pub fn holder(&self) -> Result<Holder> {
+        const OTHERS_CAN_READ: u32 = 1;
+        let Files { parts, paths, skip, .. } = &*self.files;
+        let mut held = Vec::new();
+        for (path, &(_, start)) in paths.iter().zip(parts) {
+            let io_error = |source| Error::Io { path: path.clone(), source };
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).share_mode(OTHERS_CAN_READ);
+            let file = options.open(path).map_err(io_error)?;
+            let len = file.metadata().map_err(io_error)?.len().saturating_sub(*skip);
+            winfs::make_sparse(&file, true).map_err(io_error)?;
+            held.push((file, start..start + len));
+        }
+        Ok(Holder { parts: held, skip: *skip, len: self.files.len })
     }
 
     /// The archive's name, without the number of a part.
@@ -156,6 +179,31 @@ impl Parts {
     /// What to look for if the archive turns out to go on after the last part.
     pub fn next_part(&self) -> Option<PathBuf> {
         self.files.next.clone()
+    }
+}
+
+/// All parts of an archive, open for freeing.
+pub(crate) struct Holder {
+    /// Each part and where it is in the archive.
+    parts: Vec<(File, Range<u64>)>,
+    skip: u64,
+    len: u64,
+}
+
+impl Holder {
+    /// Gives back the space of these bytes of the archive. They are zeros from then on.
+    pub fn free(&self, range: Range<u64>) -> io::Result<()> {
+        if range.end > self.len {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        for (file, place) in &self.parts {
+            let (start, end) = (range.start.max(place.start), range.end.min(place.end));
+            if start < end {
+                let in_file = |at: u64| at - place.start + self.skip;
+                winfs::free_range(file, in_file(start)..in_file(end))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -373,5 +421,45 @@ mod tests {
         }
         let missing = dir.path().join("missing");
         assert!(matches!(Parts::open(&missing), Err(Error::Io { path, .. }) if path == missing));
+    }
+
+    #[test]
+    fn parts_are_freed_like_one_file() {
+        const KIB: usize = 1 << 10;
+        let dir = tempfile::tempdir().unwrap();
+        let data = zipit_testkit::noise("free parts", 1000 * KIB);
+        let cuts = [0, 300 * KIB, 800 * KIB, 1000 * KIB];
+        for (i, cut) in cuts.windows(2).enumerate() {
+            let name = format!("a.zip.{:03}", i + 1);
+            fs::write(dir.path().join(name), &data[cut[0]..cut[1]]).unwrap();
+        }
+        let mut parts = Parts::open(&dir.path().join("a.zip.002")).unwrap();
+        let names: Vec<_> = (1..=3).map(|n| dir.path().join(format!("a.zip.{n:03}"))).collect();
+        assert_eq!(parts.paths(), names);
+        let holder = parts.holder().unwrap();
+        holder.free(100 * KIB as u64..900 * KIB as u64).unwrap();
+        assert!(read_at(&mut parts, 0, 100 * KIB) == data[..100 * KIB]);
+        assert!(read_at(&mut parts, 900 * KIB as u64, 100 * KIB) == data[900 * KIB..]);
+        assert!(winfs::disk_use(&names[1]).unwrap() <= winfs::FREE_UNIT);
+        assert_eq!(fs::metadata(&names[1]).unwrap().len(), 500 * KIB as u64);
+        // Nothing outside the archive.
+        assert!(holder.free(900 * KIB as u64..1001 * KIB as u64).is_err());
+        assert!(read_at(&mut parts, 900 * KIB as u64, 100 * KIB) == data[900 * KIB..]);
+    }
+
+    #[test]
+    fn nobody_else_can_write_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zip");
+        fs::write(&path, "0123456789").unwrap();
+        let mut parts = Parts::open(&path).unwrap();
+        let writable = || fs::OpenOptions::new().write(true).open(&path);
+        let holder = parts.holder().unwrap();
+        assert!(writable().is_err());
+        assert!(fs::remove_file(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"0123456789");
+        assert_eq!(read_at(&mut parts, 3, 2), b"34");
+        drop(holder);
+        writable().unwrap();
     }
 }
