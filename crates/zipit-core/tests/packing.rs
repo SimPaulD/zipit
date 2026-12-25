@@ -164,9 +164,12 @@ fn cancelling_leaves_nothing_behind() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     tiny_tree(&src);
-    fs::write(src.join("big"), noise("big", 30_000_000)).unwrap();
+    // One thread is at most two blocks ahead of the disk, and these are more. Otherwise all
+    // could be done before the first one is written.
+    fs::write(src.join("big"), noise("big", 130_000_000)).unwrap();
     let out = dir.path().join("a.zipit");
-    let result = pack(&[src], &out, &PackOptions::new(Mode::Fast), &CancelSoon::default());
+    let opts = PackOptions { threads: 1, ..PackOptions::new(Mode::Fast) };
+    let result = pack(&[src], &out, &opts, &CancelSoon::default());
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
     assert_eq!(listing(dir.path()), ["src"]);
 }

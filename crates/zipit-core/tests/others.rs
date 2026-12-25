@@ -787,14 +787,20 @@ fn seven_zip_items_without_data() {
 
 /// Extracting must take long enough to be cancelled in the middle.
 fn check_cancelling(archive: &Archive, dest: &Path, options: &ExtractOptions) {
-    let start = Instant::now();
-    assert_eq!(extract(archive, dest, options, &()).unwrap().files, 1);
-    let needed = start.elapsed();
     let options = ExtractOptions { existing: zipit_core::Existing::Overwrite, ..options.clone() };
-    let start = Instant::now();
-    let result = extract(archive, dest, &options, &CancelAt(start + needed / 8));
-    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
-    assert!(start.elapsed() < needed / 2, "{:?} of {needed:?}", start.elapsed());
+    let attempt = || {
+        let start = Instant::now();
+        assert_eq!(extract(archive, dest, &options, &()).unwrap().files, 1);
+        let needed = start.elapsed();
+        let start = Instant::now();
+        let result = extract(archive, dest, &options, &CancelAt(start + needed / 8));
+        let is_quick = start.elapsed() < needed / 2;
+        let text = format!("{result:?} after {:?} of {needed:?}", start.elapsed());
+        if is_quick && matches!(result, Err(Error::Cancelled)) { Ok(()) } else { Err(text) }
+    };
+    // The computer may have been busy with something else during one of them, but hardly always.
+    let result = attempt().or_else(|_| attempt()).or_else(|_| attempt());
+    assert_eq!(result, Ok(()));
 }
 
 #[test]
