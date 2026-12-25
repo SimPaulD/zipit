@@ -225,6 +225,11 @@ pub(crate) trait Reader: Any + Send + Sync {
     /// Whether this password opens the locked files. If not, that's [`Error::WrongPassword`].
     fn check(&self, password: &Password) -> Result<()>;
 
+    /// Like `check`, if the data of only these files is still there.
+    fn check_rest(&self, password: &Password, _files: &[usize]) -> Result<()> {
+        self.check(password)
+    }
+
     /// Hands the data of the wanted files to [`Run::deliver`].
     ///
     /// [`Error::Damaged`] means that the files not delivered yet can't be read.

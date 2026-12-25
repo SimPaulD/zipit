@@ -1,7 +1,7 @@
 //! `.7z`. Its files are in blocks, and most archives have a single large one, which can
 //! only be read from its start.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek};
 
 use sevenz_rust2::{Archive, Block, BlockDecoder, EncoderMethod, Error as SevenError};
@@ -149,20 +149,23 @@ impl Reader for SevenReader {
         if self.header_password.as_ref().is_some_and(|known| known.as_str() == password.as_str()) {
             return Ok(());
         }
-        let blocks = &self.archive.stream_map.block_first_file_index;
-        let blocks = blocks.iter().enumerate().filter_map(|(block, &file)| {
-            let is_locked = self.archive.is_file_encrypted(file);
-            is_locked.then_some((self.archive.files.get(file)?.size, block))
-        });
-        let mut blocks: Vec<_> = blocks.collect();
-        blocks.sort_unstable();
-        // Another one may tell if the first is damaged.
-        for (_, block) in blocks.into_iter().take(3) {
-            if self.opens(block, password)? {
-                return Ok(());
-            }
+        self.check_with(password, &|_| true)
+    }
+
+    fn check_rest(&self, password: &Password, files: &[usize]) -> Result<()> {
+        if self.header_password.is_some() {
+            return self.check(password);
         }
-        Err(Error::WrongPassword)
+        let files: HashSet<_> = files.iter().collect();
+        let entries = self.entries.iter().enumerate();
+        let left = entries.filter(|(_, entry)| entry.is_some_and(|entry| files.contains(&entry)));
+        let block_of = |(file, _)| *self.archive.stream_map.file_block_index.get(file)?;
+        let blocks: HashSet<usize> = left.filter_map(block_of).collect();
+        // Without any, there is nothing it could be wrong for.
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        self.check_with(password, &|block| blocks.contains(&block))
     }
 
     /// Block by block, because a block can only be read from its start.
@@ -304,6 +307,25 @@ impl SevenReader {
             Some(e) => Err(e),
             None => result.map(drop).map_err(real_problem),
         }
+    }
+
+    /// Tries the password on some of these blocks.
+    fn check_with(&self, password: &Password, is_there: &dyn Fn(usize) -> bool) -> Result<()> {
+        let blocks = &self.archive.stream_map.block_first_file_index;
+        let blocks = blocks.iter().enumerate().filter(|&(block, _)| is_there(block));
+        let blocks = blocks.filter_map(|(block, &file)| {
+            let is_locked = self.archive.is_file_encrypted(file);
+            is_locked.then_some((self.archive.files.get(file)?.size, block))
+        });
+        let mut blocks: Vec<_> = blocks.collect();
+        blocks.sort_unstable();
+        // Another one may tell if the first is damaged.
+        for (_, block) in blocks.into_iter().take(3) {
+            if self.opens(block, password)? {
+                return Ok(());
+            }
+        }
+        Err(Error::WrongPassword)
     }
 
     /// Whether the first file of a block can be read with this password.

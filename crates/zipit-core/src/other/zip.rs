@@ -1,5 +1,6 @@
 //! `.zip`, with everything the many programs that make them have come up with.
 
+use std::collections::HashSet;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -284,13 +285,22 @@ fn encodings(password: &Password) -> Vec<Vec<u8>> {
 
 impl Reader for ZipReader {
     fn check(&self, password: &Password) -> Result<()> {
-        for (number, password) in encodings(password).iter().enumerate() {
-            if self.opens_any(password)? {
-                self.encoding.store(number, Ordering::Relaxed);
-                return Ok(());
-            }
-        }
-        Err(Error::WrongPassword)
+        self.check_with(password, &self.locked)
+    }
+
+    fn check_rest(&self, password: &Password, files: &[usize]) -> Result<()> {
+        let files: HashSet<_> = files.iter().collect();
+        let left = self.files.iter().filter(|place| files.contains(&place.entry));
+        let locked = left.filter_map(|place| {
+            let file = self.archive.by_index_data(place.number).ok()?;
+            let sort = (file.size() == 0, file.compressed_size(), place.number);
+            file.encrypted().then_some(sort)
+        });
+        let mut locked: Vec<_> = locked.collect();
+        locked.sort_unstable();
+        let locked: Vec<_> = locked.into_iter().map(|(.., number)| number).take(50).collect();
+        // Without any, there is nothing it could be wrong for.
+        if locked.is_empty() { Ok(()) } else { self.check_with(password, &locked) }
     }
 
     /// Everything between a file's start and the next one belongs to it. The type is known by
@@ -415,11 +425,22 @@ impl ZipReader {
             && u64::from(size) > file.size()
     }
 
+    /// Finds out how the password was turned into bytes, by some locked files.
+    fn check_with(&self, password: &Password, locked: &[usize]) -> Result<()> {
+        for (number, password) in encodings(password).iter().enumerate() {
+            if self.opens_any(password, locked)? {
+                self.encoding.store(number, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        Err(Error::WrongPassword)
+    }
+
     /// Whether some file can be read with this password. They may have different ones.
-    fn opens_any(&self, password: &[u8]) -> Result<bool> {
+    fn opens_any(&self, password: &[u8], locked: &[usize]) -> Result<bool> {
         let mut archive = self.archive.clone();
         let mut left = 16 << 20;
-        for &number in &self.locked {
+        for &number in locked {
             let is_aes =
                 archive.by_index_data(number).is_ok_and(|file| file.version_needed() == 51);
             let mut file = match open_file(&mut archive, number, Some(password)) {

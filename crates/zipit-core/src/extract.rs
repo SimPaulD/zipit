@@ -224,7 +224,16 @@ impl Archive {
         if let Content::Other(reader) = &self.content
             && self.has_lock
         {
-            guarded(|| reader.check(password)).map_err(|e| e.at(&self.path))?;
+            let check = || match self.rest.as_deref() {
+                Some((_, note)) => {
+                    let steps = self.steps()?.unwrap_or_default().list;
+                    let steps = steps.into_iter().skip(note.step as usize);
+                    let files: Vec<_> = steps.flat_map(|step| step.files).collect();
+                    reader.check_rest(password, &files)
+                }
+                None => reader.check(password),
+            };
+            guarded(check).map_err(|e| e.at(&self.path))?;
             let mut known = self.password.write().unwrap_or_else(PoisonError::into_inner);
             *known = Some(password.clone());
         }

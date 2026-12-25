@@ -187,6 +187,7 @@ struct Case {
     key: Option<&'static str>,
     /// What a normal extraction gives.
     expected: PathBuf,
+    round: u64,
 }
 
 impl Case {
@@ -219,7 +220,29 @@ impl Case {
         let expected = dir.path().join("expected");
         let opened = open(&archive, key);
         extract(&opened, &expected, &ExtractOptions::default(), &()).unwrap();
-        Self { dir, archive, key, expected }
+        Self { dir, archive, key, expected, round: 4 * MIB }
+    }
+
+    /// With `7z`, which makes several blocks if it is told to.
+    fn with_7z(name: &str, key: Option<&'static str>, args: &[&str]) -> Self {
+        let mut case = Self::new("first.zipit", None, None, SMALL);
+        let archive = case.dir.path().join(name);
+        let key_arg = key.map(|key| format!("-p{key}"));
+        let args = ["a", "-mx=1"].iter().chain(args).copied().chain(key_arg.as_deref());
+        let args: Vec<_> = args.collect();
+        let (ok, text) = run("7z", &args, &[&archive, &case.dir.path().join("tree\\*")]);
+        assert!(ok, "{text}");
+        fs::write(mark_of(&archive), MARK).unwrap();
+        clear_readonly(&case.expected);
+        fs::remove_dir_all(&case.expected).unwrap();
+        extract(&open(&archive, key), &case.expected, &ExtractOptions::default(), &()).unwrap();
+        (case.archive, case.key) = (archive, key);
+        case.small_rounds()
+    }
+
+    fn small_rounds(mut self) -> Self {
+        self.round = MIB;
+        self
     }
 
     /// A folder with a copy of the archive.
@@ -261,7 +284,7 @@ impl Copy<'_> {
     }
 
     fn drain(&self, settings: &Settings) -> Result<Drained> {
-        self.drain_and(settings, &())
+        self.drain_and(&Settings { round: self.case.round, ..*settings }, &())
     }
 
     fn drain_and(&self, settings: &Settings, progress: &dyn Progress) -> Result<Drained> {
@@ -350,25 +373,167 @@ fn space_comes_back(case: &Case) {
     copy.is_done();
 }
 
+/// Not too much for a moment.
+const SMALL: usize = 3 * MIB as usize;
+
+#[test]
+fn a_zip_goes_on_after_every_stop() {
+    goes_on_after_every_stop(&Case::new("a.zip", None, None, SMALL).small_rounds());
+}
+
+#[test]
+fn a_7z_goes_on_after_every_stop() {
+    goes_on_after_every_stop(&Case::with_7z("a.7z", None, &["-ms=700k"]));
+}
+
+#[test]
+fn parts_go_on_after_every_stop() {
+    goes_on_after_every_stop(&Case::new("a.zipit", None, Some(6 * MIB), 14 * MIB as usize));
+    let zip = Case::new("a.zip", None, Some(2 * MIB), SMALL);
+    assert!(zip.parts().len() >= 3);
+    goes_on_after_every_stop(&zip.small_rounds());
+}
+
+#[test]
+fn a_tar_goes_on_after_every_stop() {
+    let mut tar = Tar::default();
+    for n in 0..6 {
+        let long = format!("{}x/{n}", "a long name, ".repeat(12));
+        for (name, kind) in [(long.rsplit_once('/').unwrap().0, b'5'), (&long, b'0')] {
+            tar.add("././@LongLink", b'L', "", format!("{name}\0").as_bytes());
+            let data = if kind == b'0' { noise(name, 700_000) } else { Vec::new() };
+            tar.add("cut", kind, "", &data);
+        }
+        tar.file(&format!("{n}.bin"), &noise(&format!("{n}"), 400_000));
+        tar.add(&format!("same as {n}.bin"), b'1', &format!("{n}.bin"), b"");
+    }
+    tar.file("empty", b"").add("folder/", b'5', "", b"");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("links.tar");
+    fs::write(&path, tar.end()).unwrap();
+    goes_on_after_every_stop(&Case::of(dir, path, None).small_rounds());
+}
+
+#[test]
+fn passwords_still_work_for_the_rest() {
+    const KEY: Option<&str> = Some("a long secret");
+    let cases = [
+        Case::new("a.zipit", KEY, None, 14 * MIB as usize),
+        Case::new("a.zip", KEY, None, SMALL).small_rounds(),
+        Case::with_7z("old.zip", KEY, &["-mem=ZipCrypto"]),
+        Case::with_7z("a.7z", KEY, &["-ms=700k"]),
+        Case::with_7z("hidden.7z", KEY, &["-ms=700k", "-mhe=on"]),
+    ];
+    for case in cases {
+        // Only one step is left, so whichever files a type tries first are gone.
+        let rounds = AtomicU64::new(0);
+        let count = |_| _ = rounds.fetch_add(1, Ordering::SeqCst);
+        let copy = case.copy();
+        copy.drain(&Settings { after_round: Some(&count), ..settings() }).unwrap();
+        copy.is_done();
+        let last = rounds.into_inner() as usize - 1;
+        let copy = case.copy();
+        copy.drain(&stop_at(last - 1, After::Free)).unwrap_err();
+
+        let name = copy.archive.display();
+        let wrong = Archive::open_with(&copy.archive, Some(&password("wrong")), &());
+        assert!(matches!(wrong, Err(Error::WrongPassword)), "{name}: {wrong:?}");
+        for stream in [1, 2] {
+            let note = fs::read(format!("{name}:zipit.rest{stream}")).unwrap();
+            let wide: Vec<u8> = "long secret".bytes().flat_map(|byte| [byte, 0]).collect();
+            assert!(!note.windows(11).any(|part| part == b"long secret"));
+            assert!(!note.windows(22).any(|part| part == wide));
+        }
+        copy.drain(&settings()).unwrap();
+        copy.is_done();
+
+        // Nothing is left that a password could be tried on.
+        let copy = case.copy();
+        copy.drain(&stop_at(last, After::Free)).unwrap_err();
+        copy.drain(&settings()).unwrap();
+        copy.is_done();
+    }
+}
+
+#[test]
+fn many_small_files_give_their_space_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    (0..5000).into_par_iter().for_each(|n| {
+        fs::write(tree.join(format!("{n}")), noise(&format!("{n}"), 3 << 10)).unwrap();
+    });
+    let path = dir.path().join("a.zip");
+    let opts = PackOptions { kind: PackKind::Zip, ..options() };
+    pack(std::slice::from_ref(&tree), &path, &opts, &()).unwrap();
+    let len = fs::metadata(&path).unwrap().len();
+    let dest = dir.path().join("new");
+    let settings = Settings { round: MIB / 2, ..stop_at(14, After::Free) };
+    drain_with(&open(&path, None), &dest, false, &(), &settings).unwrap_err();
+    let archive = open(&path, None);
+    let rest = archive.rest().unwrap();
+    assert!(rest.done > rest.total * 47 / 100 && rest.done < rest.total * 53 / 100);
+    let now = winfs::disk_use(&path).unwrap();
+    assert!(now <= len * 6 / 10, "{now} of {len}");
+    zipit_core::drain(&archive, &dest, false, &()).unwrap();
+    assert_eq!(compare_trees(&tree, &dest), Ok(()));
+}
+
+#[test]
+fn overlapping_files_are_not_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.zip");
+    let script = "import io, os, sys, zipfile
+inner = io.BytesIO()
+z = zipfile.ZipFile(inner, 'w')
+z.writestr('b', os.urandom(300000))
+z.close()
+z = zipfile.ZipFile(sys.argv[1], 'w')
+z.writestr('a', os.urandom(300000) + inner.getvalue() + os.urandom(300000))
+z.writestr('c', os.urandom(300000))
+b = zipfile.ZipFile(inner).infolist()[0]
+b.header_offset += 30 + 1 + 300000
+z.filelist.append(b)
+z.close()";
+    let (ok, text) = run("python", &["-I", "-c", script], &[&path]);
+    assert!(ok, "{text}");
+    let expected = dir.path().join("expected");
+    let archive = open(&path, None);
+    let report = extract(&archive, &expected, &ExtractOptions::default(), &()).unwrap();
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    for stop in 0..3 {
+        let copy = dir.path().join("copy.zip");
+        fs::copy(&path, &copy).unwrap();
+        let dest = dir.path().join("new");
+        let settings = Settings { round: 1, ..stop_at(stop, After::Free) };
+        drain_with(&open(&copy, None), &dest, false, &(), &settings).unwrap_err();
+        zipit_core::drain(&open(&copy, None), &dest, false, &()).unwrap();
+        for name in ["a", "b", "c"] {
+            let same = fs::read(dest.join(name)).unwrap() == fs::read(expected.join(name)).unwrap();
+            assert!(same, "{name} after {stop}");
+        }
+        fs::remove_dir_all(dest).unwrap();
+    }
+}
+
 const PLACES: [After; 4] = [After::Files, After::Flush, After::Note, After::Free];
 
 /// Stops at every place, and at two places in a row.
 fn goes_on_after_every_stop(case: &Case) {
-    let steps = steps_of(&open(&case.archive, case.key)).unwrap().unwrap().len();
-    assert!(steps >= 4);
-    let mut stops: Vec<_> = (0..steps).flat_map(|n| PLACES.map(|place| (n, place))).collect();
+    let rounds = AtomicU64::new(0);
+    let count = |_| _ = rounds.fetch_add(1, Ordering::SeqCst);
+    let copy = case.copy();
+    copy.drain(&Settings { after_round: Some(&count), ..settings() }).unwrap();
+    copy.is_done();
+    let rounds = rounds.into_inner() as usize;
+    assert!(rounds >= 4);
+    let mut stops: Vec<_> = (0..rounds).flat_map(|n| PLACES.map(|place| (n, place))).collect();
     stops.extend([(0, After::Rename), (0, After::LastNote)]);
-    let many = AtomicU64::new(0);
     stops.par_iter().for_each(|&(round, after)| {
         for second in [None, Some((0, After::Files)), Some((1, After::Note))] {
             let copy = case.copy();
-            match copy.drain(&stop_at(round, after)) {
-                Err(Error::Cancelled) => {}
-                // There aren't as many rounds as steps.
-                Ok(_) => return copy.is_done(),
-                Err(e) => panic!("{round} {after:?}: {e}"),
-            }
-            many.fetch_add(1, Ordering::SeqCst);
+            let stopped = copy.drain(&stop_at(round, after));
+            assert!(matches!(stopped, Err(Error::Cancelled)), "{round} {after:?}: {stopped:?}");
             let archive = copy.open();
             let rest = archive.rest().unwrap();
             assert_eq!(rest.dest, copy.dest);
@@ -391,7 +556,6 @@ fn goes_on_after_every_stop(case: &Case) {
             copy.is_done();
         }
     });
-    assert!(many.into_inner() >= 20);
 }
 
 #[test]
