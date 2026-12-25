@@ -3292,8 +3292,8 @@ mod tests {
 
     #[test]
     fn stopping_keeps_what_is_done() {
-        let page = Page::with(Pretend { round: Some(4 << 20), ..full(2 * PLENTY) });
-        page.write("src/large", &noise("large", 200 << 20));
+        let page = Page::with(Pretend { round: Some(1 << 20), ..full(2 * PLENTY) });
+        page.write("src/large", &noise("large", 30 << 20));
         page.archive("src", "x.zipit");
         page.open(&["x.zipit"]);
         assert!(matches!(page.go(Packing::Balanced), ToPage::Tight { .. }));
