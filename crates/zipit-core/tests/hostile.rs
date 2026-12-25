@@ -545,8 +545,9 @@ fn in_time<T>(sample: &str, action: impl Fn() -> T) -> T {
         let start = Instant::now();
         (action(), start.elapsed())
     };
-    let limit = Duration::from_secs(20);
-    // The computer may have been busy with something else, but hardly twice.
+    // While the other tests write gigabytes, Windows sometimes needs 10 seconds for a few small
+    // files, whoever writes them. Alone, no case takes 2 seconds.
+    let limit = Duration::from_secs(60);
     let (result, took) = match timed() {
         (_, took) if took >= limit => timed(),
         in_time => in_time,
