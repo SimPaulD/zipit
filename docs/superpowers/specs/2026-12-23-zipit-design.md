@@ -128,6 +128,7 @@ Archives from the internet are untrusted. zipit must:
 - never write more data than the index declares, and show the total before extracting
 - report damaged archives with a clear message and never crash
 - support paths longer than 260 characters
+- never delete an archive or a part of it, except in the mode for drives without enough space, where the user agreed to it ([design](2026-12-25-zipit-tight-space-design.md))
 - report a link as skipped if it points outside the chosen folder or Windows doesn't allow creating it
 
 If a file can't be read while packing, zipit continues, lists what it skipped, and never shows the result as fully successful.
