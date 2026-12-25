@@ -132,7 +132,7 @@ impl Parts {
         &self.files.paths
     }
 
-    /// Opens all parts so that nobody else can change them, and parts of them can be freed.
+    /// Opens all parts so that nobody else can change them.
     pub fn holder(&self) -> Result<Holder> {
         const OTHERS_CAN_READ: u32 = 1;
         let Files { parts, paths, skip, .. } = &*self.files;
@@ -143,7 +143,6 @@ impl Parts {
             options.read(true).write(true).share_mode(OTHERS_CAN_READ);
             let file = options.open(path).map_err(io_error)?;
             let len = file.metadata().map_err(io_error)?.len().saturating_sub(*skip);
-            winfs::make_sparse(&file, true).map_err(io_error)?;
             held.push((file, start..start + len));
         }
         Ok(Holder { parts: held, skip: *skip, len: self.files.len })
@@ -191,6 +190,16 @@ pub(crate) struct Holder {
 }
 
 impl Holder {
+    /// Whether the first part is still this file, with the same content.
+    pub fn is(&self, id: Option<FileId>) -> bool {
+        self.parts.first().is_some_and(|(file, _)| FileId::of(file).ok() == id)
+    }
+
+    /// Has to happen before anything is freed. It can be taken back as long as nothing is.
+    pub fn allow_freeing(&self, on: bool) -> io::Result<()> {
+        self.parts.iter().try_for_each(|(file, _)| winfs::make_sparse(file, on))
+    }
+
     /// Gives back the space of these bytes of the archive. They are zeros from then on.
     pub fn free(&self, range: Range<u64>) -> io::Result<()> {
         if range.end > self.len {
@@ -437,6 +446,7 @@ mod tests {
         let names: Vec<_> = (1..=3).map(|n| dir.path().join(format!("a.zip.{n:03}"))).collect();
         assert_eq!(parts.paths(), names);
         let holder = parts.holder().unwrap();
+        holder.allow_freeing(true).unwrap();
         holder.free(100 * KIB as u64..900 * KIB as u64).unwrap();
         assert!(read_at(&mut parts, 0, 100 * KIB) == data[..100 * KIB]);
         assert!(read_at(&mut parts, 900 * KIB as u64, 100 * KIB) == data[900 * KIB..]);

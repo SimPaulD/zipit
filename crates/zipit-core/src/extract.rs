@@ -13,7 +13,9 @@ use rayon::prelude::*;
 
 use crate::codec::decompress_block;
 use crate::crypt::{Key, Place};
-use crate::drain::steps::Steps;
+use crate::drain::note::Note;
+use crate::drain::steps::{Step, Steps};
+use crate::drain::{self, Rest};
 use crate::format::{BlockInfo, CUT_SHORT, Entry, EntryKind, FOOTER_LEN, Index, read_index_with};
 use crate::other::parts::{Origin, Parts};
 use crate::other::{self, Opened, Reader, Run, guarded};
@@ -42,6 +44,8 @@ pub struct Archive {
     has_lock: bool,
     /// One that was checked.
     password: RwLock<Option<Password>>,
+    /// Set if a part of it was extracted and freed.
+    pub(crate) rest: Option<Box<(Rest, Note)>>,
 }
 
 /// Where a `.zipit` is read from, and what opens its blocks.
@@ -69,11 +73,13 @@ impl Archive {
             Some(Kind::Zipit) => Self::open_zipit(path, parts, password),
             Some(kind) => {
                 let (size, origin) = (parts.len(), parts.origin());
+                let first = parts.path().to_path_buf();
                 let opened = guarded(|| other::open(parts, kind, password, progress));
                 let opened = opened.map_err(|e| e.at(path))?;
                 let size = opened.size.unwrap_or(size);
                 let mut archive = Self::new_other(path, kind, size, opened);
                 archive.origin = origin;
+                archive.rest = drain::rest_of(&archive, &first)?;
                 if let Some(password) = password {
                     archive.unlock(password)?;
                 }
@@ -99,13 +105,13 @@ impl Archive {
 
     fn open_zipit(path: &Path, mut parts: Parts, password: Option<&Password>) -> Result<Self> {
         let size = parts.len();
-        let next = parts.next_part();
+        let (next, first) = (parts.next_part(), parts.path().to_path_buf());
         let (index, key) = read_index_with(&mut parts, password).map_err(|e| match (e, next) {
             (Error::Damaged(what), Some(next)) if what == CUT_SHORT => Error::MissingPart(next),
             (Error::Io { source, .. }, _) => other::problem(source).at(path),
             (e, _) => e,
         })?;
-        Ok(Self {
+        let mut archive = Self {
             path: path.to_path_buf(),
             kind: Kind::Zipit,
             size,
@@ -116,7 +122,10 @@ impl Archive {
             has_lock: false,
             password: RwLock::new(password.filter(|_| key.is_some()).cloned()),
             content: Content::Zipit(parts, key),
-        })
+            rest: None,
+        };
+        archive.rest = drain::rest_of(&archive, &first)?;
+        Ok(archive)
     }
 
     pub(crate) fn new_other(path: &Path, kind: Kind, size: u64, opened: Opened) -> Self {
@@ -131,6 +140,7 @@ impl Archive {
             content: Content::Other(opened.reader),
             has_lock: opened.locked,
             password: RwLock::default(),
+            rest: None,
         }
     }
 
@@ -162,9 +172,24 @@ impl Archive {
         }
     }
 
-    /// The files it consists of.
-    pub(crate) fn part_paths(&self) -> Result<Vec<PathBuf>> {
-        Ok(Parts::open(&self.path)?.paths().to_vec())
+    /// How far it is, if it was extracted with [`drain`](crate::drain) and isn't finished.
+    pub fn rest(&self) -> Option<&Rest> {
+        self.rest.as_deref().map(|(rest, _)| rest)
+    }
+
+    /// Fails if a part of it may be freed.
+    pub(crate) fn is_whole(&self) -> Result<()> {
+        match self.rest.as_deref() {
+            Some((rest, note)) if note.step > 0 => Err(Error::PartlyExtracted(rest.part.clone())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fails if another program has written to it or replaced it.
+    pub(crate) fn same_as_opened(&self) -> Result<()> {
+        let now = std::fs::File::open(&self.path).and_then(|file| winfs::FileId::of(&file));
+        let same = now.is_ok_and(|now| self.origin.id == Some(now));
+        if same { Ok(()) } else { Err(Error::ChangedMeanwhile(self.path.clone())) }
     }
 
     pub(crate) fn origin(&self) -> &Origin {
@@ -220,6 +245,28 @@ impl Archive {
         self.entries().iter().filter_map(Entry::file_size).fold(0, u64::saturating_add)
     }
 
+    /// Hands the data that these steps give to `handle`, like `read_files`.
+    pub(crate) fn read_steps(
+        &self,
+        steps: &[Step],
+        limits: (usize, u64),
+        progress: &dyn Progress,
+        handle: &(dyn Fn(Piece) -> Result<()> + Sync),
+    ) -> Result<()> {
+        let (Some(first), Some(last)) = (steps.first(), steps.last()) else { return Ok(()) };
+        match &self.content {
+            Content::Zipit(parts, key) => {
+                let (source, files) = ((parts, key.as_ref()), 0..self.entries().len());
+                let chunks = first.chunks.start..last.chunks.end;
+                read_blocks(self, source, files, chunks, limits, progress, handle)
+            }
+            Content::Other(_) => {
+                let files = steps.iter().flat_map(|step| step.files.iter().copied());
+                self.read_files(files, limits, progress, handle)
+            }
+        }
+    }
+
     /// Hands the data of these files to `handle`, in any order and from many threads.
     fn read_files(
         &self,
@@ -231,7 +278,8 @@ impl Archive {
         match &self.content {
             Content::Zipit(parts, key) => {
                 let source = (parts, key.as_ref());
-                read_blocks(self, source, files, threads, memory_limit, progress, handle)
+                let (chunks, limits) = (0..self.index.chunks.len(), (threads, memory_limit));
+                read_blocks(self, source, files, chunks, limits, progress, handle)
             }
             Content::Other(reader) => {
                 let password = self.password.read().unwrap_or_else(PoisonError::into_inner);
@@ -308,6 +356,7 @@ pub fn extract(
     opts: &ExtractOptions,
     progress: &dyn Progress,
 ) -> Result<ExtractReport> {
+    archive.is_whole()?;
     if archive.locked() {
         return Err(Error::PasswordNeeded);
     }
@@ -335,6 +384,7 @@ pub fn extract(
 /// Decompresses everything without writing it, and returns the files that are damaged or
 /// can't be extracted.
 pub fn test_archive(archive: &Archive, progress: &dyn Progress) -> Result<Vec<Skipped>> {
+    archive.is_whole()?;
     if archive.locked() {
         return Err(Error::PasswordNeeded);
     }
@@ -436,13 +486,14 @@ fn list_start(parts: &Parts) -> io::Result<u64> {
     Ok(u64::from_le_bytes(at))
 }
 
-/// Decompresses each needed block once and hands its data to every file that uses it.
+/// Decompresses each needed block once and hands its data to every file that uses it. Leaves
+/// out what isn't in these chunks, which have to begin and end with a block.
 fn read_blocks(
     archive: &Archive,
     source: Source,
     files: impl Iterator<Item = usize>,
-    threads: usize,
-    memory_limit: u64,
+    only: Range<usize>,
+    (threads, memory_limit): (usize, u64),
     progress: &dyn Progress,
     handle: &(dyn Fn(Piece) -> Result<()> + Sync),
 ) -> Result<()> {
@@ -468,7 +519,9 @@ fn read_blocks(
         let mut offset = 0;
         for run in runs.iter().filter(|run| run.count > 0) {
             let (first, end) = (run.first as usize, run.first as usize + run.count as usize);
-            parts.push(Part { entry, chunks: first..end, offset });
+            if first < only.end && end > only.start {
+                parts.push(Part { entry, chunks: first..end, offset });
+            }
             offset += start_of(end) - start_of(first);
         }
     }
@@ -480,7 +533,7 @@ fn read_blocks(
         .num_threads(threads.max(1))
         .build()
         .map_err(|e| Error::from(io::Error::other(e)).at(&archive.path))?;
-    let jobs = Mutex::new(Jobs::new(index, parts));
+    let jobs = Mutex::new(Jobs::new(index, only, parts));
     let done = Mutex::new(0u64);
     let failed = AtomicBool::new(false);
     let work = || -> Result<()> {
@@ -557,6 +610,8 @@ struct Jobs<'a> {
     index: &'a Index,
     /// The chunks of the current block.
     chunks: Range<usize>,
+    /// Behind the last chunk to look at.
+    end: usize,
     /// Not reached yet; the next one is at the end.
     waiting: Vec<Part>,
     /// Those that need the current block.
@@ -566,9 +621,10 @@ struct Jobs<'a> {
 }
 
 impl<'a> Jobs<'a> {
-    fn new(index: &'a Index, mut parts: Vec<Part>) -> Self {
+    fn new(index: &'a Index, only: Range<usize>, mut parts: Vec<Part>) -> Self {
         parts.sort_unstable_by_key(|part| std::cmp::Reverse(part.chunks.start));
-        Self { index, chunks: 0..0, waiting: parts, active: Vec::new(), handed_out: 0 }
+        let (chunks, end) = (only.start..only.start, only.end.min(index.chunks.len()));
+        Self { index, chunks, end, waiting: parts, active: Vec::new(), handed_out: 0 }
     }
 }
 
@@ -587,10 +643,15 @@ impl Iterator for Jobs<'_> {
             let start = self.chunks.end;
             self.active.retain(|part| part.chunks.end > start);
             self.handed_out = 0;
+            if start >= self.end {
+                // Whoever asks again must not get the last block again.
+                self.active.clear();
+                self.waiting.clear();
+            }
             if self.waiting.is_empty() && self.active.is_empty() {
                 return None;
             }
-            let rest = self.index.chunks.get(start..)?;
+            let rest = self.index.chunks.get(start..self.end)?;
             let block = rest.first()?.block;
             let end = start + rest.iter().take_while(|c| c.block == block).count();
             self.chunks = start..end;
@@ -710,7 +771,7 @@ mod tests {
         let count = 2 * PARTS_PER_JOB + 5;
         let parts = (0..count).map(|entry| Part { entry, chunks: 0..2, offset: 0 }).collect();
         let mut seen = [vec![false; count], vec![false; count]];
-        for job in Jobs::new(&index, parts) {
+        for job in Jobs::new(&index, 0..index.chunks.len(), parts) {
             assert!(job.parts.len() <= PARTS_PER_JOB);
             assert_eq!(job.chunks, job.block as usize..job.block as usize + 1);
             for part in job.parts {

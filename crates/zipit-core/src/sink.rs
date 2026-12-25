@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use crate::format::{Entry, EntryKind};
 use crate::safe_path::{fold_case, link_stays_inside, safe_join};
 use crate::words::count;
-use crate::{Error, Progress, Result, Skipped, go_on, winfs};
+use crate::{CantDrain, Error, Progress, Result, Skipped, go_on, winfs};
 
 /// What to do with files that are already in the destination.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +67,9 @@ pub struct Sink<'a> {
     made_above: Vec<PathBuf>,
     kept_existing: u64,
     skipped: Mutex<Vec<Skipped>>,
+    /// Every finished file is safe on the disk, and the first problem stops everything.
+    lasting: bool,
+    /// Nothing is removed when this is dropped.
     finished: bool,
 }
 
@@ -194,6 +197,7 @@ impl<'a> Sink<'a> {
             tree,
             kept_existing,
             skipped: Mutex::new(skipped),
+            lasting: false,
             finished: false,
         };
         if is_new {
@@ -204,6 +208,203 @@ impl<'a> Sink<'a> {
         sink.dated_folders = listed_folders.into_iter().map(|(i, _)| i).collect();
         sink.tree.names = HashMap::new(); // only the folders are needed from here on
         Ok(sink)
+    }
+
+    /// Everything in the archive goes into a new folder, which survives a stop once
+    /// [`keep`](Self::keep) was called.
+    ///
+    /// With `part`, goes on in the temporary folder of an earlier run. `left` says how much
+    /// of each file wasn't safe yet. That is written again.
+    pub(crate) fn lasting(
+        dest: &Path,
+        part: Option<&Path>,
+        entries: &'a [Entry],
+        without_top: bool,
+        left: &(dyn Fn(usize) -> u64 + Sync),
+        web_mark: Option<Vec<u8>>,
+        progress: &'a dyn Progress,
+    ) -> Result<Self> {
+        let io_error = |source| Error::Io { path: dest.to_path_buf(), source };
+        let dest = std::path::absolute(dest).map_err(io_error)?;
+        let all: Vec<_> = (0..entries.len()).collect();
+        let Names { tree, items, listed_folders, skipped } =
+            Names::of(&dest, entries, &all, without_top, progress)?;
+        if let Some(item) = skipped.into_iter().next() {
+            return Err(Error::CantDrain(CantDrain::LeftOut(item)));
+        }
+        if part.is_none() && dest.symlink_metadata().is_ok() {
+            return Err(Error::OutputExists(dest));
+        }
+        let mut targets: Vec<_> = std::iter::repeat_with(|| None).take(entries.len()).collect();
+        let mut links = Vec::new();
+        for (i, _, path, size) in items {
+            let state = Mutex::new(State::Waiting);
+            let target = Target { path, size, replaces: false, state };
+            if is_link(&entries[i]) {
+                links.push((i, target));
+            } else {
+                targets[i] = Some(target);
+            }
+        }
+        let mut sink = Sink {
+            entries,
+            without_top,
+            progress,
+            root: part.unwrap_or(&dest).to_path_buf(),
+            dest,
+            run: 0,
+            web_mark,
+            targets,
+            links,
+            dated_folders: listed_folders.into_iter().map(|(i, _)| i).collect(),
+            made: vec![false; tree.folders.len() + 1],
+            made_above: Vec::new(),
+            tree,
+            kept_existing: 0,
+            skipped: Mutex::default(),
+            lasting: true,
+            finished: part.is_some(),
+        };
+        match part {
+            None => sink.create_new_root().map_err(io_error)?,
+            Some(part) => {
+                let blocked = sink.tree.behind_links(part, progress)?;
+                if let Some(at) = blocked.iter().position(|&blocked| blocked) {
+                    return Err(Error::RestChanged(sink.tree.path(part, at - 1)));
+                }
+            }
+        }
+        sink.create_folders(Existing::Overwrite)?;
+        sink.first_problem()?;
+        sink.tree.names = HashMap::new();
+        if part.is_some() {
+            sink.targets.par_iter().enumerate().try_for_each(|(i, target)| {
+                go_on(progress)?;
+                let Some(target) = target else { return Result::Ok(()) };
+                *lock(&target.state) = sink.state_of(i, target, left(i))?;
+                Result::Ok(())
+            })?;
+        }
+        Ok(sink)
+    }
+
+    /// What an earlier run left of a file.
+    fn state_of(&self, entry: usize, target: &Target, left: u64) -> Result<State> {
+        let path = self.temp_path(entry, target);
+        let io_error = |source| Error::Io { path: path.clone(), source };
+        let there = path.symlink_metadata().ok();
+        if left >= target.size {
+            if there.is_some_and(|there| there.is_file()) {
+                winfs::remove(&path).map_err(io_error)?;
+            }
+            return Ok(State::Waiting);
+        }
+        if !there.is_some_and(|there| there.is_file() && there.len() == target.size) {
+            return Err(Error::RestChanged(path));
+        }
+        if left == 0 {
+            return Ok(State::Done);
+        }
+        winfs::make_writable(&path).map_err(io_error)?;
+        let file = OpenOptions::new().write(true).open(&path).map_err(io_error)?;
+        Ok(State::Open { file: Arc::new(file), left })
+    }
+
+    /// Checks that every file is in the folder and has its size.
+    pub(crate) fn is_complete(
+        dest: &Path,
+        entries: &[Entry],
+        without_top: bool,
+        progress: &dyn Progress,
+    ) -> Result<()> {
+        for entry in entries {
+            go_on(progress)?;
+            let Some(size) = entry.file_size() else { continue };
+            let path = safe_join(dest, inside(&entry.path, without_top)).map_err(Error::damaged)?;
+            if !path.symlink_metadata().is_ok_and(|now| now.is_file() && now.len() == size) {
+                return Err(Error::RestChanged(path));
+            }
+        }
+        Ok(())
+    }
+
+    /// The folder that is filled.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// From now on, nothing is removed if this is dropped.
+    pub(crate) fn keep(&mut self) {
+        self.finished = true;
+    }
+
+    /// Waits until everything that was written is safe on the disk.
+    pub(crate) fn flush(&self) -> Result<()> {
+        self.targets.par_iter().enumerate().try_for_each(|(i, target)| {
+            let Some(target) = target else { return Ok(()) };
+            let file = match &*lock(&target.state) {
+                State::Open { file, .. } => Arc::clone(file),
+                _ => return Ok(()),
+            };
+            let path = || self.temp_path(i, target);
+            file.sync_all().map_err(|source| Error::Io { path: path(), source })
+        })
+    }
+
+    /// Whether each file lacks exactly this many bytes.
+    pub(crate) fn lacks(&self, left: &(dyn Fn(usize) -> u64 + Sync)) -> bool {
+        self.targets.par_iter().enumerate().all(|(i, target)| {
+            let Some(target) = target else { return true };
+            let now = match &*lock(&target.state) {
+                State::Waiting => target.size,
+                State::Open { left, .. } => *left,
+                State::Done => 0,
+                State::Failed => return false,
+            };
+            now == left(i)
+        })
+    }
+
+    /// Space that is taken already by data that is written again.
+    pub(crate) fn taken_too_early(&self) -> u64 {
+        let of = |(i, target): (usize, &Option<Target>)| {
+            let target = target.as_ref()?;
+            let State::Open { left, .. } = &*lock(&target.state) else { return None };
+            let taken = winfs::disk_use(&self.temp_path(i, target)).ok()?;
+            Some(taken.saturating_sub(target.size - left))
+        };
+        self.targets.iter().enumerate().filter_map(of).sum()
+    }
+
+    /// Whether Windows lets this user create the links that are in the archive.
+    pub(crate) fn try_link(&self, is_allowed: bool) -> Result<()> {
+        let Some((i, _)) = self.links.first() else { return Ok(()) };
+        let trial = self.root.join(format!(".{:016x}.zipit-part", RandomState::new().hash_one(i)));
+        const PRIVILEGE_NOT_HELD: i32 = 1314;
+        let refused = || Err(io::Error::from_raw_os_error(PRIVILEGE_NOT_HELD));
+        let created = if is_allowed { symlink_file("nothing", &trial) } else { refused() };
+        match created {
+            Ok(()) => fs::remove_file(&trial).map_err(|source| Error::Io { path: trial, source }),
+            Err(e) => {
+                let (path, reason) = (self.entries[*i].path.as_str().into(), link_problem(&e));
+                Err(Error::CantDrain(CantDrain::LeftOut(Skipped { path, reason })))
+            }
+        }
+    }
+
+    /// Creates what has no data. Afterwards only the folder's name is missing.
+    pub(crate) fn finish_lasting(mut self) -> Result<ExtractReport> {
+        let report = self.create_the_rest()?;
+        self.first_problem()?;
+        self.finished = true;
+        Ok(report)
+    }
+
+    fn first_problem(&self) -> Result<()> {
+        let skipped = lock(&self.skipped);
+        let Some(Skipped { path, reason }) = skipped.first() else { return Ok(()) };
+        let source = io::Error::other(reason.clone());
+        Err(Error::Io { path: self.root.join(path), source })
     }
 
     /// Whether this entry's data should be written.
@@ -276,7 +477,7 @@ impl<'a> Sink<'a> {
         let Some(target) = self.target(entry) else { return };
         let before = std::mem::replace(&mut *lock(&target.state), State::Failed);
         if !matches!(before, State::Failed) {
-            if !matches!(before, State::Waiting) {
+            if !matches!(before, State::Waiting) && !self.lasting {
                 // If this fails too, the temporary name shows that it is unfinished.
                 let _ = fs::remove_file(self.temp_path(entry, target));
             }
@@ -287,6 +488,36 @@ impl<'a> Sink<'a> {
     /// Creates empty files and links, sets folder dates, and gives a new destination
     /// its name.
     pub fn finish(mut self) -> Result<ExtractReport> {
+        let mut report = self.create_the_rest()?;
+        if !self.root.is_dir() {
+            return Err(Error::Gone(self.dest.clone()));
+        }
+        // From here on nothing is unfinished, whatever happens to the name.
+        self.finished = true;
+        report.skipped = std::mem::take(&mut *lock(&self.skipped));
+        report.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        if self.root != self.dest {
+            let rename = || winfs::rename_new(&self.root, &self.dest);
+            winfs::patiently(Duration::from_secs(5), rename).map_err(|e| Error::Io {
+                path: self.root.clone(),
+                source: io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{} extracted here, but the folder could not be renamed to {}: {e}",
+                        match report.skipped.len() as u64 {
+                            0 => "everything was".to_owned(),
+                            n => format!("all but {} were", count(n, "item")),
+                        },
+                        self.dest.display()
+                    ),
+                ),
+            })?;
+        }
+        Ok(report)
+    }
+
+    /// Empty files, links and the dates of folders.
+    fn create_the_rest(&self) -> Result<ExtractReport> {
         let mut report = ExtractReport { kept_existing: self.kept_existing, ..Default::default() };
         for (i, target) in self.targets.iter().enumerate() {
             go_on(self.progress)?;
@@ -331,30 +562,6 @@ impl<'a> Sink<'a> {
                 );
             }
         }
-        if !self.root.is_dir() {
-            return Err(Error::Gone(self.dest.clone()));
-        }
-        // From here on nothing is unfinished, whatever happens to the name.
-        self.finished = true;
-        report.skipped = std::mem::take(&mut *lock(&self.skipped));
-        report.skipped.sort_by(|a, b| a.path.cmp(&b.path));
-        if self.root != self.dest {
-            let rename = || winfs::rename_new(&self.root, &self.dest);
-            winfs::patiently(Duration::from_secs(5), rename).map_err(|e| Error::Io {
-                path: self.root.clone(),
-                source: io::Error::new(
-                    e.kind(),
-                    format!(
-                        "{} extracted here, but the folder could not be renamed to {}: {e}",
-                        match report.skipped.len() as u64 {
-                            0 => "everything was".to_owned(),
-                            n => format!("all but {} were", count(n, "item")),
-                        },
-                        self.dest.display()
-                    ),
-                ),
-            })?;
-        }
         Ok(report)
     }
 
@@ -373,6 +580,10 @@ impl<'a> Sink<'a> {
 
     /// A drive that is full or gone stops everything; other problems only concern this file.
     fn failed(&self, entry: usize, e: io::Error) -> Result<()> {
+        if self.lasting {
+            let path = self.target(entry).map(|target| self.temp_path(entry, target));
+            return Err(Error::Io { path: path.unwrap_or_default(), source: e });
+        }
         self.fail(entry, &e.to_string());
         if e.kind() == io::ErrorKind::StorageFull {
             return Err(Error::Io { path: self.dest.clone(), source: e });
@@ -449,8 +660,15 @@ impl<'a> Sink<'a> {
     fn create_file(&self, entry: usize, target: &Target, first_part: u64) -> io::Result<File> {
         let path = self.temp_path(entry, target);
         let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let give_size = || {
+            if self.lasting {
+                // Otherwise it would take all its space at once.
+                winfs::make_sparse(&file, true)?;
+            }
+            file.set_len(target.size)
+        };
         if first_part < target.size
-            && let Err(e) = file.set_len(target.size)
+            && let Err(e) = give_size()
         {
             drop(file);
             let _ = fs::remove_file(&path);
@@ -468,7 +686,14 @@ impl<'a> Sink<'a> {
             let _ = winfs::write_web_mark(&temp, mark);
         }
         let entry = &self.entries[entry];
+        if self.lasting {
+            // Now that it has no holes, it can be a file like any other.
+            let _ = winfs::make_sparse(file, false);
+        }
         let _ = winfs::set_date_and_flags(file, entry.modified_ns, entry.readonly, entry.hidden);
+        if self.lasting {
+            file.sync_all()?;
+        }
         self.move_into_place(&temp, target)
     }
 
@@ -489,6 +714,10 @@ impl<'a> Sink<'a> {
         };
         let to = to.replace('/', r"\");
         let temp = self.temp_path(entry, target);
+        if self.lasting && temp.is_symlink() {
+            // From a run that was stopped at the very end.
+            if *is_dir { fs::remove_dir(&temp)? } else { fs::remove_file(&temp)? }
+        }
         if *is_dir {
             symlink_dir(to, &temp)?
         } else {

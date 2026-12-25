@@ -295,10 +295,11 @@ impl Reader for ZipReader {
 
     /// Everything between a file's start and the next one belongs to it. The type is known by
     /// the first bytes, and where links lead is read when the archive is opened.
+    #[allow(clippy::single_range_in_vec_init)]
     fn steps(&self, entries: &[Entry]) -> Option<Steps> {
         let len = self.parts.len();
         let list_at = self.archive.central_directory_start().min(len);
-        let mut archive = self.archive.clone();
+        let archive = self.archive.clone();
         let start_of = |number| Some(archive.by_index_data(number).ok()?.header_start());
         let mut starts: Vec<_> = (0..self.archive.len()).map(start_of).collect::<Option<_>>()?;
         starts.push(list_at);

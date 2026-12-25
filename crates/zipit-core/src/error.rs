@@ -60,6 +60,12 @@ pub enum Error {
     CantChange(CantChange),
     #[error("{0}")]
     CantDrain(CantDrain),
+    /// Names the folder with the other part.
+    #[error("this archive is partly extracted, and the rest of it is in {}", .0.display())]
+    PartlyExtracted(PathBuf),
+    /// A file that was extracted already is missing, or has another size.
+    #[error("{} was changed or deleted since it was extracted", .0.display())]
+    RestChanged(PathBuf),
     #[error("{} was changed by another program since it was opened", .0.display())]
     ChangedMeanwhile(PathBuf),
     #[error("there is nothing to pack")]

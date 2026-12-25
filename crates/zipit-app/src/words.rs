@@ -107,6 +107,14 @@ pub fn explain(error: &Error) -> Message {
         Error::CantDrain(why) => {
             ("This archive can't be deleted on the way", sentence(&why.to_string()))
         }
+        Error::PartlyExtracted(part) => (
+            "This archive is partly extracted",
+            format!("The rest of it is in {}. Continue extracting it first.", part.display()),
+        ),
+        Error::RestChanged(path) => (
+            "Files are missing or were changed",
+            format!("{} isn't as zipit left it. The archive stays as it is.", path.display()),
+        ),
         Error::ChangedMeanwhile(path) => (
             "Another program has changed this archive",
             format!("{}\nNothing was saved. Open it again to see what is in it now.", at(path)),

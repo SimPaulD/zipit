@@ -161,7 +161,8 @@ fn change_with(
     if archive.locked() {
         return Err(Error::PasswordNeeded);
     }
-    same_as_opened(archive)?;
+    archive.is_whole()?;
+    archive.same_as_opened()?;
     let io_error = |source| Error::Io { path: archive.path().to_path_buf(), source };
     // A link should lead to the new archive, not be replaced by it.
     let mut path = std::path::absolute(archive.path()).map_err(io_error)?;
@@ -207,7 +208,7 @@ fn change_with(
         // Some drives have no place for it. Then the old archive had none either.
         winfs::write_web_mark(finished.path(), mark).map_err(io_error)?;
     }
-    same_as_opened(archive)?;
+    archive.same_as_opened()?;
     let packed_bytes = finished.len;
     finished.take_place_of(&path).map_err(|e| e.or_gone(folder, &path))?;
     progress.update(total, total, packed_bytes);
@@ -230,13 +231,6 @@ fn change_with(
 pub fn check_changes(entries: &[Entry], changes: &Changes) -> Result<()> {
     let scan = Scan { items: changes.add_as.clone(), ..Scan::default() };
     plan(entries, changes, scan).map(drop)
-}
-
-/// Fails if another program has written to the archive or replaced it.
-fn same_as_opened(archive: &Archive) -> Result<()> {
-    let now = std::fs::File::open(archive.path()).and_then(|file| winfs::FileId::of(&file));
-    let same = now.is_ok_and(|now| archive.origin().id == Some(now));
-    if same { Ok(()) } else { Err(Error::ChangedMeanwhile(archive.path().to_path_buf())) }
 }
 
 /// Nobody wants to save changes and find out later that something is missing.

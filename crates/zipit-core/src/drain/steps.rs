@@ -1,4 +1,6 @@
 //! What to unpack in which order, and which parts of the archive nobody needs after that.
+// Places in a file, not the numbers in them.
+#![allow(clippy::single_range_in_vec_init)]
 
 use std::collections::BTreeMap;
 use std::ops::Range;

@@ -391,14 +391,19 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Deletes a file, even if it is read-only.
-#[allow(clippy::permissions_set_readonly_false)] // that lint is about Unix
 pub fn remove(path: &Path) -> io::Result<()> {
+    make_writable(path)?;
+    fs::remove_file(path)
+}
+
+#[allow(clippy::permissions_set_readonly_false)] // that lint is about Unix
+pub fn make_writable(path: &Path) -> io::Result<()> {
     let mut permissions = path.symlink_metadata()?.permissions();
     if permissions.readonly() {
         permissions.set_readonly(false);
         fs::set_permissions(path, permissions)?;
     }
-    fs::remove_file(path)
+    Ok(())
 }
 
 /// Makes sure that the file is read from the disk next time, not from memory. Windows
