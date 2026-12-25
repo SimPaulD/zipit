@@ -6,7 +6,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zipit_testkit::{clear_readonly, compare_trees, hex_noise, noise, write_small_tree};
 
@@ -56,7 +56,11 @@ fn killed_again_and_again() {
                 child.kill().unwrap();
                 child.wait().unwrap();
                 kills += 1;
-                continue;
+                if here.join(name).exists() {
+                    continue;
+                }
+                // Everything was done, only the program hadn't ended yet.
+                break;
             }
             let output = child.wait_with_output().unwrap();
             let text = String::from_utf8_lossy(&output.stderr);
@@ -69,5 +73,30 @@ fn killed_again_and_again() {
         fs::remove_dir_all(&here).unwrap();
     }
     println!("killed {kills} times");
+
+    // Killed as soon as the archive is gone, which has to be the last thing that happens.
+    for name in ["a.zipit", "a.zip"] {
+        let here = dir.join("here");
+        fs::create_dir(&here).unwrap();
+        fs::copy(dir.join(name), here.join(name)).unwrap();
+        let args = ["extract", name, "-o", "new", "--delete-as-it-goes"];
+        let mut child = zipit(&here).args(args).spawn().unwrap();
+        let start = Instant::now();
+        while here.join(name).exists() {
+            assert!(start.elapsed() < Duration::from_secs(100), "{name} never finishes");
+        }
+        println!("{name} was killed before it ended: {}", child.try_wait().unwrap().is_none());
+        _ = child.kill();
+        child.wait().unwrap();
+        assert_eq!(compare_trees(&tree, &here.join("new")), Ok(()), "{name}");
+        let again = zipit(&here).args(args).output().unwrap();
+        let text = String::from_utf8_lossy(&again.stderr);
+        assert_eq!(
+            text,
+            format!("{name}: The system cannot find the file specified. (os error 2)\n")
+        );
+        clear_readonly(&here);
+        fs::remove_dir_all(&here).unwrap();
+    }
     assert!(kills > 10, "{kills}");
 }
