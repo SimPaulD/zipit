@@ -12,7 +12,8 @@
 | `rar` | Samples of [libarchive](https://github.com/libarchive/libarchive) (commit 2d3a8539, `libarchive/test`), made with real versions of RAR. `expected.txt` has the CRC-32, size and name of every file in them, as NanaZip extracts them. A word after an archive's name is its password |
 
 Files that start with `nanazip`, `notes`, `long` or `program` are from [NanaZip](https://github.com/M2Team/NanaZip) 7.0,
-those with `windows` from the `tar` that is part of Windows 11. `zip/explorer.zip` was made with
+those with `windows` from the `tar` that is part of Windows 11, those with `dism` from Windows' `dism`
+(`/Capture-Image` with `/Compress:fast` for XPRESS and `/Compress:max` for LZX). `zip/explorer.zip` was made with
 Explorer's own "Compressed folder", which can't store empty folders or names in other alphabets.
 No program at hand makes the methods from before 1993 (Shrink, Reduce, Implode), so nothing tests them.
 

@@ -93,11 +93,20 @@ function Get-State {
     }
 }
 function Get-Handlers { foreach ($type in $types) { "$type $([Zipit.Native]::Default(".$type"))" } }
-# The types that had an app before and have another one now. Windows itself opens a type that
-# had none with the only app that knows it.
+# Whether somebody chose the app for a type. Otherwise Windows takes the only one that knows it.
+function Test-Chosen($type) {
+    $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.$type"
+    (Test-Path "$key\UserChoice") -or (Test-Path "$key\UserChoiceLatest")
+}
+# The types that had an app before and have another one now. That Windows asks, because it knows
+# two apps now and nobody chose one, is fine.
 function Get-Changed {
     $now = @(Get-Handlers)
-    $handlers | Where-Object { $now -notcontains $_ -and $_ -notlike '*| Unknown' }
+    $handlers | Where-Object {
+        $type = $_.Split(' ')[0]
+        $asks = $now -like "$type *| Unknown"
+        $now -notcontains $_ -and $_ -notlike '*| Unknown' -and (-not $asks -or (Test-Chosen $type))
+    }
 }
 # The types that "Open with" doesn't offer zipit for.
 function Get-NotOffered { $types | Where-Object { [Zipit.Native]::OpenWith(".$_") -notcontains "$app\zipit-app.exe" } }

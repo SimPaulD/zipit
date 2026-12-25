@@ -44,5 +44,4 @@ What was decided while teaching zipit to change archives, compare checksums and 
 - A changed archive isn't "hidden" anymore if it was before.
 - Checksums that only cover names in `.rpm` and some `.cpio` files aren't compared.
 - Extra streams of a file in a `.wim`, such as the mark for files from the internet, aren't extracted.
-- The methods XPRESS and LZX in a `.wim` were compared with Windows' own compressor and with `.cab` files, but not yet with a `.wim` that uses them.
 - The method 1 of `.lzh` was tested only with a file made for that, because no other program at hand knows it.
