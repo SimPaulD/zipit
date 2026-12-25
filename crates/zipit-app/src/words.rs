@@ -109,7 +109,10 @@ pub fn explain(error: &Error) -> Message {
         }
         Error::PartlyExtracted(part) => (
             "This archive is partly extracted",
-            format!("The rest of it is in {}. Continue extracting it first.", part.display()),
+            format!(
+                "What is extracted already is in {}. Open the archive on its own to continue.",
+                part.display()
+            ),
         ),
         Error::RestChanged(path) => (
             "Files are missing or were changed",
@@ -124,6 +127,19 @@ pub fn explain(error: &Error) -> Message {
         Error::Cancelled => ("Cancelled", String::new()),
     };
     Message { title: title.to_owned(), detail }
+}
+
+/// What went wrong while an archive was extracted and deleted. Its files are the only ones left.
+pub fn while_draining(error: &Error) -> Message {
+    let Message { title, detail } = explain(error);
+    let detail = match error {
+        Error::Gone(path) => format!(
+            "{}\nIt holds what is extracted already. Once it is back, open the archive to continue.",
+            path.display()
+        ),
+        _ => detail,
+    };
+    Message { title, detail }
 }
 
 /// Without the number that Rust adds.

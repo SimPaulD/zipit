@@ -9,16 +9,17 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use zipit_core::checksum::{Checksums, checksums};
+use zipit_core::drain::{Settings, drain_with};
 use zipit_core::format::{Entry, EntryKind};
-use zipit_core::names::has_double_folder;
+use zipit_core::names::{another_folder, default_folder, has_double_folder};
 use zipit_core::{
     Archive, Changes, Error, Existing, ExtractOptions, Mode, Originals, PackOptions, Progress,
-    Skipped, change, extract, pack, starter, test_archive, winfs,
+    Skipped, change, extract, pack, plan_drain, starter, test_archive, winfs,
 };
 
 use crate::options::Options;
 use crate::picks::Picks;
-use crate::words::{Message, cant_be_opened, explain, plain};
+use crate::words::{Message, cant_be_opened, explain, plain, while_draining};
 
 pub enum Job {
     Pack {
@@ -35,6 +36,12 @@ pub enum Job {
         picks: Picks,
         own_folder: bool,
         existing: Existing,
+    },
+    /// Extracts everything into the new folder `dest`, and deletes the archive on the way. Goes
+    /// on with that if it was begun already.
+    Drain {
+        archive: Arc<Archive>,
+        dest: PathBuf,
     },
     /// Replaces the archive by one with these changes.
     Change {
@@ -64,6 +71,22 @@ pub enum Event {
     Conflict {
         count: u64,
         examples: Vec<String>,
+    },
+    /// There isn't enough space, but `with_deleting` would do if the archive is deleted while
+    /// it is extracted into the new folder `dest`. Nothing was changed.
+    Tight {
+        needed: u64,
+        free: u64,
+        with_deleting: u64,
+        dest: PathBuf,
+    },
+    /// The archive was checked. From now on, parts of it are deleted.
+    Draining,
+    /// Not to its end. This is the archive now, or why it can't be opened, and what went wrong
+    /// if it wasn't the user who stopped it.
+    Stopped {
+        archive: Result<Archive, Message>,
+        problem: Option<Message>,
     },
     Finished(Summary),
     /// This file can be shown now.
@@ -113,6 +136,8 @@ pub struct Summary {
     pub kept: u64,
     /// The type of the archive has no checksums that would show damage.
     pub unchecked: bool,
+    /// The archive was deleted on the way.
+    pub deleted: bool,
     /// What was left out, and why.
     pub skipped: Vec<(String, String)>,
     /// Archives that could not be extracted at all, and why.
@@ -121,8 +146,29 @@ pub struct Summary {
     pub not_replaced: Option<PathBuf>,
 }
 
+/// What tests pretend, because no real drive is that full.
+#[derive(Clone, Copy, Default)]
+pub struct Pretend {
+    /// What extracting would need, and what is free.
+    pub space: Option<(u64, u64)>,
+    /// How much is extracted before the archive is freed again.
+    pub round: Option<u64>,
+}
+
+impl Pretend {
+    /// Nothing in the program that people get.
+    pub fn from_environment() -> Self {
+        let number = |name: &str| std::env::var(format!("ZIPIT_TEST_{name}")).ok()?.parse().ok();
+        match cfg!(debug_assertions) {
+            true => Self { space: number("NEEDED").zip(number("FREE")), round: number("ROUND") },
+            false => Self::default(),
+        }
+    }
+}
+
 impl Job {
-    fn run(self, progress: &dyn Progress) -> Event {
+    /// `next` is called when `Draining` begins.
+    fn run(self, progress: &dyn Progress, pretend: Pretend, next: &(dyn Fn() + Sync)) -> Event {
         match self {
             Job::Pack { paths, mode, options, dest, overwrite } => {
                 let Options { kind, password, split, recycle, exe } = options;
@@ -174,7 +220,24 @@ impl Job {
                 let without_top = own_folder && has_double_folder(archive.entries(), &dest);
                 let options =
                     ExtractOptions { only, without_top, existing, ..ExtractOptions::default() };
-                match extract(&archive, &dest, &options, progress) {
+                let extracted = match pretend.space {
+                    Some((needed, free)) => Err(Error::NotEnoughSpace { needed, free }),
+                    None => extract(&archive, &dest, &options, progress),
+                };
+                match extracted {
+                    Err(Error::NotEnoughSpace { needed, free })
+                        if picks.is_empty() && existing == Existing::Stop =>
+                    {
+                        let dest = new_folder(&dest, archive.path(), own_folder);
+                        let without_top = has_double_folder(archive.entries(), &dest);
+                        match plan_drain(&archive, &dest, without_top) {
+                            Ok(plan) if plan.needed <= free => {
+                                Event::Tight { needed, free, with_deleting: plan.needed, dest }
+                            }
+                            // Then there is nothing to say about it.
+                            _ => Error::NotEnoughSpace { needed, free }.into(),
+                        }
+                    }
                     Ok(report) => Event::Finished(Summary {
                         path: dest,
                         archives: 1,
@@ -195,6 +258,32 @@ impl Job {
                         }
                     }
                     Err(error) => error.into(),
+                }
+            }
+            Job::Drain { archive, dest } => {
+                let is_checked = AtomicBool::new(archive.rest().is_some());
+                let progress = Draining { all: progress, is_checked, next };
+                let without_top = has_double_folder(archive.entries(), &dest);
+                let mut settings = Settings::default();
+                settings.round = pretend.round.unwrap_or(settings.round);
+                match drain_with(&archive, &dest, without_top, &progress, &settings) {
+                    Ok(drained) => Event::Finished(Summary {
+                        path: drained.dest,
+                        archives: 1,
+                        files: drained.report.files,
+                        bytes: drained.report.bytes,
+                        unchecked: !archive.kind().has_checksums(),
+                        deleted: true,
+                        skipped: in_words(drained.report.skipped),
+                        ..Summary::default()
+                    }),
+                    Err(error) => Event::Stopped {
+                        archive: archive.reopen().map_err(|error| explain(&error)),
+                        problem: match error {
+                            Error::Cancelled => None,
+                            error => Some(while_draining(&error)),
+                        },
+                    },
                 }
             }
             Job::Change { archive, changes, mode } => {
@@ -241,6 +330,45 @@ impl Job {
                 Event::Checksums { bytes: total, files: found }
             }
         }
+    }
+}
+
+/// Where to extract to if the folder has to be a new one. `dest` is what was chosen for
+/// extracting as usual.
+fn new_folder(dest: &Path, archive: &Path, own_folder: bool) -> PathBuf {
+    let is_there = |path: &Path| path.symlink_metadata().is_ok();
+    if !is_there(dest) {
+        return dest.to_path_buf();
+    }
+    let is_empty = fs::read_dir(dest).is_ok_and(|mut items| items.next().is_none());
+    let folder = match own_folder && !is_empty {
+        true => dest.to_path_buf(),
+        false => default_folder(&dest.join(archive.file_name().unwrap_or_default())),
+    };
+    if is_there(&folder) { another_folder(&folder) } else { folder }
+}
+
+/// The progress of extracting and deleting. Checking the archive first counts on its own.
+struct Draining<'a> {
+    all: &'a dyn Progress,
+    is_checked: AtomicBool,
+    next: &'a (dyn Fn() + Sync),
+}
+
+impl Progress for Draining<'_> {
+    fn update(&self, done: u64, total: u64, _packed: u64) {
+        if !self.is_checked.swap(true, Ordering::Relaxed) {
+            (self.next)();
+        }
+        self.all.update(done, total, 0);
+    }
+
+    fn checking(&self, done: u64, total: u64) {
+        self.all.update(done, total, 0);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.all.cancelled()
     }
 }
 
@@ -296,21 +424,33 @@ fn in_words(skipped: Vec<Skipped>) -> Vec<(String, String)> {
 /// Runs one job at a time.
 #[derive(Clone, Default)]
 pub struct Runner {
+    pretend: Pretend,
     /// Tells the running job to stop. Empty when there is none.
     stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl Runner {
+    pub fn new(pretend: Pretend) -> Self {
+        Self { pretend, ..Self::default() }
+    }
+
     /// Starts `job` on its own thread, unless another one is running. `send` gets progress
     /// at most 10 times a second and then exactly one other event.
     pub fn start(&self, job: Job, send: impl Fn(Event) + Send + 'static) -> bool {
-        self.launch(send, |progress| job.run(progress))
+        let safe = match job {
+            Job::Drain { .. } => "What is extracted is safe. Open the archive again to continue.",
+            _ => "The original files are unchanged.",
+        };
+        let pretend = self.pretend;
+        self.launch(send, safe, move |report| job.run(report, pretend, &|| report.next()))
     }
 
-    fn launch(
+    /// `safe` says what is still there if this program has a mistake.
+    fn launch<S: Fn(Event) + Send + 'static>(
         &self,
-        send: impl Fn(Event) + Send + 'static,
-        work: impl FnOnce(&dyn Progress) -> Event + Send + 'static,
+        send: S,
+        safe: &'static str,
+        work: impl FnOnce(&Report<S>) -> Event + Send + 'static,
     ) -> bool {
         let mut current = self.current();
         if current.is_some() {
@@ -324,10 +464,7 @@ impl Runner {
             let last = catch_unwind(AssertUnwindSafe(|| work(&report)));
             let last = last.unwrap_or_else(|_| {
                 let title = "Something went wrong in zipit".to_owned();
-                Event::Failed(Message {
-                    title,
-                    detail: "The original files are unchanged.".to_owned(),
-                })
+                Event::Failed(Message { title, detail: safe.to_owned() })
             });
             let mut shown = report.shown();
             if matches!(last, Event::Finished(_) | Event::Changed(_) | Event::Checksums { .. }) {
@@ -367,7 +504,8 @@ struct Report<S> {
 
 struct Shown<S> {
     send: S,
-    started: Option<Instant>,
+    /// When, and how much was done already.
+    started: Option<(Instant, u64)>,
     last: Option<Instant>,
     at: Position,
 }
@@ -405,6 +543,15 @@ impl<S: Fn(Event) + Send> Progress for Report<S> {
     }
 }
 
+impl<S: Fn(Event)> Report<S> {
+    /// Counts from 0 again.
+    fn next(&self) {
+        let mut shown = self.shown();
+        (shown.started, shown.last, shown.at) = (None, None, Position::default());
+        (shown.send)(Event::Draining);
+    }
+}
+
 impl<S: Fn(Event)> Shown<S> {
     fn new(send: S) -> Self {
         Self { send, started: None, last: None, at: Position::default() }
@@ -412,9 +559,11 @@ impl<S: Fn(Event)> Shown<S> {
 
     fn moved(&mut self, done: u64, total: u64) {
         let now = Instant::now();
-        let started = *self.started.get_or_insert(now);
+        let (started, before) = *self.started.get_or_insert((now, done));
         (self.at.done, self.at.total) = (done.max(self.at.done), total);
-        self.at.seconds_left = seconds_left(self.at.done, total, (now - started).as_secs_f64());
+        let done = self.at.done.saturating_sub(before);
+        let total = total.saturating_sub(before);
+        self.at.seconds_left = seconds_left(done, total, (now - started).as_secs_f64());
         self.send_sometimes();
     }
 
@@ -500,7 +649,7 @@ mod tests {
         fs::remove_dir_all(&game).unwrap();
         for steps in (0..).step_by(5) {
             let job = extract_job(&archive, &game, Existing::Stop);
-            match job.run(&Stop(steps.into())) {
+            match job.run(&Stop(steps.into()), Pretend::default(), &|| ()) {
                 Event::Cancelled => {
                     let left = fs::read_dir(dir.path()).unwrap().count();
                     assert_eq!(left, 1, "after {steps} steps");
@@ -705,7 +854,11 @@ mod tests {
         let runner = Runner::default();
         let ends_with = |work: fn(&dyn Progress) -> Event| {
             let (tx, rx) = mpsc::channel();
-            assert!(runner.launch(move |event| tx.send(event).unwrap(), work));
+            assert!(runner.launch(
+                move |event| tx.send(event).unwrap(),
+                "It is safe.",
+                move |report| work(report)
+            ));
             let last = rx.recv().unwrap();
             assert!(!runner.busy());
             match last {

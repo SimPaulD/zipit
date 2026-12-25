@@ -156,7 +156,7 @@ impl LockedView {
         progress: &dyn Progress,
     ) -> zipit_core::Result<ArchiveView> {
         let archive = Archive::open_with(&self.path, password, progress)?;
-        Ok(ArchiveView {
+        let mut view = ArchiveView {
             title: self.title.clone(),
             files: files(&archive),
             bytes: archive.total_size(),
@@ -171,12 +171,14 @@ impl LockedView {
             here: self.here,
             picks: Picks::default(),
             unsaved: Unsaved::default(),
-            fixed: cant_change(&archive).map(words::cant_change),
+            fixed: None,
             folder: String::new(),
             list: 0,
             news: String::new(),
             archive: Arc::new(archive),
-        })
+        };
+        view.look();
+        Ok(view)
     }
 }
 
@@ -190,11 +192,39 @@ impl ArchiveView {
     pub fn saved(&mut self, archive: Archive) {
         self.files = files(&archive);
         self.bytes = archive.total_size();
-        self.fixed = cant_change(&archive).map(words::cant_change);
         self.archive = Arc::new(archive);
+        self.look();
         (self.picks, self.unsaved) = (Picks::default(), Unsaved::default());
         self.changed();
         self.news = "Saved. ".to_owned();
+    }
+
+    /// Extracting and deleting it ended early, and this is the archive now.
+    pub fn stopped(&mut self, archive: Archive) {
+        self.archive = Arc::new(archive);
+        self.picks = Picks::default();
+        self.look();
+    }
+
+    /// Finds out what can be done with the archive.
+    fn look(&mut self) {
+        match self.archive.rest() {
+            Some(rest) => {
+                // It can only go on where it was.
+                (self.dest, self.here) = (rest.dest.clone(), false);
+                self.fixed = Some(
+                    "What is extracted already is gone from this archive. Continue to get the rest."
+                        .to_owned(),
+                );
+            }
+            None => self.fixed = cant_change(&self.archive).map(words::cant_change),
+        }
+    }
+
+    /// How much of it is extracted, if it was stopped halfway.
+    pub fn percent(&self) -> Option<u64> {
+        let rest = self.archive.rest()?;
+        Some((rest.done as f64 / rest.total.max(1) as f64 * 100.0) as u64)
     }
 
     /// After everything that changes the list.

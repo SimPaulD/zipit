@@ -125,7 +125,14 @@
   <div class="row num"><span id="percent"></span><span class="muted" id="left"></span></div>
   <p class="muted num gap" id="so-far"></p>
   <p class="muted" data-text="note"></p>
-  <div class="foot"><button class="quiet" data-call="back">Cancel</button></div>
+  <div class="foot"><button class="quiet" data-call="back" data-text="stop">Cancel</button></div>
+</section>
+
+<section class="screen" id="tight" hidden>
+  <h1 data-text="title"></h1>
+  <p class="muted num detail" data-text="detail"></p>
+  <p class="gap" data-text="warning"></p>
+  <div class="foot"><button class="quiet" data-call="tight">Extract and delete the archive as it goes</button><button class="primary" data-call="back" data-escape data-first>Cancel</button></div>
 </section>
 
 <section class="screen" id="asking" hidden>
@@ -178,7 +185,7 @@
 
 <dialog id="stop" aria-labelledby="stop-title">
   <h2 id="stop-title"></h2>
-  <p class="muted">What is unfinished will be deleted.</p>
+  <p class="muted" id="stop-detail"></p>
   <div class="foot"><button class="quiet" data-call="stop_and_close">Stop</button><button class="primary" id="go-on" autofocus>Keep going</button></div>
 </dialog>
 

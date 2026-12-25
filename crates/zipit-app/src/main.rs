@@ -204,6 +204,11 @@ fn answer(app: State<App>, choice: Choice) {
 }
 
 #[tauri::command]
+fn tight(app: State<App>) {
+    app.session.tight();
+}
+
+#[tauri::command]
 fn back(app: State<App>) {
     app.session.back();
 }
@@ -332,8 +337,13 @@ fn set_up(
         }
     };
     let looks = test_settings().unwrap_or_else(std::env::temp_dir).join("zipit-looks");
-    let session =
-        Session::new(send, show_in_its_app, Looks::new(looks.clone()), installed && !asked);
+    let session = Session::new(
+        send,
+        show_in_its_app,
+        Looks::new(looks.clone()),
+        installed && !asked,
+        jobs::Pretend::from_environment(),
+    );
     std::thread::spawn(move || looks::clean_old(&looks));
     let start = Mutex::new(Some((start, gathering)));
     app.manage(App { session, page, start, settings_folder });
@@ -412,6 +422,7 @@ fn main() {
             view,
             test,
             answer,
+            tight,
             back,
             home,
             show_result,

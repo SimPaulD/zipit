@@ -124,6 +124,7 @@ h1 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; 
 .list .tick::before { content: ""; position: absolute; inset: -11px -12px; }
 .list .tick::after { position: absolute; inset: -2px; display: grid; place-items: center; font-size: .75rem; font-weight: 700; line-height: 1; color: var(--on-accent); }
 .list [aria-checked="true"] .tick, .list [aria-checked="mixed"] .tick { border-color: var(--accent); background: var(--accent); }
+.partly .tick { display: none; }
 .list [aria-checked="true"] .tick::after { content: "✓" / ""; }
 .list [aria-checked="mixed"] .tick::after { content: "–" / ""; }
 .list .size { color: var(--muted); }

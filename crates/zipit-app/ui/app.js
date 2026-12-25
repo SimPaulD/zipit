@@ -58,7 +58,7 @@ function show(message) {
   const first = before?.offsetParent ? before : all("[data-first]", screen).find((element) => !element.hidden);
   first?.focus({ preventScroll: true });
   if (first === password) password.select();
-  say([message.title ?? message.big, message.about, message.detail, ...(message.lines ?? [])].filter(Boolean).join(". "));
+  say([message.title ?? message.big, message.about, message.detail, message.warning, ...(message.lines ?? [])].filter(Boolean).join(". "));
 }
 
 const fill = {
@@ -68,7 +68,7 @@ const fill = {
   start({ ask }) {
     $("ask").hidden = !ask;
   },
-  open({ lock, wrong, action, fresh, canChange, changes = 0, folder, list, ...can }) {
+  open({ lock, wrong, action, fresh, canChange, changes = 0, partly = false, folder, list, ...can }) {
     const secret = lock === "names";
     $("secret").hidden = lock === "none";
     password.toggleAttribute("data-first", lock !== "none");
@@ -78,7 +78,9 @@ const fill = {
     $("cancel").hidden = changes > 0;
     $("unsaved").hidden = $("discard").hidden = changes === 0;
     $("extract").textContent = action;
-    $("test").hidden = secret || changes > 0 || action === $("test").textContent;
+    $("test").hidden = secret || partly || changes > 0 || action === $("test").textContent;
+    $("extract-to").querySelector("button").hidden = partly;
+    files.classList.toggle("partly", partly);
     $("fixed").textContent = canChange ?? "";
     $("tools").hidden = Boolean(canChange);
     $("refused").textContent = "";
@@ -196,8 +198,9 @@ function leave(save) {
   else call("leave", { save, password: null });
 }
 
-function askToStop({ title }) {
+function askToStop({ title, detail }) {
   $("stop-title").textContent = title;
+  $("stop-detail").textContent = detail;
   if (!$("stop").open) $("stop").showModal();
 }
 
@@ -315,6 +318,8 @@ files.addEventListener("scroll", () => {
 });
 /** Picks these lines to extract, or puts them back. */
 async function pick(path, rows, on) {
+  // Then it is all or nothing.
+  if (files.classList.contains("partly")) return;
   for (const row of rows) row.setAttribute("aria-checked", on);
   const mine = request;
   const answer = await call("pick", { path, on });

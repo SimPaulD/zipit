@@ -16,7 +16,7 @@ use zipit_core::words::{count, saving, size};
 use zipit_core::{Error, Existing, Mode, Originals, Password, Progress};
 
 use crate::changes::{Content, IfTaken, ToAdd, Unsaved};
-use crate::jobs::{Event, Job, Position, Runner, Summary};
+use crate::jobs::{Event, Job, Position, Pretend, Runner, Summary};
 use crate::looks::{Looks, is_harmless, origin};
 use crate::options::{Choices, Options, Problems, Type};
 use crate::picks::Picks;
@@ -25,7 +25,7 @@ use crate::start::Start;
 use crate::view::{self, ArchiveView, ChecksumView, Row, Screen, describe, title, to_pack};
 use crate::words::{Message, cant_be_opened, compared, explain, left, plain, refused};
 
-/// Everything the page can be told. All but the last four are screens.
+/// Everything the page can be told. All but `Progress` and what follows it are screens.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "is", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ToPage {
@@ -62,6 +62,8 @@ pub enum ToPage {
         can_change: Option<String>,
         /// How many changes aren't saved yet.
         changes: u64,
+        /// It was stopped halfway, and can only be continued.
+        partly: bool,
         #[serde(flatten)]
         picked: PickedLines,
         /// Which folder in it is shown.
@@ -75,6 +77,14 @@ pub enum ToPage {
         /// This may only take a moment.
         quick: bool,
         note: String,
+        /// What the button says that ends it.
+        stop: String,
+    },
+    /// There is only enough space if the archive is deleted while it is extracted.
+    Tight {
+        title: String,
+        detail: String,
+        warning: String,
     },
     /// Something exists already. The first choice is the safe one.
     Asking {
@@ -120,6 +130,8 @@ pub enum ToPage {
     /// The window was closed during work.
     AskToStop {
         title: String,
+        /// What becomes of what is done.
+        detail: String,
     },
     /// Something else is wanted, but there are changes that aren't saved.
     AskToSave {
@@ -199,6 +211,8 @@ pub struct Session(Arc<Shared>);
 enum Task {
     #[default]
     Extract,
+    /// Extract into this new folder and delete the archive on the way.
+    Drain(PathBuf),
     Test,
     /// Save the changes.
     Save,
@@ -244,6 +258,10 @@ struct State {
     /// Files with names that are taken, until it is clear what to do with them, and how many
     /// items are left out anyway.
     adding: Option<(ToAdd, u64)>,
+    /// The new folder that was offered when there wasn't enough space.
+    tight: Option<PathBuf>,
+    /// Parts of the archive are being deleted.
+    deleting: bool,
     /// What the question about unsaved changes is about.
     leaving: Option<Leaving>,
     /// What to do after saving, and how to close the window. Counts only for the saving that
@@ -271,6 +289,7 @@ impl State {
             (Screen::Open(view), _) if view.unsaved.count() > 0 => "Save changes".to_owned(),
             (_, Some(Task::Test)) => "Test".to_owned(),
             (Screen::Locked(_), None) => "Open".to_owned(),
+            _ if self.is_partly() => "Continue".to_owned(),
             (Screen::Open(view), _) => view.picks.label(view.archive.entries()),
             _ => "Extract all".to_owned(),
         }
@@ -302,6 +321,18 @@ impl State {
         }
     }
 
+    /// Whether the open archive was stopped halfway.
+    fn is_partly(&self) -> bool {
+        matches!(&self.view, Screen::Open(view) if view.archive.rest().is_some())
+    }
+
+    /// It can only be continued, and only if the user has seen that.
+    fn forget_task_if_partly(&mut self) {
+        if self.several.is_none() && self.is_partly() {
+            self.then = None;
+        }
+    }
+
     fn stop_reading(&mut self) {
         if let Some(stop) = self.reading.take() {
             stop.store(true, Ordering::Relaxed);
@@ -315,6 +346,7 @@ impl Session {
         show_file: impl Fn(&Path) -> Result<(), String> + Send + Sync + 'static,
         looks: Looks,
         ask: bool,
+        pretend: Pretend,
     ) -> Self {
         let state = State {
             view: Screen::Start,
@@ -326,6 +358,8 @@ impl Session {
             reading: None,
             asking: false,
             adding: None,
+            tight: None,
+            deleting: false,
             leaving: None,
             after: None,
             several: None,
@@ -335,7 +369,7 @@ impl Session {
         Self(Arc::new(Shared {
             send: Box::new(send),
             show_file: Box::new(show_file),
-            runner: Runner::default(),
+            runner: Runner::new(pretend),
             state: Mutex::new(state),
         }))
     }
@@ -398,7 +432,8 @@ impl Session {
         state.task = Task::Checksum;
         let title = format!("Reading {}", title(&paths));
         // Files that aren't large take only a moment.
-        self.send(ToPage::Working { title, packing: false, quick: true, note: String::new() });
+        let (note, stop) = (String::new(), "Cancel".to_owned());
+        self.send(ToPage::Working { title, packing: false, quick: true, note, stop });
         let session = self.clone();
         self.0.runner.start(Job::Checksums { paths }, move |event| session.heard(event, false));
     }
@@ -492,6 +527,7 @@ impl Session {
         self.beside(state, title, look, move |session, state, found| match found {
             Ok(screen) => {
                 (state.view, state.then) = (screen, then);
+                state.forget_task_if_partly();
                 if state.lock() == Lock::None {
                     session.go_on(state);
                 } else if state.several.is_some() {
@@ -507,6 +543,7 @@ impl Session {
 
     /// Does what zipit was started for, or shows the archive.
     fn go_on(&self, state: &mut State) {
+        state.forget_task_if_partly();
         match state.then.take() {
             Some(task) => {
                 state.task = task;
@@ -620,6 +657,9 @@ impl Session {
             Screen::Open(view) => ToPage::Open {
                 title: view.title.clone(),
                 about: match view.unsaved.count() {
+                    _ if let Some(percent) = view.percent() => {
+                        format!("Partly extracted, {percent}%")
+                    }
                     0 => format!(
                         "{}{}, {} when extracted",
                         view.news,
@@ -635,6 +675,7 @@ impl Session {
                 fresh,
                 can_change: view.fixed.clone(),
                 changes: view.unsaved.count(),
+                partly: state.is_partly(),
                 picked: state.picked(),
                 folder: view.folder.clone(),
                 list: view.list,
@@ -649,6 +690,7 @@ impl Session {
                 fresh,
                 can_change: None,
                 changes: 0,
+                partly: false,
                 picked: PickedLines::default(),
                 folder: String::new(),
                 list: 0,
@@ -678,7 +720,8 @@ impl Session {
     /// Picks a file or a folder to extract, or puts it back. "" is everything.
     pub fn pick(&self, path: &str, on: bool) -> Pick {
         let mut state = self.state();
-        if let Screen::Open(view) = &mut state.view {
+        let is_partly = state.is_partly();
+        if !is_partly && let Screen::Open(view) = &mut state.view {
             view.picks.set(path, on);
         }
         Pick { action: state.action(), picked: state.picked() }
@@ -880,6 +923,7 @@ impl Session {
         match &self.state().view {
             Screen::Start | Screen::Locked(_) | Screen::Checksum(_) => None,
             Screen::Pack(view) => Some(Dest::Archive(view.dest.clone())),
+            Screen::Open(view) if view.archive.rest().is_some() => None,
             Screen::Open(view) => Some(Dest::Folder(view.dest.clone())),
         }
     }
@@ -890,6 +934,7 @@ impl Session {
         match &mut state.view {
             Screen::Start | Screen::Locked(_) | Screen::Checksum(_) => return,
             Screen::Pack(view) => view.dest = view.options.use_name(path),
+            Screen::Open(view) if view.archive.rest().is_some() => return,
             Screen::Open(view) => {
                 (view.dest, view.here) = (own_folder(path, &view.title), false);
             }
@@ -967,12 +1012,30 @@ impl Session {
         }
     }
 
+    /// Extracts and deletes the archive on the way, as it was offered.
+    pub fn tight(&self) {
+        let mut state = self.state();
+        if state.asking
+            && let Some(dest) = state.tight.take()
+        {
+            (state.asking, state.task) = (false, Task::Drain(dest));
+            self.work(&mut state, None);
+        }
+    }
+
     /// `choice` is the answer if files exist already.
     fn work(&self, state: &mut State, choice: Option<Choice>) {
         if self.0.runner.busy() || state.reading.is_some() {
             return;
         }
-        let (mut quick, mut note) = (false, "");
+        (state.tight, state.deleting) = (None, false);
+        if let (Task::Extract, None, Screen::Open(view)) =
+            (&state.task, &state.several, &state.view)
+            && let Some(rest) = view.archive.rest()
+        {
+            (state.task, state.deleting) = (Task::Drain(rest.dest.clone()), true);
+        }
+        let (mut quick, mut note, mut stop) = (false, "", "Cancel");
         let (job, title, packing) = match &mut state.view {
             Screen::Start | Screen::Locked(_) | Screen::Checksum(_) => return,
             Screen::Pack(view) => {
@@ -1010,6 +1073,17 @@ impl Session {
                 match &state.task {
                     Task::Checksum => return,
                     Task::Extract => (extract, format!("Extracting {title}"), false),
+                    Task::Drain(dest) => {
+                        stop = "Stop";
+                        let job = Job::Drain { archive, dest: dest.clone() };
+                        if state.deleting {
+                            note = DELETED;
+                            (job, format!("Extracting {title}"), false)
+                        } else {
+                            note = "Nothing is deleted before everything in it has been checked.";
+                            (job, format!("Checking {title}"), false)
+                        }
+                    }
                     Task::Test => (Job::Test { archive }, format!("Testing {title}"), false),
                     Task::Save => {
                         // Small archives take only a moment.
@@ -1017,6 +1091,12 @@ impl Session {
                         let changes = view.unsaved.to_save(archive.entries());
                         let mode = state.packing.into();
                         (Job::Change { archive, changes, mode }, format!("Saving {title}"), false)
+                    }
+                    Task::View(_) if archive.rest().is_some() => {
+                        return self.failed(Message {
+                            title: "Continue extracting first to open it".to_owned(),
+                            detail: "Its data may be gone from the archive already.".to_owned(),
+                        });
                     }
                     Task::View(path) => {
                         let path = match view.unsaved.content(archive.entries(), path) {
@@ -1054,7 +1134,8 @@ impl Session {
                 }
             }
         };
-        self.send(ToPage::Working { title, packing, quick, note: note.to_owned() });
+        let (note, stop) = (note.to_owned(), stop.to_owned());
+        self.send(ToPage::Working { title, packing, quick, note, stop });
         let session = self.clone();
         self.0.runner.start(job, move |event| session.heard(event, packing));
     }
@@ -1067,6 +1148,41 @@ impl Session {
         let mut to_show = None;
         match event {
             Event::Progress(_) => {}
+            Event::Draining => {
+                // The job goes on.
+                state.deleting = true;
+                let Screen::Open(view) = &state.view else { return };
+                return self.send(ToPage::Working {
+                    title: format!("Extracting {}", view.title),
+                    packing: false,
+                    quick: false,
+                    note: DELETED.to_owned(),
+                    stop: "Stop".to_owned(),
+                });
+            }
+            Event::Tight { .. } if state.closing.is_some() => {}
+            Event::Tight { needed, free, .. } if state.several.is_some() => {
+                self.failed_one(&mut state, explain(&Error::NotEnoughSpace { needed, free }));
+            }
+            Event::Tight { needed, free, with_deleting, dest } => {
+                (state.asking, state.tight) = (true, Some(dest));
+                self.send(tight(needed, free, with_deleting));
+            }
+            Event::Stopped { archive, mut problem } => {
+                match (archive, &mut state.view) {
+                    (Ok(archive), Screen::Open(view)) => view.stopped(archive),
+                    (Err(message), _) => {
+                        state.view = Screen::Start;
+                        problem = problem.or(Some(message));
+                    }
+                    _ => {}
+                }
+                match problem {
+                    _ if state.closing.is_some() => {}
+                    Some(problem) => self.failed(problem),
+                    None => self.show(&state),
+                }
+            }
             Event::View(path) => {
                 self.show(&state);
                 to_show = Some(path);
@@ -1197,12 +1313,20 @@ impl Session {
             // Nothing is lost.
             (_, Task::Checksum) => return true,
             (Screen::Pack(_), _) => "packing",
-            (_, Task::Extract) => "extracting",
+            (_, Task::Extract | Task::Drain(_)) => "extracting",
             (_, Task::Test) => "testing",
             (_, Task::Save) => "saving",
             (_, Task::View(_)) => "opening",
         };
-        self.send(ToPage::AskToStop { title: format!("Stop {what}?") });
+        let detail = match state.task {
+            Task::Drain(_) if state.deleting => {
+                "You can continue later. Keep the archive and the folder that ends in .zipit-part."
+            }
+            Task::Drain(_) => "Nothing of the archive is deleted yet.",
+            _ => "What is unfinished will be deleted.",
+        };
+        let title = format!("Stop {what}?");
+        self.send(ToPage::AskToStop { title, detail: detail.to_owned() });
         false
     }
 
@@ -1223,6 +1347,22 @@ impl Session {
             drop(state);
             then();
         }
+    }
+}
+
+const DELETED: &str = "The archive is deleted as it goes.";
+
+fn tight(needed: u64, free: u64, with_deleting: u64) -> ToPage {
+    let [needed, free, less] = [needed, free, with_deleting].map(size);
+    ToPage::Tight {
+        title: "There isn't enough space".to_owned(),
+        detail: format!(
+            "{needed} needed, {free} free. zipit can delete the archive bit by bit while it \
+             extracts. Then {less} is enough."
+        ),
+        warning: "At the end the archive is gone, and not in the recycle bin. If you stop \
+                  halfway, you can continue later."
+            .to_owned(),
     }
 }
 
@@ -1373,6 +1513,9 @@ fn done(summary: Summary) -> ToPage {
     } else if files > 0 {
         lines.push("Checked: every extracted file is exactly as it was packed.".to_owned());
     }
+    if summary.deleted {
+        lines.push("The archive is deleted.".to_owned());
+    }
     if let Some(old) = summary.not_replaced {
         let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
         let (old, new) = (name(&old), name(&path));
@@ -1460,6 +1603,10 @@ mod tests {
 
     impl Page {
         fn new() -> Self {
+            Self::with(Pretend::default())
+        }
+
+        fn with(pretend: Pretend) -> Self {
             let (tx, told) = channel();
             let (show, shown) = channel();
             let looks = tempfile::tempdir().unwrap();
@@ -1470,7 +1617,7 @@ mod tests {
                 let is_known = path.extension().is_some_and(|ending| ending != "psd");
                 is_known.then_some(()).ok_or("no app (os error 1155)".to_owned())
             };
-            let session = Session::new(send, show, Looks::new(looks.path().into()), false);
+            let session = Session::new(send, show, Looks::new(looks.path().into()), false, pretend);
             Self { session, told, shown, dir: tempfile::tempdir().unwrap(), looks }
         }
 
@@ -1573,6 +1720,7 @@ mod tests {
             packing: true,
             quick: false,
             note: String::new(),
+            stop: "Cancel".into(),
         };
         assert_eq!(page.next(), working);
         let ToPage::Done { big, about, percent, lines, left_out } = page.next() else { panic!() };
@@ -1611,6 +1759,7 @@ mod tests {
             packing: false,
             quick: false,
             note: String::new(),
+            stop: "Cancel".into(),
         };
         assert_eq!(page.next(), working);
         let ToPage::Done { big, about, percent, lines, .. } = page.next() else { panic!() };
@@ -1806,7 +1955,13 @@ mod tests {
                 let title = format!("Extracting {name}, {} of 3", at + 1);
                 assert_eq!(
                     page.next(),
-                    ToPage::Working { title, packing: false, quick: false, note: String::new() }
+                    ToPage::Working {
+                        title,
+                        packing: false,
+                        quick: false,
+                        note: String::new(),
+                        stop: "Cancel".into()
+                    }
                 );
             }
         }
@@ -1856,7 +2011,13 @@ mod tests {
         begin();
         // It isn't finished yet, and dropped files can't get in between.
         assert!(!page.session.may_close());
-        assert_eq!(page.next(), ToPage::AskToStop { title: "Stop extracting?".into() });
+        assert_eq!(
+            page.next(),
+            ToPage::AskToStop {
+                title: "Stop extracting?".into(),
+                detail: "What is unfinished will be deleted.".into()
+            }
+        );
         page.session.open(vec![page.path("src")]);
         page.session.answer(Choice::KeepMine);
         let ToPage::Done { about, lines, .. } = page.after_working() else { panic!() };
@@ -1968,7 +2129,13 @@ mod tests {
         assert!(page.session.may_close());
         page.slow();
         assert!(!page.session.may_close());
-        assert_eq!(page.next(), ToPage::AskToStop { title: "Stop packing?".into() });
+        assert_eq!(
+            page.next(),
+            ToPage::AskToStop {
+                title: "Stop packing?".into(),
+                detail: "What is unfinished will be deleted.".into()
+            }
+        );
         let (tx, rx) = channel();
         page.session.stop_and(move || tx.send(()).unwrap());
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2272,6 +2439,7 @@ mod tests {
             packing: false,
             quick: true,
             note: String::new(),
+            stop: "Cancel".into(),
         };
         assert_eq!(page.next(), working);
         assert!(matches!(page.next(), ToPage::Open { fresh: false, .. }));
@@ -2391,7 +2559,13 @@ mod tests {
         let title = format!("Testing {name}");
         assert_eq!(
             page.next(),
-            ToPage::Working { title, packing: false, quick: false, note: String::new() }
+            ToPage::Working {
+                title,
+                packing: false,
+                quick: false,
+                note: String::new(),
+                stop: "Cancel".into()
+            }
         );
         page.next()
     }
@@ -2480,8 +2654,13 @@ mod tests {
     fn the_start_screen_asks_until_there_is_an_answer() {
         let (tx, told) = channel();
         let looks = Looks::new(PathBuf::new());
-        let session =
-            Session::new(move |message| tx.send(message).unwrap(), |_| Ok(()), looks, true);
+        let session = Session::new(
+            move |message| tx.send(message).unwrap(),
+            |_| Ok(()),
+            looks,
+            true,
+            Pretend::default(),
+        );
         session.begin(Start::Empty);
         assert_eq!(told.recv(), Ok(ToPage::Start { ask: true }));
         session.home();
@@ -2885,10 +3064,321 @@ mod tests {
         page.session.go(Packing::Max, None);
         assert!(matches!(page.next(), ToPage::Working { .. }));
         assert!(!page.session.may_close());
-        assert_eq!(page.next(), ToPage::AskToStop { title: "Stop saving?".into() });
+        assert_eq!(
+            page.next(),
+            ToPage::AskToStop {
+                title: "Stop saving?".into(),
+                detail: "What is unfinished will be deleted.".into()
+            }
+        );
         page.session.back();
         assert_eq!(page.changed().0, 1);
         assert!(fs::read(page.path("x.zipit")).unwrap() == before);
         assert_eq!(page.names().len(), 2);
+    }
+
+    const PLENTY: u64 = 400_000_000;
+
+    /// Extracting seems to need 9 GB, and this much is free.
+    fn full(free: u64) -> Pretend {
+        Pretend { space: Some((9_000_000_000, free)), round: Some(1) }
+    }
+
+    fn no_space(free: &str) -> ToPage {
+        let detail = format!("8.4 GB needed, {free} free.");
+        ToPage::Failed { title: "There isn't enough space".into(), detail }
+    }
+
+    fn working(title: &str, note: &str, stop: &str) -> ToPage {
+        let [title, note, stop] = [title, note, stop].map(str::to_owned);
+        ToPage::Working { title, packing: false, quick: false, note, stop }
+    }
+
+    const UNTOUCHED: &str = "Nothing is deleted before everything in it has been checked.";
+
+    /// Stops extracting and deleting after one file, like a power cut.
+    fn stop_halfway(archive: &Path, password: Option<&str>, dest: &Path) {
+        use zipit_core::drain::{After, Settings, drain_with};
+        let archive = Archive::open(archive).unwrap();
+        if let Some(password) = password {
+            archive.unlock(&Password::new(password.to_owned())).unwrap();
+        }
+        let stop_at = Some((0, After::Free));
+        let settings = Settings { round: 1, stop_at, ..Settings::default() };
+        drain_with(&archive, dest, false, &(), &settings).unwrap_err();
+    }
+
+    #[test]
+    fn with_too_little_space_it_offers_to_delete_on_the_way() {
+        let page = Page::with(full(PLENTY));
+        page.write("src/a.txt", &[b'a'; 3000]);
+        page.write("src/b.txt", b"b");
+        page.archive("src", "x.zipit");
+        page.open(&["x.zipit"]);
+        let offer = page.go(Packing::Balanced);
+        let ToPage::Tight { title, detail, warning } = &offer else { panic!("{offer:?}") };
+        assert_eq!(title, "There isn't enough space");
+        assert_eq!(
+            detail,
+            "8.4 GB needed, 381.5 MB free. zipit can delete the archive bit by bit while it \
+             extracts. Then 256.0 MB is enough."
+        );
+        assert_eq!(
+            warning,
+            "At the end the archive is gone, and not in the recycle bin. If you stop halfway, \
+             you can continue later."
+        );
+        page.session.back();
+        assert!(matches!(page.next(), ToPage::Open { partly: false, .. }));
+        // Too late.
+        page.session.tight();
+        assert!(!page.session.0.runner.busy());
+        let mut names = page.names();
+        names.sort();
+        assert_eq!(names, ["src", "x.zipit"]);
+
+        assert_eq!(page.go(Packing::Balanced), offer);
+        page.session.tight();
+        assert_eq!(page.next(), working("Checking x.zipit", UNTOUCHED, "Stop"));
+        assert_eq!(page.next(), working("Extracting x.zipit", DELETED, "Stop"));
+        let ToPage::Done { big, about, percent, lines, left_out } = page.next() else { panic!() };
+        assert_eq!((&*big, &*about, percent), ("2.9 KB", "2 files extracted", None));
+        let checked = "Checked: every extracted file is exactly as it was packed.";
+        assert_eq!(lines, [checked, "The archive is deleted."]);
+        assert_eq!(left_out, []);
+        assert_eq!(page.session.result(), Some(page.path("x")));
+        assert_eq!(fs::read(page.path("x/b.txt")).unwrap(), b"b");
+        assert!(!page.path("x.zipit").exists());
+    }
+
+    #[test]
+    fn it_isnt_offered_when_it_cant_work() {
+        let page = Page::with(full(PLENTY));
+        page.write("src/a.txt", b"12");
+        page.write("src/b.txt", b"b");
+        page.archive("src", "x.zipit");
+        page.archive("src", "y.zipit");
+        let options =
+            PackOptions { kind: zipit_core::PackKind::TarGz, ..PackOptions::new(Mode::Fast) };
+        pack(&[page.path("src")], &page.path("x.tar.gz"), &options, &()).unwrap();
+        page.open(&["x.tar.gz"]);
+        assert_eq!(page.go(Packing::Balanced), no_space("381.5 MB"));
+        page.open(&["x.zipit"]);
+        page.session.pick("a.txt", true);
+        assert_eq!(page.go(Packing::Balanced), no_space("381.5 MB"));
+        let all = ["x.zipit", "y.zipit"].map(|name| page.path(name));
+        page.session.begin(Start::ExtractToFolder(all.to_vec()));
+        page.next();
+        assert!(matches!(page.after_working(), ToPage::Reading { .. }));
+        let ToPage::Failed { title, detail } = page.after_working() else { panic!() };
+        assert_eq!(title, "Nothing was extracted");
+        assert_eq!(detail.matches("There isn't enough space").count(), 2, "{detail}");
+        assert!(!detail.contains("delete"), "{detail}");
+
+        let page = Page::with(full(1000));
+        page.write("src/a.txt", b"12");
+        page.archive("src", "x.zipit");
+        page.open(&["x.zipit"]);
+        assert_eq!(page.go(Packing::Balanced), no_space("1000 B"));
+    }
+
+    #[test]
+    fn a_taken_folder_name_gets_a_number() {
+        let page = Page::with(full(PLENTY));
+        page.write("src/a.txt", b"a");
+        page.write("Game v1.2/mine.txt", b"mine");
+        page.archive("src", "Game v1.2.zipit");
+        page.open(&["Game v1.2.zipit"]);
+        assert!(matches!(page.go(Packing::Balanced), ToPage::Tight { .. }));
+        page.session.tight();
+        page.next();
+        assert!(matches!(page.after_working(), ToPage::Done { .. }));
+        assert_eq!(page.session.result(), Some(page.path("Game v1.2 (2)")));
+        assert!(page.path("Game v1.2 (2)/a.txt").is_file());
+        assert_eq!(fs::read_dir(page.path("Game v1.2")).unwrap().count(), 1);
+
+        // It never goes between other files, and a chosen empty folder is used.
+        page.archive("src", "x.zipit");
+        page.session.begin(Start::ExtractHere(vec![page.path("x.zipit")]));
+        page.next();
+        assert!(matches!(page.after_working(), ToPage::Tight { .. }));
+        page.session.back();
+        page.next();
+        fs::create_dir(page.path("empty")).unwrap();
+        fs::remove_file(page.path("x.zipit")).unwrap();
+        for (chosen, wanted) in [(None, "x"), (Some("empty"), "empty/x")] {
+            page.archive("src", "x.zipit");
+            match chosen {
+                None => {
+                    page.session.begin(Start::ExtractHere(vec![page.path("x.zipit")]));
+                    page.next();
+                }
+                Some(folder) => {
+                    page.open(&["x.zipit"]);
+                    page.session.set_dest(page.path(folder));
+                    page.next();
+                    page.session.go(Packing::Balanced, None);
+                }
+            }
+            assert!(matches!(page.after_working(), ToPage::Tight { .. }));
+            page.session.tight();
+            page.next();
+            assert!(matches!(page.after_working(), ToPage::Done { .. }));
+            assert_eq!(page.session.result(), Some(page.path(wanted)));
+            assert!(page.path(wanted).join("a.txt").is_file());
+        }
+    }
+
+    #[test]
+    fn a_partly_extracted_archive_can_only_be_continued() {
+        let page = Page::new();
+        page.write("src/a.txt", &noise("a", 3_000_000));
+        page.write("src/b.txt", &noise("b", 3_000_000));
+        page.archive("src", "x.zipit");
+        fs::copy(page.path("x.zipit"), page.path("whole.zipit")).unwrap();
+        stop_halfway(&page.path("x.zipit"), None, &page.path("new"));
+        let all = [Start::ExtractHere, Start::ExtractToFolder, Start::Test, Start::Open];
+        for start in all {
+            page.session.begin(start(vec![page.path("x.zipit")]));
+            page.next();
+            let ToPage::Open { about, dest, action, can_change, partly, changes, .. } = page.next()
+            else {
+                panic!()
+            };
+            let percent = about.strip_prefix("Partly extracted, ").unwrap();
+            let percent: u32 = percent.strip_suffix('%').unwrap().parse().unwrap();
+            assert!((1..100).contains(&percent), "{about}");
+            assert_eq!((&*action, partly, changes), ("Continue", true, 0));
+            assert_eq!(Path::new(&dest), page.path("new"));
+            let reason = "What is extracted already is gone from this archive. Continue to get \
+                          the rest.";
+            assert_eq!(can_change.unwrap(), reason);
+        }
+        // Its list can still be looked at, and that is all.
+        assert_eq!(page.session.rows("", 0).len(), 2);
+        assert_eq!(page.session.pick("a.txt", true).action, "Continue");
+        assert_eq!(page.session.rows("", 0)[0].picked, Picked::None);
+        assert_eq!(page.session.delete(Some("a.txt")), "");
+        assert_eq!(page.session.dest(), None);
+        page.session.set_dest(page.path("other"));
+        page.session.view("a.txt".to_owned(), None);
+        let ToPage::Failed { title, .. } = page.next() else { panic!() };
+        assert_eq!(title, "Continue extracting first to open it");
+        page.session.back();
+        assert!(matches!(page.next(), ToPage::Open { changes: 0, .. }));
+        page.session.test(None);
+        let ToPage::Failed { title, detail } = page.after_working() else { panic!() };
+        assert_eq!(title, "This archive is partly extracted");
+        assert!(detail.contains("new.zipit-part"), "{detail}");
+
+        // It isn't one of many, because the others go into folders of their own.
+        let both = ["x.zipit", "whole.zipit"].map(|name| page.path(name));
+        page.session.begin(Start::ExtractToFolder(both.to_vec()));
+        page.next();
+        assert!(matches!(page.after_working(), ToPage::Reading { .. }));
+        let ToPage::Done { left_out, .. } = page.after_working() else { panic!() };
+        assert_eq!(left_out.len(), 1);
+        assert!(left_out[0].1.contains("partly extracted"), "{left_out:?}");
+
+        page.open(&["x.zipit"]);
+        page.session.go(Packing::Balanced, None);
+        assert_eq!(page.next(), working("Extracting x.zipit", DELETED, "Stop"));
+        let done = page.next();
+        assert!(matches!(done, ToPage::Done { .. }), "{done:?}");
+        assert_eq!(page.session.result(), Some(page.path("new")));
+        zipit_testkit::compare_trees(&page.path("src"), &page.path("new")).unwrap();
+        assert!(!page.path("x.zipit").exists());
+    }
+
+    #[test]
+    fn stopping_keeps_what_is_done() {
+        let page = Page::with(Pretend { round: Some(4 << 20), ..full(2 * PLENTY) });
+        page.write("src/large", &noise("large", 200 << 20));
+        page.archive("src", "x.zipit");
+        page.open(&["x.zipit"]);
+        assert!(matches!(page.go(Packing::Balanced), ToPage::Tight { .. }));
+        // Nothing is lost while it is only checked.
+        page.session.tight();
+        assert_eq!(page.next(), working("Checking x.zipit", UNTOUCHED, "Stop"));
+        while !matches!(page.told.recv().unwrap(), ToPage::Working { .. }) {}
+        let ask = |deleting: bool| {
+            assert!(!page.session.may_close());
+            loop {
+                match page.told.recv().unwrap() {
+                    ToPage::AskToStop { title, detail } => {
+                        assert_eq!(title, "Stop extracting?");
+                        let part = "Keep the archive and the folder that ends in .zipit-part.";
+                        assert_eq!(detail.contains(part), deleting, "{detail}");
+                        return;
+                    }
+                    ToPage::Progress { .. } => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        ask(true);
+        // A few rounds are done.
+        let is_far = |message| matches!(message, ToPage::Progress { read, .. } if read > 15.0);
+        while !is_far(page.told.recv().unwrap()) {}
+        page.session.back();
+        let ToPage::Open { about, action, partly, .. } = page.next() else { panic!() };
+        assert_eq!((&*action, partly), ("Continue", true), "{about}");
+        assert!(page.path("x.zipit-part").is_dir());
+
+        // Closing waits until everything is safe.
+        page.session.go(Packing::Balanced, None);
+        assert_eq!(page.next(), working("Extracting x.zipit", DELETED, "Stop"));
+        ask(true);
+        let (tx, rx) = channel();
+        page.session.stop_and(move || tx.send(()).unwrap());
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(!page.session.0.runner.busy());
+        assert!(page.told.try_iter().all(|message| matches!(message, ToPage::Progress { .. })));
+
+        assert!(matches!(page.open(&["x.zipit"]), ToPage::Open { partly: true, .. }));
+        assert!(matches!(page.go(Packing::Balanced), ToPage::Done { .. }));
+        zipit_testkit::compare_trees(&page.path("src"), &page.path("x")).unwrap();
+        assert!(!page.path("x.zipit").exists());
+    }
+
+    #[test]
+    fn a_locked_rest_asks_for_its_password() {
+        let page = Page::new();
+        page.write("src/a.txt", &noise("a", 3_000_000));
+        page.write("src/b.txt", &noise("b", 3_000_000));
+        let options = PackOptions {
+            kind: zipit_core::PackKind::Zip,
+            password: Some(Password::new(PASSWORDS[0].to_owned())),
+            ..PackOptions::new(Mode::Fast)
+        };
+        pack(&[page.path("src")], &page.path("x.zip"), &options, &()).unwrap();
+        stop_halfway(&page.path("x.zip"), Some(PASSWORDS[0]), &page.path("x"));
+        page.session.begin(Start::Test(vec![page.path("x.zip")]));
+        page.next();
+        let ToPage::Open { lock, action, partly, .. } = page.next() else { panic!() };
+        assert_eq!((lock, &*action, partly), (Lock::Files, "Continue", true));
+        assert!(matches!(page.unlock(PASSWORDS[1]), ToPage::Open { wrong: true, .. }));
+        assert_eq!(page.unlock(PASSWORDS[0]), working("Extracting x.zip", DELETED, "Stop"));
+        assert!(matches!(page.next(), ToPage::Done { .. }));
+        zipit_testkit::compare_trees(&page.path("src"), &page.path("x")).unwrap();
+    }
+
+    #[test]
+    fn a_missing_folder_is_never_called_useless() {
+        let page = Page::new();
+        page.write("src/a.txt", &noise("a", 3_000_000));
+        page.write("src/b.txt", &noise("b", 3_000_000));
+        page.archive("src", "x.zipit");
+        stop_halfway(&page.path("x.zipit"), None, &page.path("x"));
+        fs::rename(page.path("x.zipit-part"), page.path("moved")).unwrap();
+        page.open(&["x.zipit"]);
+        let ToPage::Failed { title, detail } = page.go(Packing::Balanced) else { panic!() };
+        assert_eq!(title, "The drive or folder disappeared");
+        assert!(detail.ends_with("Once it is back, open the archive to continue."), "{detail}");
+        assert!(!detail.contains("can be deleted"), "{detail}");
+        page.session.back();
+        assert!(matches!(page.next(), ToPage::Open { partly: true, .. }));
+        fs::rename(page.path("moved"), page.path("x.zipit-part")).unwrap();
+        assert!(matches!(page.go(Packing::Balanced), ToPage::Done { .. }));
     }
 }

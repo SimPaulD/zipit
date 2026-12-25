@@ -64,18 +64,23 @@ fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
 
 impl App {
     fn start(dir: &Path, args: &[&OsStr]) -> Self {
-        Self::start_all(dir, &[args])
+        Self::start_all(dir, &[args], &[])
+    }
+
+    fn start_with(dir: &Path, args: &[&OsStr], pretend: &[(&str, &str)]) -> Self {
+        Self::start_all(dir, &[args], pretend)
     }
 
     /// Starts one process for each of `starts`, of which all but one have to end again.
     /// `dir` holds the settings and the browser's own files.
-    fn start_all(dir: &Path, starts: &[&[&OsStr]]) -> Self {
+    fn start_all(dir: &Path, starts: &[&[&OsStr]], pretend: &[(&str, &str)]) -> Self {
         let slot = Slot::wait();
         let web = dir.join(format!("web{}", fs::read_dir(dir).unwrap().count()));
         let start = |args: &&[&OsStr]| {
             Command::new(env!("CARGO_BIN_EXE_zipit-app"))
                 .args(*args)
                 .env("ZIPIT_SETTINGS", dir.join("settings"))
+                .envs(pretend.iter().copied())
                 .env("WEBVIEW2_USER_DATA_FOLDER", &web)
                 .env(
                     "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
@@ -563,7 +568,7 @@ fn many_selected_files_open_one_window() {
     let files: Vec<_> = (0..20).map(|i| dir.write(&format!("ü {i:02}.txt"), b"12")).collect();
     let starts: Vec<[&OsStr; 2]> = files.iter().map(|f| ["--pack".as_ref(), f.as_ref()]).collect();
     let starts: Vec<&[&OsStr]> = starts.iter().map(|args| &args[..]).collect();
-    let app = App::start_all(dir.path(), &starts);
+    let app = App::start_all(dir.path(), &starts, &[]);
     app.screen("pack");
     assert_eq!(app.text("#pack h1"), "20 items");
     assert_eq!(app.text("#pack [data-text=about]"), "40 B in 20 files");
@@ -584,7 +589,7 @@ fn many_selected_archives_are_extracted_in_one_window() {
     let starts: Vec<[&OsStr; 2]> =
         archives.iter().map(|path| ["--extract-to-folder".as_ref(), path.as_ref()]).collect();
     let starts: Vec<&[&OsStr]> = starts.iter().map(|args| &args[..]).collect();
-    let app = App::start_all(dir.path(), &starts);
+    let app = App::start_all(dir.path(), &starts, &[]);
     app.screen("done");
     assert_eq!(app.text("#done [data-text=about]"), "15 files extracted from 5 archives");
     for i in 0..5 {
@@ -1285,6 +1290,66 @@ fn closing_during_work_asks_first() {
 }
 
 #[test]
+fn an_archive_is_deleted_on_the_way_if_the_user_wants_it() {
+    let dir = Folder::new();
+    let archive = dir.archive();
+    let pretend = [("ZIPIT_TEST_NEEDED", "9000000000"), ("ZIPIT_TEST_FREE", "400000000")];
+    let app = App::start_with(dir.path(), &[archive.as_ref()], &pretend);
+    app.screen("open");
+    app.click("#open .primary");
+    app.screen("tight");
+    assert_eq!(app.focus(), "Cancel");
+    let said = app.string("document.querySelector('#said').textContent");
+    assert!(said.contains("There isn't enough space") && said.contains("is gone"), "{said}");
+    app.press("Escape");
+    app.screen("open");
+    assert!(archive.exists());
+    app.click("#open .primary");
+    app.screen("tight");
+    // The smallest window with everything twice as large.
+    let size = json!({ "width": 280, "height": 210, "deviceScaleFactor": 2, "mobile": false });
+    app.send("Emulation.setDeviceMetricsOverride", size);
+    let wide = "document.querySelector('#tight').scrollWidth <= innerWidth";
+    assert_eq!(app.eval(wide), true);
+    app.press("Tab");
+    app.eval("document.querySelector('[data-call=tight]').focus()");
+    assert_eq!(app.focus(), "Extract and delete the archive as it goes");
+    app.press("Enter");
+    app.screen("done");
+    assert!(app.seen().contains("The archive is deleted."), "{}", app.seen());
+    assert!(!archive.exists());
+    assert_eq!(fs::read(dir.path().join("MyGame/readme.txt")).unwrap(), b"hello");
+}
+
+#[test]
+fn a_partly_extracted_archive_shows_only_what_is_possible() {
+    use zipit_core::drain::{After, Settings, drain_with};
+    let dir = Folder::new();
+    let archive = dir.archive();
+    let opened = Archive::open(&archive).unwrap();
+    let stop_at = Some((0, After::Note));
+    let settings = Settings { round: 1, stop_at, ..Settings::default() };
+    drain_with(&opened, &dir.path().join("MyGame"), false, &(), &settings).unwrap_err();
+    drop(opened);
+    let app = App::start(dir.path(), &[archive.as_ref()]);
+    app.screen("open");
+    app.wait("document.querySelectorAll('#files > *').length === 2");
+    let seen = app.seen();
+    assert!(seen.contains("Partly extracted, "), "{seen}");
+    for gone in ["Test", "Change", "Add files"] {
+        assert!(!seen.contains(gone), "{gone}: {seen}");
+    }
+    assert_eq!(app.focus(), "Continue");
+    app.eval("document.querySelector('#files').focus()");
+    app.press(" ");
+    app.press_with("a", 2);
+    assert_eq!(app.eval("document.querySelectorAll('[aria-checked=true]').length"), 0);
+    app.click("#open .primary");
+    app.screen("done");
+    assert!(!archive.exists());
+}
+
+#[test]
 fn progress_moves_and_can_be_heard() {
     let dir = Folder::new();
     let app = App::start(dir.path(), &[dir.slow(3).as_ref()]);
@@ -1674,7 +1739,18 @@ fn pictures() {
         ("options", "openOptions(); $('new-password').value = $('again').value = 'correct horse'; document.querySelector('[data-split=\"4 GB\"]').click()"),
         ("options-problem", "$('again').value = 'x'; $('recycle').click(); document.querySelector('[data-split=other]').click(); $('done-options').click()"),
         ("options-tar", "document.querySelector('[data-kind=tarGz]').click()"),
-        ("working", "hear({ is: 'working', title: 'Packing MyGame', packing: true, note: 'If everything is fine, the originals go to the recycle bin.' });
+        ("tight", r"hear({ is: 'tight', title: 'There isn\'t enough space', detail: '250 GB needed, 90 GB free. zipit can delete the archive bit by bit while it extracts. Then 71 GB is enough.',
+                        warning: 'At the end the archive is gone, and not in the recycle bin. If you stop halfway, you can continue later.' })"),
+        ("checking", "hear({ is: 'working', title: 'Checking MyGame.zipit', packing: false, note: 'Nothing is deleted before everything in it has been checked.', stop: 'Stop' });
+                     hear({ is: 'progress', read: 38, packed: 38, left: 'About 5 min left', soFar: '95.0 GB of 250 GB' })"),
+        ("draining", "hear({ is: 'working', title: 'Extracting MyGame.zipit', packing: false, note: 'The archive is deleted as it goes.', stop: 'Stop' });
+                     hear({ is: 'progress', read: 43, packed: 43, left: 'About 50 min left', soFar: '108 GB of 250 GB' })"),
+        ("stop-draining", "hear({ is: 'askToStop', title: 'Stop extracting?', detail: 'You can continue later. Keep the archive and the folder that ends in .zipit-part.' })"),
+        ("partly", r"$('stop').close(); hear({ is: 'open', title: 'MyGame.zipit', about: 'Partly extracted, 43%', dest: 'D:\\Games\\MyGame', action: 'Continue', lock: 'none', wrong: false, partly: true,
+                        canChange: 'What is extracted already is gone from this archive. Continue to get the rest.' })"),
+        ("deleted", "hear({ is: 'done', big: '250 GB', about: '1,204 files extracted', percent: null,
+                        lines: ['Checked: every extracted file is exactly as it was packed.', 'The archive is deleted.'], leftOut: [] })"),
+        ("working", "hear({ is: 'working', stop: 'Cancel', title: 'Packing MyGame', packing: true, note: 'If everything is fine, the originals go to the recycle bin.' });
                      hear({ is: 'progress', read: 58, packed: 38, left: 'About 5 min left', soFar: '28.0 GB packed into 18.5 GB' })"),
         ("done", "hear({ is: 'done', big: '31.8 GB', about: 'was 48.2 GB, now 34% smaller', percent: 66,
                         lines: ['Checked: every file can be restored exactly.'], leftOut: [] })"),
@@ -1698,7 +1774,7 @@ fn pictures() {
         ("failed", r"hear({ is: 'failed', title: 'There isn\'t enough space', detail: '48.2 GB needed, 12.0 GB free.' })"),
         ("settings", "hear({ is: 'start', ask: false }); menu(true)"),
         ("about", "hear({ is: 'start', ask: false }); about()"),
-        ("stop", "$('about').close(); hear({ is: 'working', title: 'Packing MyGame', packing: true, note: '' }); hear({ is: 'askToStop', title: 'Stop packing?' })"),
+        ("stop", "$('about').close(); hear({ is: 'working', title: 'Packing MyGame', packing: true, note: '', stop: 'Cancel' }); hear({ is: 'askToStop', title: 'Stop packing?', detail: 'What is unfinished will be deleted.' })"),
     ];
     for (name, script) in screens {
         app.eval(script);
