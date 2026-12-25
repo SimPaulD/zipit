@@ -11,7 +11,9 @@ use super::{
     List, NO_DATE, NO_END, NOT_ON_WINDOWS, Opened, PIECE, Password, Reader, Room, Run, TOO_BIG,
     fill, guarded, in_parallel, memory_limit, problem, tidy,
 };
+use crate::drain::steps::{Step, Steps};
 use crate::format::{Entry, EntryKind};
+use crate::other::size_in;
 use crate::{Error, Progress, Result, go_on, winfs};
 
 pub(crate) fn open(
@@ -161,6 +163,33 @@ impl Reader for SevenReader {
             }
         }
         Err(Error::WrongPassword)
+    }
+
+    /// Block by block, because a block can only be read from its start.
+    fn steps(&self, entries: &[Entry]) -> Option<Steps> {
+        let mut blocks: BTreeMap<usize, Step> = BTreeMap::new();
+        for (file, entry) in self.entries.iter().enumerate() {
+            let Some(entry) = *entry else { continue };
+            let block = self.archive.stream_map.file_block_index.get(file).copied().flatten();
+            let Some(block) = block.filter(|_| self.archive.files[file].has_stream) else {
+                continue;
+            };
+            let step = blocks.entry(block).or_default();
+            step.files.push(entry);
+            step.writes = step.writes.saturating_add(size_in(entries, entry));
+        }
+        let len = self.parts.len();
+        for (&block, step) in &mut blocks {
+            for &stream in self.archive.blocks.get(block)?.packed_streams() {
+                let (start, size) = self.packed_stream(block, stream)?;
+                step.needs.push(start.min(len)..start.saturating_add(size).min(len));
+            }
+        }
+        let mut start = [0; START as usize];
+        self.parts.read_at(&mut start, 0).ok()?;
+        let list_at = start[12..].first_chunk().map_or(0, |n| u64::from_le_bytes(*n));
+        let keep = vec![0..START.min(len), START.saturating_add(list_at).min(len)..len];
+        Some(Steps { list: blocks.into_values().collect(), keep })
     }
 
     fn read(&self, wanted: &[usize], run: &Run) -> Result<()> {

@@ -103,52 +103,11 @@ impl<'a> Sink<'a> {
             return Err(Error::OutputExists(dest.clone()));
         }
 
-        let mut skipped = Vec::new();
+        let Names { tree, mut items, mut listed_folders, mut skipped } =
+            Names::of(dest, entries, wanted, without_top, progress)?;
         let mut skip = |path: &str, reason: &str| {
             skipped.push(Skipped { path: path.into(), reason: reason.to_owned() });
         };
-        let most_folders = winfs::total_ram() / 8 / FOLDER_MEMORY;
-        let mut tree = Tree::default();
-        let mut items = Vec::new();
-        let mut listed_folders = Vec::new();
-        // Links come last, so that nothing is ever written through one.
-        let wanted = || wanted.iter().filter_map(|&i| Some((i, entries.get(i)?)));
-        let is_link = |entry: &Entry| matches!(entry.kind, EntryKind::Link { .. });
-        let ordered =
-            wanted().filter(|(_, e)| !is_link(e)).chain(wanted().filter(|(_, e)| is_link(e)));
-        for (i, entry) in ordered {
-            go_on(progress)?;
-            let name = inside(&entry.path, without_top);
-            if name.is_empty() && matches!(entry.kind, EntryKind::Dir) {
-                listed_folders.push((i, TOP));
-                continue;
-            }
-            let added = safe_join(dest, name).and_then(|path| match &entry.kind {
-                EntryKind::Dir => {
-                    listed_folders.push((i, tree.add_folder(name)?));
-                    Ok(())
-                }
-                EntryKind::Link { target, .. } if !link_stays_inside(name, target) => {
-                    Err("the link points outside the folder")
-                }
-                EntryKind::Link { .. } => {
-                    let folder = tree.add_item(name)?;
-                    items.push((i, folder, path, 0));
-                    Ok(())
-                }
-                EntryKind::File { size, .. } => {
-                    let folder = tree.add_item(name)?;
-                    items.push((i, folder, path, *size));
-                    Ok(())
-                }
-            });
-            if let Err(reason) = added {
-                skip(&entry.path, reason);
-            }
-            if tree.folders.len() as u64 > most_folders {
-                return Err(Error::NotEnoughMemory);
-            }
-        }
 
         if !is_new {
             let blocked = tree.behind_links(dest, progress)?;
@@ -566,6 +525,82 @@ impl Drop for Sink<'_> {
             let _ = fs::remove_dir(folder); // only if it is empty
         }
     }
+}
+
+/// Where everything goes, as far as the names allow it.
+#[derive(Default)]
+struct Names {
+    tree: Tree,
+    /// The files, and then the links: entry number, folder number, path and size.
+    items: Vec<(usize, u32, PathBuf, u64)>,
+    /// Entry number and folder number.
+    listed_folders: Vec<(usize, u32)>,
+    skipped: Vec<Skipped>,
+}
+
+impl Names {
+    fn of(
+        dest: &Path,
+        entries: &[Entry],
+        wanted: &[usize],
+        without_top: bool,
+        progress: &dyn Progress,
+    ) -> Result<Self> {
+        let most_folders = winfs::total_ram() / 8 / FOLDER_MEMORY;
+        let Names { mut tree, mut items, mut listed_folders, mut skipped } = Names::default();
+        // Links come last, so that nothing is ever written through one.
+        let wanted = || wanted.iter().filter_map(|&i| Some((i, entries.get(i)?)));
+        let ordered =
+            wanted().filter(|(_, e)| !is_link(e)).chain(wanted().filter(|(_, e)| is_link(e)));
+        for (i, entry) in ordered {
+            go_on(progress)?;
+            let name = inside(&entry.path, without_top);
+            if name.is_empty() && matches!(entry.kind, EntryKind::Dir) {
+                listed_folders.push((i, TOP));
+                continue;
+            }
+            let added = safe_join(dest, name).and_then(|path| match &entry.kind {
+                EntryKind::Dir => {
+                    listed_folders.push((i, tree.add_folder(name)?));
+                    Ok(())
+                }
+                EntryKind::Link { target, .. } if !link_stays_inside(name, target) => {
+                    Err("the link points outside the folder")
+                }
+                EntryKind::Link { .. } => {
+                    let folder = tree.add_item(name)?;
+                    items.push((i, folder, path, 0));
+                    Ok(())
+                }
+                EntryKind::File { size, .. } => {
+                    let folder = tree.add_item(name)?;
+                    items.push((i, folder, path, *size));
+                    Ok(())
+                }
+            });
+            if let Err(reason) = added {
+                skipped.push(Skipped { path: (&entry.path).into(), reason: reason.to_owned() });
+            }
+            if tree.folders.len() as u64 > most_folders {
+                return Err(Error::NotEnoughMemory);
+            }
+        }
+        Ok(Self { tree, items, listed_folders, skipped })
+    }
+}
+
+fn is_link(entry: &Entry) -> bool {
+    matches!(entry.kind, EntryKind::Link { .. })
+}
+
+/// The first item that can't be extracted because of its name.
+pub(crate) fn first_problem(
+    dest: &Path,
+    entries: &[Entry],
+    without_top: bool,
+) -> Result<Option<Skipped>> {
+    let all: Vec<_> = (0..entries.len()).collect();
+    Ok(Names::of(dest, entries, &all, without_top, &())?.skipped.into_iter().next())
 }
 
 /// About how many bytes a folder takes in a [`Tree`]. One name can bring a thousand.

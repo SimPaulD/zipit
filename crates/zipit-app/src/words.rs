@@ -104,6 +104,9 @@ pub fn explain(error: &Error) -> Message {
             format!("{name:?} is taken or has something in it that Windows doesn't allow."),
         ),
         Error::CantChange(why) => ("This archive can't be changed", sentence(&why.to_string())),
+        Error::CantDrain(why) => {
+            ("This archive can't be deleted on the way", sentence(&why.to_string()))
+        }
         Error::ChangedMeanwhile(path) => (
             "Another program has changed this archive",
             format!("{}\nNothing was saved. Open it again to see what is in it now.", at(path)),

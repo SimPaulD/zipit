@@ -5,6 +5,7 @@ mod change;
 pub mod checksum;
 pub mod codec;
 mod crypt;
+pub mod drain;
 mod error;
 mod extract;
 pub mod format;
@@ -23,6 +24,7 @@ mod write;
 use std::path::PathBuf;
 
 pub use change::{CantChange, Changes, cant_change, change, check_changes};
+pub use drain::{CantDrain, DrainPlan, plan_drain};
 pub use error::{Error, Result};
 pub use extract::{Archive, ExtractOptions, extract, test_archive};
 pub use originals::Originals;

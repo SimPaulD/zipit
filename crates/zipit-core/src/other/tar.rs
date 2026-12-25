@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::SystemTime;
@@ -21,7 +22,9 @@ use super::{
     CUT, Kind, List, NO_DATE, NO_END, NO_ORIGINAL, NOT_ON_WINDOWS, NOT_READABLE_YET, Opened,
     Password, Reader, Run, TAR_HEADER, fill, memory_limit, problem, tidy,
 };
+use crate::drain::steps::{Step, Steps};
 use crate::format::{Entry, EntryKind};
+use crate::other::size_in;
 use crate::{Error, Progress, Result, winfs};
 
 pub(crate) fn open(parts: Parts, kind: Kind, progress: &dyn Progress) -> Result<Opened> {
@@ -99,6 +102,8 @@ type Files = Vec<(usize, usize)>;
 /// Where everything is.
 pub(crate) struct Layout {
     files: Files,
+    /// By the number of a header, where its data is.
+    data: HashMap<usize, Range<u64>>,
     /// By entry.
     pub places: Vec<Place>,
     /// Headers that aren't about an entry, but about the archive or its top folder.
@@ -131,6 +136,7 @@ fn list<R: Read>(
     // For each entry, its header and the one with its data.
     let mut sources: Vec<(u64, Option<Header>)> = Vec::new();
     let mut nameless = Vec::new();
+    let mut data = HashMap::new();
     let (mut long_name, mut long_link) = (None, None);
     let (mut end, mut is_cut) = (0, false);
     budget.set(LONGEST_HEADER);
@@ -177,12 +183,17 @@ fn list<R: Read>(
             continue;
         }
         let mut source = Some((number, header));
+        let (is_plain, file_at) = (!kind.is_gnu_sparse(), item.raw_file_position());
         let kind = if kind.is_dir() || (kind.is_file() && is_folder) {
             EntryKind::Dir
         } else if details.is_sparse {
             list.leave_out(&path, NOT_READABLE_YET)?;
             continue;
         } else if kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse() {
+            // One with holes has more headers, and isn't as long as its size.
+            if is_plain && item.size() > 0 {
+                data.insert(number, file_at..file_at.saturating_add(item.size()));
+            }
             EntryKind::File { size: item.size(), runs: Vec::new() }
         } else if kind.is_symlink() {
             EntryKind::Link { target: link, is_dir: false }
@@ -227,7 +238,7 @@ fn list<R: Read>(
     let place =
         |(header, source): (u64, Option<Header>)| Place { header, source: source.map(|s| s.1) };
     let places = sources.into_iter().map(place).collect();
-    Ok((list, Layout { files, places, nameless }))
+    Ok((list, Layout { files, data, places, nameless }))
 }
 
 fn name_of<R: Read>(item: &tar::Entry<R>) -> Vec<u8> {
@@ -293,6 +304,26 @@ pub(crate) struct TarReader {
 impl Reader for TarReader {
     fn check(&self, _: &Password) -> Result<()> {
         Ok(())
+    }
+
+    /// The headers stay, because the list of files is read from them.
+    fn steps(&self, entries: &[Entry]) -> Option<Steps> {
+        if self.kind != Kind::Tar {
+            return None;
+        }
+        let same_header = |a: &(usize, usize), b: &(usize, usize)| a.0 == b.0;
+        let len = self.parts.len();
+        let step = |group: &[(usize, usize)]| {
+            let data = self.layout.data.get(&group[0].0);
+            Step {
+                files: group.iter().map(|&(_, entry)| entry).collect(),
+                needs: data.map(|r| r.start.min(len)..r.end.min(len)).into_iter().collect(),
+                writes: group.iter().map(|&(_, entry)| size_in(entries, entry)).sum(),
+                ..Step::default()
+            }
+        };
+        let list = self.layout.files.chunk_by(same_header).map(step).collect();
+        Some(Steps { list, keep: Vec::new() })
     }
 
     fn read(&self, wanted: &[usize], run: &Run) -> Result<()> {

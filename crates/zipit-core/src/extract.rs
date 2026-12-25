@@ -13,7 +13,8 @@ use rayon::prelude::*;
 
 use crate::codec::decompress_block;
 use crate::crypt::{Key, Place};
-use crate::format::{BlockInfo, CUT_SHORT, Entry, EntryKind, Index, read_index_with};
+use crate::drain::steps::Steps;
+use crate::format::{BlockInfo, CUT_SHORT, Entry, EntryKind, FOOTER_LEN, Index, read_index_with};
 use crate::other::parts::{Origin, Parts};
 use crate::other::{self, Opened, Reader, Run, guarded};
 use crate::safe_path::fold_case;
@@ -147,6 +148,23 @@ impl Archive {
             Content::Zipit(parts, key) => Some(((parts, key.as_ref()), &self.index)),
             Content::Other(_) => None,
         }
+    }
+
+    /// What happens in which order if the archive is freed on the way. `None` if that isn't
+    /// possible for this type.
+    pub(crate) fn steps(&self) -> Result<Option<Steps>> {
+        match &self.content {
+            Content::Other(reader) => Ok(reader.steps(self.entries())),
+            Content::Zipit(parts, _) => {
+                let list_at = list_start(parts).map_err(|e| other::problem(e).at(&self.path))?;
+                Ok(Some(Steps::of_zipit(&self.index, list_at, parts.len())))
+            }
+        }
+    }
+
+    /// The files it consists of.
+    pub(crate) fn part_paths(&self) -> Result<Vec<PathBuf>> {
+        Ok(Parts::open(&self.path)?.paths().to_vec())
     }
 
     pub(crate) fn origin(&self) -> &Origin {
@@ -409,6 +427,13 @@ pub(crate) struct Piece<'a> {
     pub entry: usize,
     pub offset: u64,
     pub data: std::result::Result<&'a [u8], &'a str>,
+}
+
+/// Where the list of files of a `.zipit` begins.
+fn list_start(parts: &Parts) -> io::Result<u64> {
+    let mut at = [0; 8];
+    read_exact_at(parts, &mut at, parts.len().saturating_sub(FOOTER_LEN))?;
+    Ok(u64::from_le_bytes(at))
 }
 
 /// Decompresses each needed block once and hands its data to every file that uses it.

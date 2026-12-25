@@ -37,6 +37,7 @@ use self::parts::Parts;
 pub use self::parts::is_part_of_archive;
 use zeroize::Zeroizing;
 
+use crate::drain::steps::Steps;
 use crate::extract::Piece;
 use crate::format::{self, Entry, EntryKind};
 use crate::program::archive_start;
@@ -228,6 +229,16 @@ pub(crate) trait Reader: Any + Send + Sync {
     ///
     /// [`Error::Damaged`] means that the files not delivered yet can't be read.
     fn read(&self, wanted: &[usize], run: &Run) -> Result<()>;
+
+    /// What happens in which order, for types whose archive can be freed on the way.
+    fn steps(&self, _entries: &[Entry]) -> Option<Steps> {
+        None
+    }
+}
+
+/// The size of a file in the archive's list.
+pub(crate) fn size_in(entries: &[Entry], entry: usize) -> u64 {
+    entries.get(entry).and_then(Entry::file_size).unwrap_or(0)
 }
 
 /// Extracting or testing once.

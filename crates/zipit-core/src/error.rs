@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::CantChange;
+use crate::{CantChange, CantDrain};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -58,6 +58,8 @@ pub enum Error {
     BadName(String),
     #[error("{0}")]
     CantChange(CantChange),
+    #[error("{0}")]
+    CantDrain(CantDrain),
     #[error("{} was changed by another program since it was opened", .0.display())]
     ChangedMeanwhile(PathBuf),
     #[error("there is nothing to pack")]

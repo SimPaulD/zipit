@@ -12,7 +12,9 @@ use super::{
     DIFFERENT_PASSWORD, LONGEST_PATH, List, NO_DATE, NO_END, NOT_ON_WINDOWS, Opened, Password,
     Reader, Room, Run, TOO_LONG, fill, guarded, in_parallel, memory_limit, problem, tidy,
 };
+use crate::drain::steps::{Step, Steps};
 use crate::format::{Entry, EntryKind};
+use crate::other::size_in;
 use crate::{Error, Progress, Result, go_on, winfs};
 
 pub(crate) fn open(mut parts: Parts, progress: &dyn Progress) -> Result<Opened> {
@@ -289,6 +291,32 @@ impl Reader for ZipReader {
             }
         }
         Err(Error::WrongPassword)
+    }
+
+    /// Everything between a file's start and the next one belongs to it. The type is known by
+    /// the first bytes, and where links lead is read when the archive is opened.
+    fn steps(&self, entries: &[Entry]) -> Option<Steps> {
+        let len = self.parts.len();
+        let list_at = self.archive.central_directory_start().min(len);
+        let mut archive = self.archive.clone();
+        let start_of = |number| Some(archive.by_index_data(number).ok()?.header_start());
+        let mut starts: Vec<_> = (0..self.archive.len()).map(start_of).collect::<Option<_>>()?;
+        starts.push(list_at);
+        starts.sort_unstable();
+        let mut files = self.files.clone();
+        files.sort_unstable_by_key(|place| place.start);
+        let step = |place: &Place| {
+            let next = starts.partition_point(|&start| start <= place.start);
+            let end = starts.get(next).copied().unwrap_or(list_at).min(list_at);
+            Step {
+                files: vec![place.entry],
+                needs: vec![place.start.min(end)..end],
+                writes: size_in(entries, place.entry),
+                ..Step::default()
+            }
+        };
+        let keep = vec![0..4.min(len), list_at..len];
+        Some(Steps { list: files.iter().map(step).collect(), keep })
     }
 
     fn read(&self, wanted: &[usize], run: &Run) -> Result<()> {

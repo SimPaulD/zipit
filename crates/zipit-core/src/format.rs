@@ -36,7 +36,7 @@ pub const MAX_BLOCK_RAW: u32 = 64 << 20;
 pub(crate) const HEADER_LEN: u64 = 16;
 /// The header and the settings for a password.
 pub(crate) const LOCKED_START: usize = HEADER_LEN as usize + Settings::LEN;
-const FOOTER_LEN: u64 = 48;
+pub(crate) const FOOTER_LEN: u64 = 48;
 /// About how many bytes each item takes in memory, here and later while extracting.
 /// A tiny hostile archive could otherwise fill the memory with its lists.
 const BLOCK_MEMORY: u64 = 64;
