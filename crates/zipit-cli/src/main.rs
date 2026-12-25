@@ -12,13 +12,17 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use zipit_core::checksum::{Checksums, Match, checksums};
+use zipit_core::drain::{After, Settings, drain_with};
 use zipit_core::format::{Entry, EntryKind};
-use zipit_core::names::{default_archive, default_folder, from_shell, has_double_folder};
+use zipit_core::names::{
+    another_folder, default_archive, default_folder, from_shell, has_double_folder,
+};
 use zipit_core::winfs::read_hidden_line;
 use zipit_core::words::{count, part_size, saving, size};
 use zipit_core::{
     Archive, Changes, Error, Existing, ExtractOptions, Mode, Originals, PackKind, PackOptions,
-    Password, Progress, Skipped, cant_change, change, extract, pack, starter, test_archive,
+    Password, Progress, Skipped, cant_change, change, extract, pack, plan_drain, starter,
+    test_archive,
 };
 
 /// Packs files and folders into small archives, and extracts archives of many types.
@@ -71,6 +75,10 @@ enum Command {
         /// Keep files that exist and extract the others
         #[arg(long, conflicts_with = "overwrite")]
         skip_existing: bool,
+        /// Delete the archive bit by bit while extracting, if there isn't enough space for both.
+        /// At the end it is gone. Goes on where it was if it was stopped
+        #[arg(long, conflicts_with_all = ["only", "overwrite", "skip_existing"])]
+        delete_as_it_goes: bool,
     },
     /// List the contents of an archive
     List { archive: PathBuf },
@@ -186,7 +194,10 @@ fn main() -> ExitCode {
             let opts = PackOptions { overwrite, split, recycle, ..PackOptions::new(mode.into()) };
             run_pack(paths, output, opts, password, exe)
         }
-        Command::Extract { archive, output, only, overwrite, skip_existing } => {
+        Command::Extract { archive, output, delete_as_it_goes: true, .. } => {
+            run_drain(&from_shell(archive), output.map(from_shell))
+        }
+        Command::Extract { archive, output, only, overwrite, skip_existing, .. } => {
             let existing = match (overwrite, skip_existing) {
                 (true, _) => Existing::Overwrite,
                 (_, true) => Existing::Skip,
@@ -423,10 +434,14 @@ fn run_extract(
     let without_top = !is_named && has_double_folder(archive.entries(), &dest);
     let what = if only.is_empty() { contents(&archive) } else { only.join(", ") };
     println!("Extracting {what} to {}", shown(&absolute(&dest)));
+    let is_all = only.is_empty() && existing == Existing::Stop;
     let only = only.iter().map(|path| path_in_archive(path)).collect();
     let bar = Bar::new();
     let options = ExtractOptions { only, without_top, existing, ..Default::default() };
-    let report = extract(&archive, &dest, &options, &bar);
+    let report = match (testing::number("NEEDED"), testing::number("FREE")) {
+        (Some(needed), Some(free)) => Err(Error::NotEnoughSpace { needed, free }),
+        _ => extract(&archive, &dest, &options, &bar),
+    };
     bar.0.finish_and_clear();
     let report = report.map_err(|e| match e {
         Error::WouldOverwrite(files) => {
@@ -438,6 +453,19 @@ fn run_extract(
         Error::OutputExists(path) => {
             Failure::Failed(format!("{} is a file, not a folder", shown(&path)))
         }
+        Error::NotEnoughSpace { needed, free } if is_all => {
+            let mut message = no_space(needed, free);
+            // If this isn't possible, there is nothing to say about it.
+            if let Ok(plan) = plan_drain(&archive, &dest, without_top)
+                && plan.needed <= free
+            {
+                let needed = size(plan.needed);
+                message += &format!(
+                    "\n--delete-as-it-goes needs only {needed}. It deletes the archive while it extracts."
+                );
+            }
+            Failure::Failed(message)
+        }
         other => explain(other, path),
     })?;
     let mut done = format!("Extracted {}, {}", count(report.files, "file"), size(report.bytes));
@@ -446,6 +474,81 @@ fn run_extract(
     }
     println!("{done}");
     Ok(report.skipped)
+}
+
+/// Extracts an archive that doesn't fit beside its files, and deletes it on the way.
+fn run_drain(path: &Path, output: Option<PathBuf>) -> Outcome {
+    let archive = open(path, true)?;
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let is_named = output.is_some();
+    let mut dest = output.unwrap_or_else(|| absolute(&default_folder(path)));
+    let without_top = !is_named && has_double_folder(archive.entries(), &dest);
+    if let Some(rest) = archive.rest() {
+        let percent = rest.done.saturating_mul(100) / rest.total.max(1);
+        println!("Going on at {percent}%, extracting to {}", shown(&rest.dest));
+    } else {
+        if !is_named && dest.symlink_metadata().is_ok() {
+            dest = another_folder(&dest);
+        }
+        let to = shown(&absolute(&dest));
+        println!("Testing {}, then extracting to {to}", contents(&archive));
+    }
+    let bar = Bar::new();
+    let free = testing::number("FREE");
+    let free = free.map(|free| move |_| free);
+    let mut settings = Settings {
+        free: free.as_ref().map(|free| free as _),
+        stop_at: testing::number("STOP").map(|round| (round as usize, After::Free)),
+        ..Default::default()
+    };
+    settings.round = testing::number("ROUND").unwrap_or(settings.round);
+    let drained = drain_with(&archive, &dest, without_top, &bar, &settings);
+    bar.0.finish_and_clear();
+    let drained = drained.map_err(|e| {
+        let is_started = archive.reopen().is_ok_and(|archive| archive.rest().is_some());
+        let failure = match e {
+            Error::OutputExists(_) => Failure::Failed(format!(
+                "{} already exists. --delete-as-it-goes needs a new folder.",
+                shown(&dest)
+            )),
+            Error::CantDrain(why) => {
+                Failure::Failed(format!("{} can't be deleted on the way: {why}", shown(path)))
+            }
+            e => explain(e, path),
+        };
+        match failure {
+            Failure::Failed(message) if is_started => Failure::Failed(format!(
+                "{message} What is extracted is safe.\n{}",
+                how_to_go_on(path)
+            )),
+            failure => failure,
+        }
+    })?;
+    let name = shown(path.file_name().map_or(path, Path::new));
+    let report = drained.report;
+    let files = count(report.files, "file");
+    println!("Extracted {files}, {}, and deleted {name}", size(report.bytes));
+    Ok(report.skipped)
+}
+
+fn how_to_go_on(path: &Path) -> String {
+    let name = shown(path);
+    let name = if name.contains(' ') { format!("\"{name}\"") } else { name };
+    format!("Go on with: zipit extract {name} --delete-as-it-goes")
+}
+
+fn no_space(needed: u64, free: u64) -> String {
+    format!("not enough free space: {} needed, {} available", size(needed), size(free))
+}
+
+/// What the tests of this program pretend. Not in the program that people get.
+mod testing {
+    pub fn number(name: &str) -> Option<u64> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        std::env::var(format!("ZIPIT_TEST_{name}")).ok()?.parse().ok()
+    }
 }
 
 /// The way archives write it, from the way people type it.
@@ -598,8 +701,9 @@ fn explain(e: Error, path: &Path) -> Failure {
     Failure::Failed(match e {
         Error::NotAnArchive => format!("{path} is not an archive zipit can open"),
         Error::Damaged(_) | Error::NewerVersion | Error::NotEnoughMemory => format!("{path}: {e}"),
-        Error::NotEnoughSpace { needed, free } => {
-            format!("not enough free space: {} needed, {} available", size(needed), size(free))
+        Error::NotEnoughSpace { needed, free } => no_space(needed, free),
+        Error::PartlyExtracted(_) => {
+            format!("{path} is partly extracted.\n{}", how_to_go_on(Path::new(&path)))
         }
         Error::PasswordNeeded => "This archive needs a password.".to_owned(),
         Error::WrongPassword => "That password is wrong.".to_owned(),
@@ -638,6 +742,11 @@ impl Bar {
 
 impl Progress for Bar {
     fn update(&self, done: u64, total: u64, _packed: u64) {
+        if !self.0.message().is_empty() {
+            // The archive was checked first.
+            self.0.set_message("");
+            self.0.reset();
+        }
         self.working(done, total);
     }
 

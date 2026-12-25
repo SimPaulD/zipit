@@ -93,6 +93,14 @@ pub fn another_name(path: &Path) -> PathBuf {
     another_name_if(path, is_free)
 }
 
+/// `name (2)`, or the next number that is free. Folders have no extension, whatever dots there
+/// are in the name.
+pub fn another_folder(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default();
+    let is_free = |path: &Path| path.symlink_metadata().is_err();
+    first_free(path, is_free, |n| [name, OsStr::new(&format!(" ({n})"))].into_iter().collect())
+}
+
 /// Like `another_name`, but `is_free` decides which one is.
 pub fn another_name_if(path: &Path, is_free: impl Fn(&Path) -> bool) -> PathBuf {
     let mut ending = OsString::new();

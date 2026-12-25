@@ -768,11 +768,12 @@ fn finished_but_not_deleted() {
 #[test]
 fn a_name_that_is_taken_meanwhile() {
     let case = Case::new("a.zipit", None, None, 6 * MIB as usize);
-    let copy = case.copy();
+    let mut copy = case.copy();
+    copy.dest.set_file_name("new v1.2");
     copy.drain(&stop_at(0, After::Free)).unwrap_err();
     fs::write(&copy.dest, "mine").unwrap();
     let drained = copy.drain(&settings()).unwrap();
-    assert_eq!(drained.dest, copy.dir.path().join("new (2)"));
+    assert_eq!(drained.dest, copy.dir.path().join("new v1.2 (2)"));
     assert_eq!(fs::read(&copy.dest).unwrap(), b"mine");
     assert_eq!(compare_trees(&case.expected, &drained.dest), Ok(()));
     clear_readonly(&drained.dest);

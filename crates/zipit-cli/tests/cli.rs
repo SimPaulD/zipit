@@ -549,3 +549,114 @@ fn a_file_is_compared_with_a_published_checksum() {
     fs::write(dir.path().join("b"), "abc").unwrap();
     assert_eq!(zipit(dir.path(), &["checksum", "a", "b", "--compare", SHA256]).0, 2);
 }
+
+/// With this much free space, as far as the program knows.
+fn zipit_tight(cwd: &Path, args: &[&str], free: u64) -> (i32, String, String) {
+    let mut command = Command::cargo_bin("zipit").unwrap();
+    let command = command.current_dir(cwd).args(args).env("ZIPIT_TEST_FREE", free.to_string());
+    let out = command.output().unwrap();
+    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+    (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
+}
+
+#[test]
+fn extract_and_delete_on_the_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = game(dir.path());
+    zipit(dir.path(), &["pack", "MyGame"]);
+    // The name is taken by the original.
+    let args = ["extract", "MyGame.zipit", "--delete-as-it-goes"];
+    let (code, out, err) = zipit(dir.path(), &args);
+    assert_eq!(code, 0, "{err}");
+    let mut lines = out.lines();
+    let first = lines.next().unwrap();
+    assert!(first.starts_with("Testing 2 files, 293.0 KB, then extracting to "), "{out}");
+    assert!(first.ends_with(r"\MyGame (2)"), "{out}");
+    let last = "Extracted 2 files, 293.0 KB, and deleted MyGame.zipit";
+    assert_eq!(lines.collect::<Vec<_>>(), [last]);
+    assert_eq!(compare_trees(&game, &dir.path().join("MyGame (2)")), Ok(()));
+    assert!(!dir.path().join("MyGame.zipit").exists());
+
+    zipit(dir.path(), &["pack", "MyGame"]);
+    let (code, _, err) = zipit(dir.path(), &[&args[..], &["-o", "MyGame"]].concat());
+    assert_eq!(code, 1);
+    assert_eq!(err, "MyGame already exists. --delete-as-it-goes needs a new folder.\n");
+    assert!(dir.path().join("MyGame.zipit").exists());
+    for other in [&["--only", "readme.txt"][..], &["--overwrite"], &["--skip-existing"]] {
+        assert_eq!(zipit(dir.path(), &[&args[..], other].concat()).0, 2, "{other:?}");
+    }
+}
+
+#[test]
+fn too_little_space_mentions_it() {
+    let dir = tempfile::tempdir().unwrap();
+    game(dir.path());
+    let (few, enough) = (200_000, 400_000_000);
+    fs::write(dir.path().join("MyGame/large.bin"), noise("x", 1_000_000)).unwrap();
+    for name in ["a.zipit", "a.tar.gz"] {
+        zipit(dir.path(), &["pack", "MyGame", "-o", name]);
+    }
+    let folder = std::path::absolute(dir.path()).unwrap();
+    let listing = || fs::read_dir(&folder).unwrap().count();
+    let before = listing();
+    // The test makes the files look larger, because the reserve alone is 256 MB.
+    let tight = |args: &[&str], free| {
+        let mut command = Command::cargo_bin("zipit").unwrap();
+        command.current_dir(dir.path()).args(args).env("ZIPIT_TEST_FREE", free);
+        let out = command.env("ZIPIT_TEST_NEEDED", "9000000000").output().unwrap();
+        (out.status.code().unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (code, err) = tight(&["extract", "a.zipit"], enough.to_string());
+    assert_eq!(code, 1);
+    assert_eq!(
+        err,
+        "not enough free space: 8.4 GB needed, 381.5 MB available\n\
+         --delete-as-it-goes needs only 257.3 MB. It deletes the archive while it extracts.\n"
+    );
+    let plain = |free: &str| format!("not enough free space: 8.4 GB needed, {free} available\n");
+    let (_, err) = tight(&["extract", "a.zipit"], few.to_string());
+    assert_eq!(err, plain("195.3 KB"));
+    let (_, err) = tight(&["extract", "a.tar.gz"], enough.to_string());
+    assert_eq!(err, plain("381.5 MB"));
+    let (_, err) = tight(&["extract", "a.zipit", "--only", "MyGame"], enough.to_string());
+    assert!(!err.contains("--delete"), "{err}");
+    let (code, _, err) =
+        zipit_tight(dir.path(), &["extract", "a.zipit", "--delete-as-it-goes"], few);
+    assert_eq!(code, 1);
+    assert_eq!(err, "not enough free space: 257.3 MB needed, 195.3 KB available\n");
+    let (code, _, err) = zipit(dir.path(), &["extract", "a.tar.gz", "--delete-as-it-goes"]);
+    assert_eq!(code, 1);
+    assert!(err.starts_with("a.tar.gz can't be deleted on the way: this type is one"), "{err}");
+    assert_eq!(listing(), before);
+}
+
+#[test]
+fn a_partly_extracted_archive_explains_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = game(dir.path());
+    fs::write(game.join("large.bin"), noise("large", 9_000_000)).unwrap();
+    zipit(dir.path(), &["pack", "MyGame", "-o", "My Game.zipit", "-m", "fast"]);
+    let stop = |args: &[&str]| {
+        let mut command = Command::cargo_bin("zipit").unwrap();
+        command.current_dir(dir.path()).args(args).env("ZIPIT_TEST_ROUND", "1");
+        let out = command.env("ZIPIT_TEST_STOP", "1").output().unwrap();
+        (out.status.code().unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let go_on = "Go on with: zipit extract \"My Game.zipit\" --delete-as-it-goes\n";
+    let args = ["extract", "My Game.zipit", "--delete-as-it-goes"];
+    let (code, err) = stop(&args);
+    assert_eq!(code, 1);
+    assert_eq!(err, format!("Cancelled. What is extracted is safe.\n{go_on}"));
+    let partly = format!("My Game.zipit is partly extracted.\n{go_on}");
+    for command in ["extract", "test"] {
+        let (code, _, err) = zipit(dir.path(), &[command, "My Game.zipit"]);
+        assert_eq!((code, &err), (1, &partly), "{command}");
+    }
+    let (code, _, err) = zipit(dir.path(), &["delete", "My Game.zipit", "readme.txt"]);
+    assert_eq!((code, err), (1, partly));
+    assert_eq!(zipit(dir.path(), &["list", "My Game.zipit"]).0, 0);
+    let (code, out, err) = zipit(dir.path(), &args);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("Going on at "), "{out}");
+    assert_eq!(compare_trees(&game, &dir.path().join("My Game")), Ok(()));
+}

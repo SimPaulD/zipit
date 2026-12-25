@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::format::EntryKind;
-use crate::names::another_name;
+use crate::names::another_folder;
 use crate::other::parts::{Holder, Parts};
 use crate::sink::{ExtractReport, Sink};
 use crate::{
@@ -412,7 +412,7 @@ impl Run<'_> {
         let mut dest = note.dest();
         if dest.symlink_metadata().is_ok() {
             // Somebody else took the name. The note has to know the new one first.
-            dest = another_name(&dest);
+            dest = another_folder(&dest);
             note.set_dest(&dest);
             self.write(&mut note)?;
         }
