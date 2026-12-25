@@ -655,6 +655,26 @@ fn a_partly_extracted_archive_explains_itself() {
     let (code, _, err) = zipit(dir.path(), &["delete", "My Game.zipit", "readme.txt"]);
     assert_eq!((code, err), (1, partly));
     assert_eq!(zipit(dir.path(), &["list", "My Game.zipit"]).0, 0);
+    // Without its files, nothing is safe.
+    let part = dir.path().join("My Game.zipit-part");
+    let away = dir.path().join("away");
+    fs::rename(&part, &away).unwrap();
+    let (code, _, err) = zipit(dir.path(), &args);
+    assert_eq!(code, 1);
+    let part = std::path::absolute(part).unwrap();
+    let gone = "It holds what is extracted already. Once it is back, go on with:";
+    let command = "zipit extract \"My Game.zipit\" --delete-as-it-goes";
+    assert_eq!(err, format!("{} is no longer there. {gone} {command}\n", part.display()));
+    fs::rename(&away, &part).unwrap();
+    let file = fs::read_dir(&part).unwrap().map(|e| e.unwrap().path());
+    let file = file.filter(|path| path.metadata().unwrap().len() > 0 && path.is_file()).next();
+    let file = file.unwrap();
+    fs::rename(&file, &away).unwrap();
+    let (code, _, err) = zipit(dir.path(), &args);
+    assert_eq!(code, 1);
+    assert!(err.contains("was changed or deleted since it was extracted. Put it back, "), "{err}");
+    assert!(!err.contains("safe"), "{err}");
+    fs::rename(&away, &file).unwrap();
     let (code, out, err) = zipit(dir.path(), &args);
     assert_eq!(code, 0, "{err}");
     assert!(out.starts_with("Going on at "), "{out}");

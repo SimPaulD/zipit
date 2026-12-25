@@ -4,7 +4,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::os::windows::fs::{FileExt, MetadataExt};
+use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -799,4 +799,147 @@ fn another_archive_in_the_same_file_starts_anew() {
     copy.drain(&settings()).unwrap();
     assert_eq!(compare_trees(&tree, &copy.dest), Ok(()));
     clear_readonly(copy.dir.path());
+}
+
+fn stream(path: &Path, number: usize) -> PathBuf {
+    format!("{}:zipit.rest{number}", path.display()).into()
+}
+
+fn hold(path: &Path) -> fs::File {
+    OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+}
+
+/// The files of a folder and their sizes.
+fn sizes(folder: &Path) -> Vec<(PathBuf, u64)> {
+    let items = walkdir::WalkDir::new(folder).sort_by_file_name();
+    let items = items.into_iter().map(|item| item.unwrap());
+    items.map(|item| (item.path().to_path_buf(), item.metadata().unwrap().len())).collect()
+}
+
+/// The older note would be wrong, because what came after it is freed already.
+#[test]
+fn a_note_that_cant_be_read_is_not_a_missing_one() {
+    let case = zipit();
+    let copy = case.copy();
+    copy.drain(&stop_at(1, After::Free)).unwrap_err();
+    let part = copy.open().rest().unwrap().part.clone();
+    let before = sizes(&part);
+    for number in [1, 2] {
+        let held = hold(&stream(&copy.archive, number));
+        let error = Archive::open(&copy.archive).unwrap_err();
+        assert!(matches!(error, Error::Io { .. }), "{error}");
+        drop(held);
+        assert_eq!(sizes(&part), before);
+    }
+
+    // The newest one went bad on the disk.
+    let newest = stream(&copy.archive, 1);
+    let whole = fs::read(&newest).unwrap();
+    let mut bad = whole.clone();
+    bad[20] ^= 1;
+    fs::write(&newest, bad).unwrap();
+    let error = copy.drain(&settings()).unwrap_err();
+    assert!(matches!(error, Error::Damaged(_)), "{error}");
+    assert_eq!(sizes(&part), before);
+    fs::write(&newest, whole).unwrap();
+    copy.drain(&settings()).unwrap();
+    copy.is_done();
+
+    // It was cut off while it was written, so nothing was freed after it.
+    let copy = case.copy();
+    copy.drain(&stop_at(1, After::Note)).unwrap_err();
+    let newest = stream(&copy.archive, 1);
+    let whole = fs::read(&newest).unwrap();
+    fs::write(&newest, &whole[..30]).unwrap();
+    copy.drain(&settings()).unwrap();
+    copy.is_done();
+}
+
+#[test]
+fn if_the_first_note_fails_nothing_is_thrown_away() {
+    struct Holding<'a>(&'a Path, std::sync::Mutex<Option<fs::File>>);
+    impl Progress for Holding<'_> {
+        fn update(&self, _: u64, _: u64, _: u64) {
+            let mut held = self.1.lock().unwrap();
+            if held.is_none() {
+                let mut options = OpenOptions::new();
+                let options = options.create(true).truncate(false).write(true).share_mode(0);
+                *held = Some(options.open(stream(self.0, 2)).unwrap());
+            }
+        }
+    }
+    let case = zipit();
+    let copy = case.copy();
+    let holding = Holding(&copy.archive, Default::default());
+    let error = copy.drain_and(&settings(), &holding).unwrap_err();
+    assert!(matches!(error, Error::Io { .. }), "{error}");
+    drop(holding);
+    // Nobody can know how much of the note is there.
+    assert!(copy.open().rest().unwrap().part.is_dir());
+    copy.drain(&settings()).unwrap();
+    copy.is_done();
+}
+
+#[test]
+fn it_goes_on_after_the_folder_was_moved() {
+    let case = zipit();
+    for (after, copied) in [(After::Free, false), (After::Free, true), (After::Rename, false)] {
+        let copy = case.copy();
+        copy.drain(&stop_at(1, after)).unwrap_err();
+        let moved = case.dir.path().join("moved");
+        if copied {
+            // The files of the other one are not its own.
+            fs::create_dir(&moved).unwrap();
+            let script = format!(
+                "Copy-Item -Recurse -Path '{}\\*' -Destination '{}'",
+                copy.dir.path().display(),
+                moved.display()
+            );
+            assert!(run("powershell", &["-NoProfile", "-Command", &script], &[]).0);
+        } else {
+            fs::rename(copy.dir.path(), &moved).unwrap();
+        }
+        let archive = moved.join("a.zipit");
+        let opened = open(&archive, None);
+        assert_eq!(opened.rest().unwrap().dest, moved.join("new"));
+        let drained = drain_with(&opened, &copy.dest, false, &(), &settings()).unwrap();
+        assert_eq!(drained.dest, moved.join("new"));
+        assert_eq!(compare_trees(&case.expected, &moved.join("new")), Ok(()));
+        assert_eq!(listing(&moved), ["new"]);
+        clear_readonly(&moved);
+        fs::remove_dir_all(&moved).unwrap();
+        if copied {
+            copy.drain(&settings()).unwrap();
+            copy.is_done();
+        }
+    }
+}
+
+/// Other programs can put blocks with and without a password into one archive.
+#[test]
+fn a_7z_with_only_open_blocks_left_takes_the_password() {
+    use sevenz_rust2::encoder_options::AesEncoderOptions;
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.7z");
+    let mut writer = ArchiveWriter::create(&path).unwrap();
+    writer.set_encrypt_header(false);
+    let aes = AesEncoderOptions::new("correct".into());
+    writer.set_content_methods(vec![aes.into(), EncoderMethod::COPY.into()]);
+    let data = [noise("locked", 300_000), noise("open", 300_000)];
+    writer.push_archive_entry(ArchiveEntry::new_file("locked"), Some(&data[0][..])).unwrap();
+    writer.set_content_methods(vec![EncoderMethod::COPY.into()]);
+    writer.push_archive_entry(ArchiveEntry::new_file("open"), Some(&data[1][..])).unwrap();
+    writer.finish().unwrap();
+    let wrong = Archive::open_with(&path, Some(&password("wrong")), &());
+    assert!(matches!(wrong, Err(Error::WrongPassword)), "{wrong:?}");
+    let dest = dir.path().join("new");
+    let settings = Settings { round: 1, ..stop_at(0, After::Free) };
+    drain_with(&open(&path, Some("correct")), &dest, false, &(), &settings).unwrap_err();
+    let archive = open(&path, Some("correct"));
+    assert_eq!(steps_done(&archive), Some(1));
+    drain_with(&archive, &dest, false, &(), &Settings::default()).unwrap();
+    for (name, data) in ["locked", "open"].iter().zip(data) {
+        assert!(fs::read(dest.join(name)).unwrap() == data, "{name}");
+    }
 }

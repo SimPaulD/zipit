@@ -160,7 +160,11 @@ impl Reader for SevenReader {
         let entries = self.entries.iter().enumerate();
         let left = entries.filter(|(_, entry)| entry.is_some_and(|entry| files.contains(&entry)));
         let block_of = |(file, _)| *self.archive.stream_map.file_block_index.get(file)?;
-        let blocks: HashSet<usize> = left.filter_map(block_of).collect();
+        let is_locked = |block: &usize| {
+            let first = self.archive.stream_map.block_first_file_index.get(*block);
+            first.is_some_and(|&file| self.archive.is_file_encrypted(file))
+        };
+        let blocks: HashSet<usize> = left.filter_map(block_of).filter(is_locked).collect();
         // Without any, there is nothing it could be wrong for.
         if blocks.is_empty() {
             return Ok(());

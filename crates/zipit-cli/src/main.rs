@@ -506,7 +506,20 @@ fn run_drain(path: &Path, output: Option<PathBuf>) -> Outcome {
     bar.0.finish_and_clear();
     let drained = drained.map_err(|e| {
         let is_started = archive.reopen().is_ok_and(|archive| archive.rest().is_some());
+        let go_on = how_to_go_on(path);
+        let go_on = go_on.trim_start_matches("Go on with: ");
         let failure = match e {
+            Error::Gone(folder) if is_started => {
+                return Failure::Failed(format!(
+                    "{} is no longer there. It holds what is extracted already. Once it is back, \
+                     go on with: {go_on}",
+                    shown(&folder)
+                ));
+            }
+            e @ Error::RestChanged(_) => {
+                return Failure::Failed(format!("{e}. Put it back, then go on with: {go_on}"));
+            }
+            e @ Error::Damaged(_) => return explain(e, path),
             Error::OutputExists(_) => Failure::Failed(format!(
                 "{} already exists. --delete-as-it-goes needs a new folder.",
                 shown(&dest)
@@ -518,7 +531,8 @@ fn run_drain(path: &Path, output: Option<PathBuf>) -> Outcome {
         };
         match failure {
             Failure::Failed(message) if is_started => Failure::Failed(format!(
-                "{message} What is extracted is safe.\n{}",
+                "{}. What is extracted is safe.\n{}",
+                message.trim_end_matches('.'),
                 how_to_go_on(path)
             )),
             failure => failure,

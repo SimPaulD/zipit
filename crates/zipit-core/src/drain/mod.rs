@@ -331,6 +331,9 @@ impl Run<'_> {
 
     fn go_on(&self, mut note: Note) -> Result<(ExtractReport, PathBuf)> {
         let from = usize::try_from(note.step).unwrap_or(usize::MAX);
+        if note.unsure {
+            self.is_there(from)?;
+        }
         let part = note.part();
         let mut sink = self.sink(&note.dest(), Some(&part), note.without_top, from)?;
         self.holder.allow_freeing(true).map_err(|e| self.error(e))?;
@@ -338,6 +341,26 @@ impl Run<'_> {
         self.free(&mut Ranges::default(), 0..from)?;
         self.rounds(&mut sink, &mut note)?;
         self.finish(sink, note)
+    }
+
+    /// Whether the next round is still in the archive. Otherwise a newer note was lost, and the
+    /// files that came after this one must stay.
+    fn is_there(&self, from: usize) -> Result<()> {
+        let Some(round) = self.steps.rounds(from, self.settings.round).into_iter().next() else {
+            return Ok(());
+        };
+        let ExtractOptions { threads, memory_limit, .. } = ExtractOptions::default();
+        let limits = (threads, memory_limit);
+        let quiet = Onward { progress: self.progress, before: 0, total: 0 };
+        let steps = &self.steps.list[round];
+        let read = self.archive.read_steps(steps, limits, &quiet, &|piece| match piece.data {
+            Ok(_) => Ok(()),
+            Err(reason) => Err(Error::damaged(reason)),
+        });
+        read.map_err(|error| match error {
+            Error::Damaged(_) => Error::damaged(UNCLEAR),
+            error => error,
+        })
     }
 
     fn sink(
@@ -393,8 +416,9 @@ impl Run<'_> {
             sink.flush()?;
             self.settings.stop(number, After::Flush)?;
             note.step = round.end as u64;
-            self.write(note)?;
+            // If this fails, nobody knows whether the note is there.
             sink.keep();
+            self.write(note)?;
             self.settings.stop(number, After::Note)?;
             self.free(&mut freed, round.clone())?;
             self.settings.stop(number, After::Free)?;
@@ -567,22 +591,27 @@ fn about(archive: &Archive, steps: &Steps) -> [u8; 32] {
 
 /// The note of this archive, unless it is about another one that was in the same file.
 fn note_of(archive: &Archive, first: &Path, steps: &Steps) -> Result<Option<Note>> {
-    match note::read(first) {
+    match read_note(first)? {
         Found::Nothing => Ok(None),
-        Found::Unreadable => {
-            Err(Error::damaged("nobody can tell how much of it is extracted already"))
-        }
+        Found::Unreadable => Err(Error::damaged(UNCLEAR)),
         Found::Note(note) if note.about != about(archive, steps) => Ok(None),
-        Found::Note(note) if note.step > steps.list.len() as u64 => {
-            Err(Error::damaged("nobody can tell how much of it is extracted already"))
+        Found::Note(note) if note.step > steps.list.len() as u64 => Err(Error::damaged(UNCLEAR)),
+        Found::Note(mut note) => {
+            note.follow(first).map_err(|source| Error::Io { path: first.to_path_buf(), source })?;
+            Ok(Some(note))
         }
-        Found::Note(note) => Ok(Some(note)),
     }
+}
+
+const UNCLEAR: &str = "nobody can tell how much of it is extracted already";
+
+fn read_note(first: &Path) -> Result<Found> {
+    note::read(first).map_err(|source| Error::Io { path: first.to_path_buf(), source })
 }
 
 /// How far this archive is, if it was started.
 pub(crate) fn rest_of(archive: &Archive, first: &Path) -> Result<Option<Box<(Rest, Note)>>> {
-    if note::read(first) == Found::Nothing {
+    if read_note(first)? == Found::Nothing {
         return Ok(None);
     }
     let Some(steps) = archive.steps()? else { return Ok(None) };

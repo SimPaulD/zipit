@@ -23,9 +23,15 @@ What was decided while teaching zipit to extract an archive that doesn't fit bes
 | From the second round on, the next round and half of the reserve have to fit, not the whole estimate | The estimate is slightly wrong, and stopping for that near the end would be silly | Free space may fall to 128 MB |
 | `.tar` files with holes are extracted, but what they take isn't freed | Their length in the archive isn't their size | A little less space |
 | If no locked file is left in a `.zip`, any password is accepted | There is nothing to try it on, and nothing it is used for | None |
+| If a note can't be opened, zipit stops instead of using the older one. If the newest one is broken, it first looks whether the data after the older one is still there | The older one would make it delete files whose data is freed already | A program that holds the note stops it for that moment |
+| The folders are also looked for beside the archive, and on the drive's new letter | People move folders, and other PCs give other letters | None |
 
 ## Known gaps
 
+- Changed files of the same size in the unfinished folder aren't noticed.
+- With an old kind of password (ZipCrypto) and many empty files, a wrong password may be accepted for the rest of a `.zip`. It then says that the archive is damaged. Nothing is lost.
+- On a network path, the message is only "The parameter is incorrect".
+- A forged `.7z` whose data overlaps its own list may not open any more after a stop.
 - A real power cut, which also loses what Windows had only in memory, wasn't tried. Killing the program at random moments was, and taking the drive away.
 - `.rar` and the types that are read only aren't supported, and neither are archives in one stream such as `.tar.gz`.
 - While it runs, another program can still fill the drive. It stops then, and goes on once there is space.
