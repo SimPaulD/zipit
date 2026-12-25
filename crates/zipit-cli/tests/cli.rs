@@ -666,8 +666,8 @@ fn a_partly_extracted_archive_explains_itself() {
     let command = "zipit extract \"My Game.zipit\" --delete-as-it-goes";
     assert_eq!(err, format!("{} is no longer there. {gone} {command}\n", part.display()));
     fs::rename(&away, &part).unwrap();
-    let file = fs::read_dir(&part).unwrap().map(|e| e.unwrap().path());
-    let file = file.filter(|path| path.metadata().unwrap().len() > 0 && path.is_file()).next();
+    let mut file = fs::read_dir(&part).unwrap().map(|e| e.unwrap().path());
+    let file = file.find(|path| path.metadata().unwrap().len() > 0 && path.is_file());
     let file = file.unwrap();
     fs::rename(&file, &away).unwrap();
     let (code, _, err) = zipit(dir.path(), &args);
