@@ -180,6 +180,7 @@ Asked for while stage 2b was being built: "add all the features NanaZip has but 
 | Checksums in the right-click menu | SHA-256 and the others people publish, with a field to compare | 2d |
 | Opens about 50 more types, such as `.iso`, `.cab`, `.wim` and disk images | Those people meet: `.iso`, `.cab`, `.wim`, `.lzh`, `.arj`, `.cpio`, `.deb`, `.rpm`, `.lz4`, `.br`, `.lz`, `.lzma`, `.Z`, and self-extracting archives | 2d |
 | Disk images | `.dmg`, `.vhd` and `.vhdx`, after the release | 2f |
+| Nothing like it | [Extracts without space for the archive and its files](2026-12-25-zipit-tight-space-design.md), before the release | 2g |
 
 **Left out (call):** sending by email, the benchmark, formats nobody else reads (`lizard`, `lz5`), and looking inside program files. Everything new follows the window's rules: one main button per screen, and technical settings only on the command line. Stages 2c and 2d each get a plan to approve first, because passwords and changing archives can lose data if done wrong.
 
@@ -293,7 +294,7 @@ All permissively licensed and checked on 2026-12-23.
 This is several projects in a row. Each stage ends with something that works and gets its own plan.
 
 1. **Engine and command line:** put the project under git **(call)**, then format, duplicate finding, zstd, LZMA2, all three modes, safety, and the first benchmark against NanaZip.
-2. **Desktop app:** the five screens, themes, icon, every archive type above, installer with terms, signing step, default app, double-click and right-click menu, and the GitHub release. After this stage zipit can replace your current extractor. It has five plans: 2a the app, 2b opening every type, 2c creating other types and passwords, 2d changing archives and more types, 2e the GitHub release.
+2. **Desktop app:** the five screens, themes, icon, every archive type above, installer with terms, signing step, default app, double-click and right-click menu, and the GitHub release. After this stage zipit can replace your current extractor. It has six plans: 2a the app, 2b opening every type, 2c creating other types and passwords, 2d changing archives and more types, 2g extracting without space for both, 2e the GitHub release.
 3. **Special methods:** filters for EXE, audio and textures, then JPEG and zip-style recompression.
 4. **Extras:** the top-level Windows 11 menu once releases are signed.
 
