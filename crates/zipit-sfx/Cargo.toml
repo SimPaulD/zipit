@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 zipit-core.workspace = true
+zstd.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -24,6 +25,7 @@ windows-sys = { workspace = true, features = [
 
 [build-dependencies]
 tauri-winres.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

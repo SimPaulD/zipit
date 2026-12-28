@@ -27,6 +27,7 @@ fn main() -> std::io::Result<()> {
     // Windows would look for some libraries beside the program first, where there may be
     // anything. This is about those needed for the start, `main` about the others.
     println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    licences()?;
     WindowsResource::new()
         .set_language(0x409)
         .set_icon("../zipit-app/icons/icon.ico")
@@ -36,4 +37,25 @@ fn main() -> std::io::Result<()> {
         .set("LegalCopyright", "Copyright (c) 2026 the zipit authors")
         .append_rc_content(&std::fs::read_to_string("dialog.rc")?)
         .compile()
+}
+
+/// Packs the licences that the program shows. `scripts/build-release.ps1` sets ZIPIT_NOTICES to
+/// a list of those of the libraries, because making it takes another tool.
+fn licences() -> std::io::Result<()> {
+    println!("cargo::rerun-if-changed=../../LICENSE");
+    println!("cargo::rerun-if-env-changed=ZIPIT_NOTICES");
+    let mut text = std::fs::read_to_string("../../LICENSE")?;
+    text.push('\n');
+    match std::env::var_os("ZIPIT_NOTICES") {
+        Some(list) => {
+            println!("cargo::rerun-if-changed={}", list.display());
+            text += &std::fs::read_to_string(list)?;
+        }
+        None => {
+            text += "This build is only for tests. The licences of the libraries are missing.\n"
+        }
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
+    let packed = zstd::bulk::compress(text.replace("\r\n", "\n").as_bytes(), 19)?;
+    std::fs::write(out.join("licences.zst"), packed)
 }

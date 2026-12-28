@@ -1,0 +1,39 @@
+# A tag such as v0.1.0 builds everything on a clean machine and prepares a draft release.
+# Nobody sees the draft until somebody presses Publish.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+env:
+  RUST: 1.100.1
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+      - name: The tag has to be the version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $version" }
+      - name: Rust and the tools for the installer
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUST --profile minimal --component clippy,rustfmt
+          rustup default $env:RUST
+          cargo install tauri-cli --version 2.13.1 --locked
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+      - name: Test and build
+        shell: powershell
+        run: scripts\build-release.ps1
+      - name: Draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release create $env:GITHUB_REF_NAME --draft --verify-tag --title "zipit $env:GITHUB_REF_NAME" --notes-file docs/release-notes.md dist/zipit-setup.exe dist/zipit-command-line.zip dist/SHA256SUMS.txt

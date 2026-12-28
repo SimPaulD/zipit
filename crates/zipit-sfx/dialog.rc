@@ -15,6 +15,7 @@ BEGIN
   EDITTEXT      105, 12, 72, 194, 14, 0x00A0L
   CONTROL       "", 106, "msctls_progress32", 0x00000001L, 12, 94, 246, 5
   EDITTEXT      107, 12, 92, 246, 34, 0x0844L | NOT 0x00800000L
+  PUSHBUTTON    "&Licences", 109, 12, 130, 50, 14
   PUSHBUTTON    "&Replace", 108, 100, 130, 50, 14
   DEFPUSHBUTTON "&Extract", 1, 154, 130, 50, 14
   PUSHBUTTON    "Cancel", 2, 208, 130, 50, 14

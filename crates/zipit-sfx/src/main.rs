@@ -37,6 +37,8 @@ struct App {
     work: Option<Work>,
     /// Files exist already, and the user has to say what to do.
     asking: bool,
+    /// What the licences are shown instead of.
+    before_licences: Option<String>,
 }
 
 impl App {
@@ -51,6 +53,7 @@ impl App {
             result: None,
             work: None,
             asking: false,
+            before_licences: None,
         };
         match source.map(|source| Archive::open_own(&source, None)) {
             Some(Ok(archive)) => app.archive = Some(Arc::new(archive)),
@@ -80,8 +83,8 @@ impl App {
             dialog.remove_password();
         }
         self.describe(dialog);
-        if let Some(problem) = &self.broken {
-            dialog.set_text(Id::Status, problem);
+        if let Some(problem) = self.broken.clone() {
+            self.say(dialog, &problem);
             self.close_only(dialog);
         } else {
             let first = if self.archive.is_some() { Id::Extract } else { Id::Password };
@@ -108,6 +111,23 @@ impl App {
             None => self.name.clone(),
         };
         dialog.set_text(Id::About, &about);
+    }
+
+    /// Takes the place of the licences, too.
+    fn say(&mut self, dialog: &Dialog, text: &str) {
+        self.before_licences = None;
+        dialog.show_scroll_bar(Id::Status, false);
+        dialog.set_text(Id::Status, text);
+    }
+
+    /// Shows the licences, or what was there before.
+    fn licences(&mut self, dialog: &Dialog) {
+        if let Some(before) = self.before_licences.take() {
+            return self.say(dialog, &before);
+        }
+        self.before_licences = Some(dialog.text(Id::Status).replace("\r\n", "\n"));
+        dialog.show_scroll_bar(Id::Status, true);
+        dialog.set_text(Id::Status, &licences());
     }
 
     /// Nothing is left to do but to close it.
@@ -137,11 +157,12 @@ impl App {
                 None if self.asking => self.start(dialog, Existing::Skip),
                 None => self.start(dialog, Existing::Stop),
             },
+            Id::Licences => self.licences(dialog),
             Id::Replace => self.start(dialog, Existing::Overwrite),
             Id::Cancel => {
                 if let Some(work) = &self.work {
-                    dialog.set_text(Id::Status, "Stopping...");
                     work.stop();
+                    self.say(dialog, "Stopping...");
                 } else if self.asking {
                     self.ready(dialog, "");
                 } else {
@@ -160,22 +181,22 @@ impl App {
         let folder = dialog.text(Id::Folder);
         let folder = folder.trim().trim_matches('"');
         if folder.is_empty() {
-            dialog.set_text(Id::Status, "Choose a folder first.");
+            self.say(dialog, "Choose a folder first.");
             return dialog.focus(Id::Folder);
         }
         let password = dialog.text(Id::Password);
         if self.archive.is_none() && password.is_empty() {
-            dialog.set_text(Id::Status, "Enter the password first.");
+            self.say(dialog, "Enter the password first.");
             return dialog.focus(Id::Password);
         }
         let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.into());
         self.asking = false;
-        for id in [Id::Folder, Id::Browse, Id::Password, Id::Extract] {
+        for id in [Id::Folder, Id::Browse, Id::Password, Id::Extract, Id::Licences] {
             dialog.enable(id, false);
         }
         dialog.show(Id::Replace, false);
         dialog.set_text(Id::Extract, "&Extract");
-        dialog.set_text(Id::Status, "");
+        self.say(dialog, "");
         dialog.set_progress(0);
         dialog.show(Id::Progress, true);
         dialog.focus(Id::Cancel);
@@ -191,13 +212,13 @@ impl App {
     /// Everything can be changed again.
     fn ready(&mut self, dialog: &Dialog, status: &str) {
         self.asking = false;
-        for id in [Id::Folder, Id::Browse, Id::Password, Id::Extract] {
+        for id in [Id::Folder, Id::Browse, Id::Password, Id::Extract, Id::Licences] {
             dialog.enable(id, true);
         }
         dialog.show(Id::Replace, false);
         dialog.show(Id::Progress, false);
         dialog.set_text(Id::Extract, "&Extract");
-        dialog.set_text(Id::Status, status);
+        self.say(dialog, status);
         dialog.focus(Id::Extract);
     }
 
@@ -241,6 +262,13 @@ impl App {
             Outcome::Failed(error) => self.ready(dialog, &sentence(&error)),
         }
     }
+}
+
+/// They are packed, because every self-extracting archive has them.
+fn licences() -> String {
+    const PACKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/licences.zst"));
+    let text = zstd::decode_all(PACKED).unwrap_or_default();
+    String::from_utf8_lossy(&text).into_owned()
 }
 
 /// More would only be slow.

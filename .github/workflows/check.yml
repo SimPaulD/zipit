@@ -1,0 +1,24 @@
+# Runs every test for each change.
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  RUST: 1.100.1
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust
+        run: |
+          rustup toolchain install $env:RUST --profile minimal --component clippy,rustfmt
+          rustup default $env:RUST
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Some tests compare with 7-Zip and Python, which GitHub's machines have.
+      - run: cargo test --workspace --locked --no-fail-fast

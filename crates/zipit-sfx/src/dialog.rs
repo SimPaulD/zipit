@@ -14,7 +14,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Ole::OleInitialize;
 use windows_sys::Win32::UI::Controls::{
     ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    PBM_SETPOS, PBM_SETRANGE32,
+    PBM_SETPOS, PBM_SETRANGE32, ShowScrollBar,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{
@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DialogBoxParamW, EndDialog, GetDlgItem, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    ICON_BIG, ICON_SMALL, LoadIconW, MapDialogRect, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    ICON_BIG, ICON_SMALL, LoadIconW, MapDialogRect, SB_VERT, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendDlgItemMessageW,
     SendMessageW, SetDlgItemTextW, SetTimer, SetWindowPos, ShowWindow, WM_CLOSE, WM_COMMAND,
     WM_INITDIALOG, WM_NEXTDLGCTL, WM_SETICON, WM_TIMER,
@@ -44,9 +44,10 @@ pub enum Id {
     Progress = 106,
     Status = 107,
     Replace = 108,
+    Licences = 109,
 }
 
-const BUTTONS: [Id; 4] = [Id::Extract, Id::Cancel, Id::Browse, Id::Replace];
+const BUTTONS: [Id; 5] = [Id::Extract, Id::Cancel, Id::Browse, Id::Replace, Id::Licences];
 const DIALOG: usize = 100;
 const TIMER: usize = 1;
 
@@ -164,6 +165,11 @@ impl Dialog {
         unsafe { SetDlgItemTextW(self.0, id as i32, text.as_ptr()) };
     }
 
+    /// Only when it is needed, because most messages are short.
+    pub fn show_scroll_bar(&self, id: Id, shown: bool) {
+        unsafe { ShowScrollBar(self.item(id), SB_VERT, shown.into()) };
+    }
+
     pub fn show(&self, id: Id, shown: bool) {
         unsafe { ShowWindow(self.item(id), if shown { SW_SHOW } else { SW_HIDE }) };
     }
@@ -193,7 +199,8 @@ impl Dialog {
         unsafe {
             MapDialogRect(self.0, &mut row);
             GetWindowRect(self.0, &mut around);
-            for id in [Id::Progress, Id::Status, Id::Replace, Id::Extract, Id::Cancel] {
+            for id in [Id::Progress, Id::Status, Id::Licences, Id::Replace, Id::Extract, Id::Cancel]
+            {
                 let mut at = RECT::default();
                 GetWindowRect(self.item(id), &mut at);
                 // Both corners, because it may be mirrored.

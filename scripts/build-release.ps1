@@ -37,11 +37,18 @@ function Test-Private($file) {
 Invoke-Step 'programs' {
     cargo --config $flags build --release --locked -p zipit-app -p zipit-cli --features zipit-app/custom-protocol
 }
+# It shows them itself, because it is handed out alone.
+$notices = (Join-Path (Get-Location) "$release\sfx-notices.txt")
+Invoke-Step 'licences of self-extracting archives' {
+    cargo about generate --manifest-path crates\zipit-sfx\Cargo.toml --locked --fail about-text.hbs -o $notices
+}
+$env:ZIPIT_NOTICES = $notices
 # In front of self-extracting archives, so it has settings of its own to stay small. It isn't
 # signed: an archive behind it would make the signature invalid.
 Invoke-Step 'program for self-extracting archives' {
     cargo --config $flags build --profile small --locked -p zipit-sfx
 }
+Remove-Item Env:ZIPIT_NOTICES
 Copy-Item target\small\zipit-sfx.exe "$release\zipit-sfx.exe"
 foreach ($name in 'zipit-app', 'zipit', 'zipit-sfx') { Test-Private (Resolve-Path "$release\$name.exe").Path }
 # Stops if a library has a licence that isn't allowed in about.toml.
@@ -76,7 +83,15 @@ New-Item -ItemType Directory dist -Force | Out-Null
 Copy-Item "$release\bundle\nsis\*-setup.exe" dist\zipit-setup.exe
 Copy-Item "$release\zipit.exe" dist\zipit.exe
 Copy-Item "$release\zipit-sfx.exe" dist\zipit-sfx.exe
-$sums = foreach ($name in 'zipit-setup.exe', 'zipit.exe', 'zipit-sfx.exe') {
+# The command line without the installer. Whoever hands it out also hands out the licences.
+$folder = "$release\zipit-command-line"
+Remove-Item $folder, dist\zipit-command-line.zip -Recurse -ErrorAction SilentlyContinue
+New-Item -ItemType Directory $folder | Out-Null
+Copy-Item "$release\zipit.exe", "$release\zipit-sfx.exe", "$release\THIRD-PARTY-NOTICES.html" $folder
+Copy-Item LICENSE "$folder\LICENSE.txt"
+Invoke-Step 'command line' { & "$release\zipit.exe" pack $folder -o dist\zipit-command-line.zip }
+# What is meant for others. The two programs are only there for checks on this PC.
+$sums = foreach ($name in 'zipit-setup.exe', 'zipit-command-line.zip') {
     "$((Get-FileHash "dist\$name").Hash.ToLower())  $name"
 }
 Set-Content dist\SHA256SUMS.txt $sums -Encoding ascii

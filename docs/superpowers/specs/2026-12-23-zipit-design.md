@@ -253,13 +253,13 @@ zipit is free, and its source code is public under the **MIT licence (call)**: a
 
 - **Releases are built by GitHub, not on this PC.** Pushing a version tag runs all tests on a clean Windows machine, builds the installer and the command line, adds SHA-256 checksums and prepares a draft release. You read it and press Publish. Building there is also what SignPath Foundation requires.
 - **The project page** has a README with a screenshot, download link, benchmark results, how to build, the privacy promise and, once accepted, the code signing policy. The first releases explain the Windows warning honestly.
-- **Third-party notices** ship with every download.
+- **Third-party notices** ship with every download. Self-extracting archives show them with the button "Licences".
 - **Your account:** you create the repository or approve it being created. Two-step sign-in has to be on, which SignPath Foundation requires. Nothing is uploaded before you say so.
 
 **Nothing private goes public.** Before the first upload:
 
-- The commits made so far carry your email address. They are rewritten to GitHub's private no-reply address and the name you want to show.
-- Programs built on this PC contain your Windows user name in file paths, so they are never handed out. Only GitHub's builds are.
+- Commits carry only a public name and GitHub's private no-reply address.
+- Only programs built by GitHub are handed out.
 - Benchmarks describe the folders in general words, not by their names.
 - A search for names, email addresses and local paths over all files and the whole history must find nothing.
 

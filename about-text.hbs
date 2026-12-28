@@ -1,0 +1,15 @@
+zipit's own part of this program is under the MIT License above. It is built from these open-source libraries. Thank you to everyone who made them.
+{{#each licenses}}
+
+----------------------------------------
+{{{name}}}
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}, {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
+
+----------------------------------------
+Rust standard library
+Copyright (c) The Rust Project Contributors. Used under the MIT License above. https://github.com/rust-lang/rust

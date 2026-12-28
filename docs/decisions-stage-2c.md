@@ -42,7 +42,6 @@ What was decided while teaching zipit to create other types, passwords, parts an
 
 - Making a self-extracting archive needs twice its size on the drive for a moment, because the finished archive is copied behind the program.
 - If Windows stops in the middle of moving the originals, some are in the recycle bin and some aren't. zipit looks for open files first, and says which ones are left.
-- People who hand out self-extracting archives also hand out zipit's program, whose libraries ask for their licence notices to come along. The archive doesn't contain them yet.
 - Self-extracting archives of other programs can't be opened. That is planned for stage 2d.
 - `.tar.xz` is slow for music and pictures.
 - Windows on ARM and 32-bit Windows aren't tested.

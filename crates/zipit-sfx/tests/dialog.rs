@@ -26,6 +26,7 @@ const FOLDER: i32 = 102;
 const PASSWORD: i32 = 105;
 const STATUS: i32 = 107;
 const REPLACE: i32 = 108;
+const LICENCES: i32 = 109;
 
 struct Dialog {
     process: Child,
@@ -224,6 +225,35 @@ fn it_never_replaces_silently() {
     dialog.press(REPLACE);
     dialog.says("Extracted 3 files.");
     assert_eq!(fs::read(&mine).unwrap(), b"hello");
+    dialog.close();
+}
+
+/// The libraries inside ask for that, and nothing else comes along with the archive.
+#[test]
+fn it_shows_its_licences() {
+    let files = Files::new();
+    let program = files.program(|options| options);
+    fs::create_dir(files.path("My Game")).unwrap();
+    fs::write(files.path("My Game/a.txt"), "mine").unwrap();
+    let dialog = Dialog::open(&program);
+    dialog.press(LICENCES);
+    let text = dialog.says("MIT License");
+    assert!(text.contains("Copyright (c) 2026 the zipit authors"), "{text}");
+    dialog.press(LICENCES);
+    until("the text to go", || dialog.text(STATUS).is_empty().then_some(()));
+    // A question isn't lost.
+    dialog.press(EXTRACT);
+    let question = dialog.says("already exists");
+    dialog.press(LICENCES);
+    dialog.says("MIT License");
+    dialog.press(LICENCES);
+    assert_eq!(dialog.says("already exists"), question);
+    dialog.press(LICENCES);
+    dialog.says("MIT License");
+    dialog.press(REPLACE);
+    dialog.says("Extracted 3 files.");
+    dialog.press(LICENCES);
+    dialog.says("MIT License");
     dialog.close();
 }
 
