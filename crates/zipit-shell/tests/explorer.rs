@@ -149,5 +149,9 @@ fn an_entry_starts_the_app_once_with_all_files() {
     }
     let made: Vec<_> = fs::read_dir(&out).unwrap().map(|file| file.unwrap().path()).collect();
     assert_eq!(made, [out.join("--pack--list")]);
-    assert_eq!(list::take(&made[0]).unwrap(), files);
+    // Windows may say "Program Files" where the test said "PROGRA~1".
+    let real = |files: Vec<PathBuf>| -> Vec<_> {
+        files.iter().map(|file| fs::canonicalize(file).unwrap()).collect()
+    };
+    assert_eq!(real(list::take(&made[0]).unwrap()), real(files));
 }
