@@ -156,8 +156,8 @@ Invoke-Step 'window' {
         foreach ($one in $root.FindAll('Children', [Windows.Automation.Condition]::TrueCondition)) {
             if ($one.Current.ClassName -ne 'ApplicationFrameWindow') { continue }
             $all = $one.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }
-            # Only the app's own page lists its types.
-            if ($all -contains 'zipit' -and ($all -like '*.zipit*')) { return $true }
+            # The first types on the app's own page. The others are further down.
+            if ($all -contains 'zipit' -and $all -contains '.7z' -and $all -contains '.arj') { return $true }
         }
     }
     Test-That "Windows' settings open on zipit's own page" $page
