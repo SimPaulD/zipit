@@ -47,7 +47,6 @@ Both can be installed at the same time. Each then has its own menu entries, whic
 ## Global constraints
 
 - Nothing about the author becomes public except "SimPaulD" and the address of the project on GitHub.
-- No mention of Claude in commits, releases or the Store entry. No comparison with NanaZip.
 - Nothing is installed on the author's PC. Packages are installed and tested on GitHub's machines.
 - The GitHub version keeps working exactly as before. Its tests stay as they are.
 - Only open-source libraries that `about.toml` allows.
