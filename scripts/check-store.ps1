@@ -106,8 +106,8 @@ $copy = "$work\zipit.msix"
 Copy-Item $Package $copy
 $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=zipit-test' -KeyUsage DigitalSignature `
     -CertStoreLocation Cert:\CurrentUser\My -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}'
-Export-Certificate $cert "$work\test.cer" | Out-Null
-Import-Certificate "$work\test.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+Export-Certificate -Cert $cert -FilePath "$work\test.cer" | Out-Null
+Import-Certificate -FilePath "$work\test.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
 $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" | Select-Object -Last 1
 & $tool.FullName sign /q /fd SHA256 /sha1 $cert.Thumbprint $copy
 if ($LASTEXITCODE -ne 0) { throw 'signing for the test failed' }
