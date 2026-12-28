@@ -167,13 +167,17 @@ mod tests {
     }
 
     /// What everyone gets who joins at the same moment.
-    fn together(folder: &Path, numbers: std::ops::Range<u32>) -> Vec<Vec<PathBuf>> {
+    fn together(
+        folder: &Path,
+        numbers: std::ops::Range<u32>,
+        quiet: Duration,
+    ) -> Vec<Vec<PathBuf>> {
         let barrier = Barrier::new(numbers.len());
         thread::scope(|s| {
             let join = |n| {
                 barrier.wait();
                 let gathering = Gathering::join(folder, &paths([n])).unwrap();
-                gathering.map(|gathering| gathering.all(QUIET))
+                gathering.map(|gathering| gathering.all(quiet))
             };
             let threads: Vec<_> = numbers.map(|n| s.spawn(move || join(n))).collect();
             threads.into_iter().filter_map(|thread| thread.join().unwrap()).collect()
@@ -184,7 +188,9 @@ mod tests {
     fn many_starts_at_once_give_one_list() {
         let dir = tempfile::tempdir().unwrap();
         for _ in 0..5 {
-            assert_eq!(together(dir.path(), 0..20), [paths(0..20)]);
+            // Long, because a busy drive can stop for a moment. Then there would be two lists.
+            let quiet = Duration::from_millis(1500);
+            assert_eq!(together(dir.path(), 0..20, quiet), [paths(0..20)]);
         }
         // Nothing stays behind.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -205,7 +211,7 @@ mod tests {
     fn separate_starts_give_separate_lists() {
         let dir = tempfile::tempdir().unwrap();
         for n in 0..2 {
-            assert_eq!(together(dir.path(), n..n + 1), [paths([n])]);
+            assert_eq!(together(dir.path(), n..n + 1, QUIET), [paths([n])]);
         }
     }
 

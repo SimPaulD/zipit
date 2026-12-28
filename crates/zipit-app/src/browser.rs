@@ -25,8 +25,20 @@ const OFFLINE: &str = "\
     --disable-sync --no-pings --no-proxy-server \
     --host-resolver-rules=\"MAP * ~NOTFOUND\"";
 
+/// More options and another folder, only for tests. Windows has variables of its own for that,
+/// but the component ignores them if the program runs as administrator.
+fn for_tests() -> (Option<String>, Option<std::path::PathBuf>) {
+    if !cfg!(debug_assertions) {
+        return (None, None);
+    }
+    let folder = std::env::var_os("ZIPIT_TEST_BROWSER_FOLDER").map(Into::into);
+    (std::env::var("ZIPIT_TEST_BROWSER").ok(), folder)
+}
+
 /// `folder` is for its cache. Waits until the component is ready, as Tauri itself would.
 pub fn offline(folder: &Path) -> Result<ICoreWebView2Environment, Error> {
+    let (more, other) = for_tests();
+    let folder = other.as_deref().unwrap_or(folder);
     let (ready, wait) = mpsc::channel();
     let options = CoreWebView2EnvironmentOptions::default();
     let done =
@@ -39,7 +51,10 @@ pub fn offline(folder: &Path) -> Result<ICoreWebView2Environment, Error> {
     unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
     // SAFETY: Nothing else uses `options` yet, and all arguments outlive the call.
     unsafe {
-        options.set_additional_browser_arguments(OFFLINE.to_owned());
+        options.set_additional_browser_arguments(match more {
+            Some(more) => format!("{OFFLINE} {more}"),
+            None => OFFLINE.to_owned(),
+        });
         // Else a crash would be reported to Microsoft. The reports stay in the cache.
         options.set_is_custom_crash_reporting_enabled(true);
         CreateCoreWebView2EnvironmentWithOptions(

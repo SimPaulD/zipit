@@ -81,9 +81,9 @@ impl App {
                 .args(*args)
                 .env("ZIPIT_SETTINGS", dir.join("settings"))
                 .envs(pretend.iter().copied())
-                .env("WEBVIEW2_USER_DATA_FOLDER", &web)
+                .env("ZIPIT_TEST_BROWSER_FOLDER", &web)
                 .env(
-                    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                    "ZIPIT_TEST_BROWSER",
                     format!(
                         "--remote-debugging-port=0 --disable-backgrounding-occluded-windows \
                          --disable-renderer-backgrounding --log-net-log=\"{}\"",

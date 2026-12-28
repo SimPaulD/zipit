@@ -660,11 +660,14 @@ mod tests {
     fn old_text_is_read_like_explorer_does() {
         assert_eq!(from_oem(b"plain"), "plain");
         assert_eq!(from_oem(b""), "");
-        // `cmd` writes text in the same encoding.
+        // `cmd` writes text in the same encoding, unless its console was set to another one.
+        const A_CONSOLE_OF_ITS_OWN: u32 = 0x0800_0000;
         let bat = tempfile::tempdir().unwrap();
         let file = bat.path().join("out.txt");
         let command = format!("echo ä>\"{}\"", file.display());
-        let done = std::process::Command::new("cmd").arg("/c").raw_arg(command).status().unwrap();
+        let mut cmd = std::process::Command::new("cmd");
+        let cmd = cmd.arg("/c").raw_arg(command).creation_flags(A_CONSOLE_OF_ITS_OWN);
+        let done = cmd.status().unwrap();
         assert!(done.success());
         let written = fs::read(&file).unwrap();
         assert_eq!(from_oem(written.trim_ascii()), "ä");

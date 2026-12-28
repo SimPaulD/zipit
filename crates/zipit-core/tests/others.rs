@@ -436,7 +436,10 @@ fn the_zip_of_explorer() {
             assert!(fs::read(&path).unwrap() == data, "{name}");
             let date = fs::metadata(&path).unwrap().modified().unwrap();
             let date = date.duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap();
-            assert!(date.abs_diff(zipit_testkit::SMALL_TREE_DATE).as_secs() <= 2, "{date:?}");
+            // A .zip has the time on the clock where it was made, which may be another time zone.
+            let off = date.abs_diff(zipit_testkit::SMALL_TREE_DATE).as_secs();
+            let from_quarter = (off % 900).min(900 - off % 900);
+            assert!(off <= 14 * 3600 && from_quarter <= 2, "{date:?}");
         }
     }
 }

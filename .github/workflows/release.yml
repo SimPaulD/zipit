@@ -27,6 +27,9 @@ jobs:
           rustup default $env:RUST
           cargo install tauri-cli --version 2.13.1 --locked
           cargo install cargo-about --version 0.9.3 --locked --features cli
+      - name: NanaZip, which the tests compare with
+        shell: powershell
+        run: scripts\get-nanazip.ps1
       - name: Test and build
         shell: powershell
         run: scripts\build-release.ps1

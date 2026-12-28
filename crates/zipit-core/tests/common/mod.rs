@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
@@ -312,6 +313,24 @@ pub fn zipit_extract(archive: &Path, key: Option<&str>, dest: &Path) {
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
 }
 
+/// Whether the `tar` of Windows can't be used for comparing. On GitHub's machines it crashes
+/// with Japanese names (libarchive 3.8.9, December 2026), also when only it is used. Anywhere
+/// else that would be a failed test.
+pub fn windows_tar_is_broken() -> bool {
+    static BROKEN: OnceLock<bool> = OnceLock::new();
+    std::env::var_os("GITHUB_ACTIONS").is_some()
+        && *BROKEN.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("日本語.txt"), "").unwrap();
+            let out = dir.path().join("a.tar");
+            let tar = r"C:\Windows\System32\tar.exe";
+            let files = [&*out, Path::new("-C"), dir.path(), Path::new("日本語.txt")];
+            let is_broken = !run(tar, &["-cf"], &files).0;
+            println!("the tar of Windows is broken here: {is_broken}");
+            is_broken
+        })
+}
+
 pub fn windows_extract(archive: &Path, dest: &Path) {
     fs::create_dir(dest).unwrap();
     let tar = r"C:\Windows\System32\tar.exe";
@@ -371,6 +390,7 @@ pub fn everybody_reads(archive: &Path, key: Option<&str>, folder: &Path) {
                 s.spawn(|| python_reads(archive, folder));
             }
             Some(PackKind::Zip | PackKind::SevenZip) => {}
+            _ if windows_tar_is_broken() => {}
             _ => {
                 s.spawn(|| {
                     let dest = dir.path().join("windows");

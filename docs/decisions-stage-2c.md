@@ -40,6 +40,7 @@ What was decided while teaching zipit to create other types, passwords, parts an
 
 ## Known gaps
 
+- A password for a `.zip` with letters outside of English, such as ț, may be refused by other programs as wrong. The format doesn't say how such letters are stored: zipit and NanaZip open these archives, 7-Zip 26.06 doesn't. All programs store English letters, digits and signs the same way.
 - Making a self-extracting archive needs twice its size on the drive for a moment, because the finished archive is copied behind the program.
 - If Windows stops in the middle of moving the originals, some are in the recycle bin and some aren't. zipit looks for open files first, and says which ones are left.
 - Self-extracting archives of other programs can't be opened. That is planned for stage 2d.

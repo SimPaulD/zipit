@@ -564,7 +564,8 @@ fn a_zipit_still_stores_everything_once() {
         let size = || fs::metadata(&path).unwrap().len();
         let before = size();
         change_it(&path, key, &delete(&["1"])).unwrap();
-        assert!(size() <= before);
+        // The list is compressed, and with other dates that takes a few bytes more or less.
+        assert!(size() < before + 100, "{} {before}", size());
         change_it(&path, key, &add(&src.join("1"), "copy")).unwrap();
         assert!(size() < before + 1000, "{} {before}", size());
         let dest = dir.path().join("out");

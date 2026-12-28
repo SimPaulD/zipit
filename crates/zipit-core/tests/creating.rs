@@ -242,6 +242,9 @@ fn a_zip_holds_every_name_and_size() {
 
 #[test]
 fn windows_reads_our_zip_files() {
+    if windows_tar_is_broken() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (src, out) = (dir.path().join("src"), dir.path().join("a.zip"));
     let dest = dir.path().join("dest");

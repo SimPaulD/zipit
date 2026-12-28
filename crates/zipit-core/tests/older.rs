@@ -50,7 +50,12 @@ fn windows_tar(options: &[&str]) -> Vec<u8> {
     let mut command = std::process::Command::new(r"C:\Windows\System32\tar.exe");
     command.args(options).arg("-cf").arg(&out).arg("-C").arg(&tree).arg(".");
     let output = command.output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
     fs::read(out).unwrap()
 }
 
@@ -190,6 +195,10 @@ fn check(name: &str, bytes: &[u8], kind: Kind) {
 
 #[test]
 fn cpio_and_packages_of_other_programs() {
+    // `the_samples_of_cpio_and_packages` tests the same in any case.
+    if windows_tar_is_broken() {
+        return;
+    }
     let old = windows_tar(&["--format", "cpio", "--options", "hdrcharset=UTF-8"]);
     let new = windows_tar(&["--format", "newc", "--options", "hdrcharset=UTF-8"]);
     let bin = windows_tar(&["--format", "bin", "--options", "hdrcharset=UTF-8"]);
@@ -215,6 +224,27 @@ fn cpio_and_packages_of_other_programs() {
     check("a.tar.lzma", &lzma(&tar), Kind::Lzma);
     let (files, _) = extracted("notes.txt.lzma", &lzma(b"notes")).unwrap();
     assert_eq!(files, Files::from([("notes.txt".into(), b"notes".to_vec())]));
+}
+
+/// Made once by the `tar` of Windows, for machines where that doesn't work.
+#[test]
+fn the_samples_of_cpio_and_packages() {
+    let samples = [
+        ("octal.cpio.xz", Kind::Cpio),
+        ("binary.cpio.xz", Kind::Cpio),
+        ("package.deb", Kind::Deb),
+        ("package.rpm", Kind::Rpm),
+    ];
+    for (name, kind) in samples {
+        let mut bytes = fs::read(fixtures("unix").join(name)).unwrap();
+        if kind == Kind::Cpio {
+            let mut raw = Vec::new();
+            let mut packed = lzma_rust2::XzReader::new(&bytes[..], true);
+            std::io::Read::read_to_end(&mut packed, &mut raw).unwrap();
+            bytes = raw;
+        }
+        check(name.trim_end_matches(".xz"), &bytes, kind);
+    }
 }
 
 #[test]
