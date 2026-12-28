@@ -87,7 +87,8 @@ function Get-State {
     }
     $places = $env:LOCALAPPDATA, $env:APPDATA, "$env:LOCALAPPDATA\Programs", $env:TEMP,
         "$env:APPDATA\Microsoft\Windows\Start Menu\Programs", [Environment]::GetFolderPath('Desktop')
-    foreach ($place in $places) {
+    # A new PC doesn't have all of these.
+    foreach ($place in $places | Where-Object { Test-Path $_ }) {
         Get-ChildItem $place -Filter '*zipit*' -Force | Where-Object { $_.FullName -ne $work -and $_.FullName -ne $Log } |
             ForEach-Object { "file $($_.FullName)" }
     }

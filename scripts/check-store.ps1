@@ -147,10 +147,21 @@ Invoke-Step 'window' {
     $window = Wait-Window 'Drop files or a folder*'
     Test-That 'it starts from the Start menu' $window
     $question = 'Open .zip, .7z, .rar*'
-    $button = Find-Part $window 'Not now'
+    $button = Find-Part $window 'Choose in Windows'
     Test-That 'it asks about other archives' ((Find-Part $window $question) -and $button)
     $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     [void](Wait-For 'the question to go' { -not (Find-Part $window $question) })
+    $page = Wait-For "zipit's page in Windows' settings" {
+        $root = [Windows.Automation.AutomationElement]::RootElement
+        foreach ($one in $root.FindAll('Children', [Windows.Automation.Condition]::TrueCondition)) {
+            if ($one.Current.ClassName -ne 'ApplicationFrameWindow') { continue }
+            $all = $one.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }
+            # Only the app's own page lists its types.
+            if ($all -contains 'zipit' -and ($all -like '*.zipit*')) { return $true }
+        }
+    }
+    Test-That "Windows' settings open on zipit's own page" $page
+    Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force
     Close-Windows
     Start-Process explorer.exe "shell:AppsFolder\$id"
     $window = Wait-Window 'Drop files or a folder*'
