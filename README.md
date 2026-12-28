@@ -50,9 +50,9 @@ Free and open source. No ads, no accounts, no tracking.
 
 ## Get it
 
-Download `zipit-setup.exe` from [Releases](../../releases) and open it. If that page is still empty, the first version is on its way, and you can [build it yourself](#build-it-yourself).
+**[Download zipit-setup.exe](../../releases/latest/download/zipit-setup.exe)** and open it. The command line alone and the checksums are under [Releases](../../releases/latest).
 
-It works on 64-bit Windows 10 and 11, needs no administrator rights, and becomes the default app for archives only if you choose that. The first versions aren't signed, so Windows says "Windows protected your PC". Press **More info**, then **Run anyway**. `SHA256SUMS.txt` beside the download has its checksum.
+It works on 64-bit Windows 10 and 11, needs no administrator rights, and becomes the default app for archives only if you choose that. The first versions aren't signed, so Windows says "Windows protected your PC". Press **More info**, then **Run anyway**.
 
 > [!NOTE]
 > zipit is new. Keep a backup of files you can't afford to lose, and please [report](../../issues) what goes wrong.
