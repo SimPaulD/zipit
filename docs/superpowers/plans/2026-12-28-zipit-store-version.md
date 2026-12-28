@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task, after the design in its first half is approved. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-Date: 2026-12-28. Status: waiting for approval. It belongs to the [main design](../specs/2026-12-23-zipit-design.md), and its rules stay in force.
+Date: 2026-12-28. Status: approved and built up to Task 6. The Store entry is not submitted yet. It belongs to the [main design](../specs/2026-12-23-zipit-design.md), and its rules stay in force.
 
 **Goal:** People can install zipit from the Microsoft Store, free and without Windows' warning.
 
