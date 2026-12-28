@@ -10,6 +10,11 @@ on:
         description: The name the Store gave the app. Empty for a test
       publisher:
         description: The publisher the Store shows for the account, starting with CN=
+      author:
+        description: The publisher's public name in the Store
+      title:
+        description: The reserved name of the app
+        default: zipit archiver
 permissions:
   contents: read
 env:
@@ -41,7 +46,9 @@ jobs:
         env:
           STORE_NAME: ${{ inputs.name }}
           STORE_PUBLISHER: ${{ inputs.publisher }}
-        run: scripts\build-store.ps1 -Name $env:STORE_NAME -Publisher $env:STORE_PUBLISHER
+          STORE_AUTHOR: ${{ inputs.author }}
+          STORE_TITLE: ${{ inputs.title }}
+        run: scripts\build-store.ps1 -Name $env:STORE_NAME -Publisher $env:STORE_PUBLISHER -Author $env:STORE_AUTHOR -Title $env:STORE_TITLE
       - uses: actions/upload-artifact@v4
         with:
           name: packages

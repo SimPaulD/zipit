@@ -26,7 +26,7 @@
   <Applications>
     <Application Id="zipit" Executable="zipit-app.exe" EntryPoint="Windows.FullTrustApplication"
       desktop4:SupportsMultipleInstances="true">
-      <uap:VisualElements DisplayName="zipit" Description="Packs files into small archives and opens them again"
+      <uap:VisualElements DisplayName="{TITLE}" Description="Packs files into small archives and opens them again"
         BackgroundColor="transparent" Square150x150Logo="pictures\Square150x150Logo.png"
         Square44x44Logo="pictures\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="pictures\Wide310x150Logo.png" />

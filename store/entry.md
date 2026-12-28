@@ -4,7 +4,7 @@ To be copied into Partner Center. Nothing here names the author beyond "SimPaulD
 
 | Field | Text |
 |---|---|
-| Name | zipit (if taken: zipit archiver) |
+| Name | zipit archiver ("zipit" was taken) |
 | Publisher | SimPaulD |
 | Category | Utilities & tools, File managers |
 | Price | Free, no purchases |
