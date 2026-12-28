@@ -1,0 +1,75 @@
+# Makes the package for the Microsoft Store, installs it on a clean machine and uses it.
+# The package is a result of the run. It isn't signed, because the Store does that.
+name: store
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      name:
+        description: The name the Store gave the app. Empty for a test
+      publisher:
+        description: The publisher the Store shows for the account, starting with CN=
+permissions:
+  contents: read
+env:
+  RUST: 1.100.1
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust and the tool for the licences
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUST --profile minimal
+          rustup default $env:RUST
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+      - name: Programs
+        shell: powershell
+        run: scripts\build-release.ps1 -SkipChecks -ProgramsOnly
+      - name: Package for the test
+        shell: powershell
+        run: |
+          scripts\build-store.ps1
+          Rename-Item dist\zipit.msix zipit-test.msix
+      - name: Package for the Store
+        if: inputs.name != ''
+        shell: powershell
+        env:
+          STORE_NAME: ${{ inputs.name }}
+          STORE_PUBLISHER: ${{ inputs.publisher }}
+        run: scripts\build-store.ps1 -Name $env:STORE_NAME -Publisher $env:STORE_PUBLISHER
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/*.msix
+          if-no-files-found: error
+  use:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with: { name: packages, path: packages }
+      - name: Beside the version from GitHub
+        shell: powershell
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $setup = "$env:RUNNER_TEMP\zipit-setup.exe"
+          Invoke-WebRequest -UseBasicParsing "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/zipit-setup.exe" -OutFile $setup
+          scripts\check-store.ps1 packages\zipit-test.msix -Installer $setup
+  rules:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with: { name: packages, path: packages }
+      - name: Microsoft's own check
+        shell: powershell
+        run: scripts\check-store-rules.ps1 packages\zipit-test.msix

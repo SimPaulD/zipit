@@ -1806,3 +1806,19 @@ fn base64(text: &str) -> Vec<u8> {
     };
     text.chunks(4).flat_map(group).collect()
 }
+
+/// Windows 10 may not have the browser component, and the version from the Store can't fetch it.
+#[test]
+fn without_the_browser_component_it_says_what_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let said = dir.path().join("said");
+    let result = Command::new(env!("CARGO_BIN_EXE_zipit-app"))
+        .env("ZIPIT_SETTINGS", dir.path().join("settings"))
+        .env("ZIPIT_TEST_NO_BROWSER", &said)
+        .status()
+        .unwrap();
+    assert!(result.success());
+    let said = fs::read_to_string(said).unwrap();
+    assert!(said.contains("needs Microsoft Edge WebView2"), "{said}");
+    assert!(said.contains("https://go.microsoft.com/"), "{said}");
+}

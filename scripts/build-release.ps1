@@ -2,7 +2,8 @@
 #
 # To sign them, set ZIPIT_SIGN_COMMAND to a command that signs one file, with %1 where the
 # file belongs. Without it, the last line says NOT SIGNED.
-param([switch]$SkipChecks)
+# For the Microsoft Store, -ProgramsOnly stops before the installer. build-store.ps1 goes on.
+param([switch]$SkipChecks, [switch]$ProgramsOnly)
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
@@ -35,7 +36,7 @@ function Test-Private($file) {
     }
 }
 Invoke-Step 'programs' {
-    cargo --config $flags build --release --locked -p zipit-app -p zipit-cli --features zipit-app/custom-protocol
+    cargo --config $flags build --release --locked -p zipit-app -p zipit-cli -p zipit-shell --features zipit-app/custom-protocol
 }
 # It shows them itself, because it is handed out alone.
 $notices = (Join-Path (Get-Location) "$release\sfx-notices.txt")
@@ -50,11 +51,14 @@ Invoke-Step 'program for self-extracting archives' {
 }
 Remove-Item Env:ZIPIT_NOTICES
 Copy-Item target\small\zipit-sfx.exe "$release\zipit-sfx.exe"
-foreach ($name in 'zipit-app', 'zipit', 'zipit-sfx') { Test-Private (Resolve-Path "$release\$name.exe").Path }
+foreach ($name in 'zipit-app.exe', 'zipit.exe', 'zipit-sfx.exe', 'zipit_shell.dll') {
+    Test-Private (Resolve-Path "$release\$name").Path
+}
 # Stops if a library has a licence that isn't allowed in about.toml.
 Invoke-Step 'licence notices' {
     cargo about generate --workspace --locked --fail about.hbs -o "$release\THIRD-PARTY-NOTICES.html"
 }
+if ($ProgramsOnly) { return }
 
 $sign = [bool]$env:ZIPIT_SIGN_COMMAND
 $windows = @{}

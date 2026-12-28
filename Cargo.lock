@@ -5580,6 +5580,7 @@ dependencies = [
  "windows-core",
  "windows-sys 0.101.0",
  "zipit-core",
+ "zipit-shell",
  "zipit-testkit",
 ]
 
@@ -5658,6 +5659,15 @@ dependencies = [
  "zipit-core",
  "zipit-testkit",
  "zstd",
+]
+
+[[package]]
+name = "zipit-shell"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

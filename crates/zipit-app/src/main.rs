@@ -258,7 +258,7 @@ fn set_theme(app: State<App>, window: WebviewWindow, theme: Theme) -> Result<(),
 fn default_app(app: State<App>, choose: bool) -> Result<(), String> {
     if choose {
         // If this fails, nothing was chosen, and the question has to come again.
-        open_in_windows(defaults::PAGE)?;
+        open_in_windows(&defaults::page(defaults::app_id().as_deref()))?;
     }
     app.session.asked();
     // If this can't be saved, the question comes once more. That is no reason to complain.
@@ -399,6 +399,10 @@ fn main() {
             Ok(first) => gathering = first,
             Err(_) => {} // better one window for each than none
         }
+    }
+    if browser::is_missing() {
+        browser::say_missing();
+        return;
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use zipit_core::names::from_shell;
+use zipit_shell::list;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Start {
@@ -48,7 +49,13 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Start {
         let path = from_shell(path.into());
         std::path::absolute(&path).unwrap_or(path)
     };
-    let paths = args.map(full);
+    // The menu of the version in the Store has them all in one file.
+    let listed = option.is_some().then(|| args.next_if(|arg| arg == "--list")).flatten();
+    let paths: Vec<_> = match listed {
+        Some(_) => args.next().and_then(|file| list::take(file.as_ref()).ok()).unwrap_or_default(),
+        None => args.map(PathBuf::from).collect(),
+    };
+    let paths = paths.into_iter().map(|path| full(path.into()));
     match option.as_ref().map(|option| option.to_str()) {
         None => some(paths.collect(), Start::Open),
         Some(Some("--pack")) => some(paths.collect(), Start::Pack),
@@ -91,6 +98,24 @@ mod tests {
         assert_eq!(start(&["--pack-zip", r"C:\a b\ü.zipit"]), Start::PackZip(all.clone()));
         assert_eq!(start(&["--test", r"C:\a b\ü.zipit"]), Start::Test(all.clone()));
         assert_eq!(start(&["--checksum", r"C:\a b\ü.zipit"]), Start::Checksum(all));
+    }
+
+    #[test]
+    fn many_files_come_in_a_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [PathBuf::from(r"C:\a b\ü.zipit"), PathBuf::from(r"D:\-x")];
+        for (option, expected) in [
+            ("--pack", Start::Pack(paths.to_vec())),
+            ("--extract-here", Start::ExtractHere(paths.to_vec())),
+        ] {
+            let file = list::write(dir.path(), &paths).unwrap();
+            assert_eq!(start(&[option, "--list", file.to_str().unwrap()]), expected);
+            assert!(!file.exists());
+            // It is gone now.
+            assert_eq!(start(&[option, "--list", file.to_str().unwrap()]), Start::Empty);
+        }
+        assert_eq!(start(&["--pack", "--list"]), Start::Empty);
+        assert_eq!(start(&["--list", r"C:\a"]), Start::Empty);
     }
 
     #[test]

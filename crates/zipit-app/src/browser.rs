@@ -5,15 +5,16 @@ use std::ptr;
 use std::sync::mpsc;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions,
+    CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
+    ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2EnvironmentCompletedHandler, Error,
     wait_with_pump,
 };
-use windows_core::{HSTRING, PCWSTR};
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows_core::{HSTRING, PCWSTR, PWSTR};
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
 
 /// By itself it asks Microsoft for settings, tries encrypted DNS and looks for a proxy. The
 /// last line is a second lock, because it leaves no name that could be found. The features
@@ -33,6 +34,39 @@ fn for_tests() -> (Option<String>, Option<std::path::PathBuf>) {
     }
     let folder = std::env::var_os("ZIPIT_TEST_BROWSER_FOLDER").map(Into::into);
     (std::env::var("ZIPIT_TEST_BROWSER").ok(), folder)
+}
+
+/// Windows 11 always has it. On Windows 10 the installer fetches it, but the version from the
+/// Store can't.
+pub fn is_missing() -> bool {
+    if cfg!(debug_assertions) && std::env::var_os("ZIPIT_TEST_NO_BROWSER").is_some() {
+        return true;
+    }
+    let mut version = PWSTR::null();
+    // SAFETY: Windows writes the address of a new text there, which is freed once.
+    unsafe {
+        let found = GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version);
+        let missing = found.is_err() || version.is_null();
+        CoTaskMemFree(version.0.cast());
+        missing
+    }
+}
+
+const MISSING: &str = "zipit needs Microsoft Edge WebView2 to show its window, and this PC \
+    doesn't have it.\n\nYou can get it from Microsoft for free:\n\
+    https://go.microsoft.com/fwlink/p/?LinkId=2124703";
+
+/// A plain message of Windows, because there can't be a window of zipit.
+pub fn say_missing() {
+    if cfg!(debug_assertions)
+        && let Some(file) = std::env::var_os("ZIPIT_TEST_NO_BROWSER")
+    {
+        std::fs::write(file, MISSING).unwrap();
+        return;
+    }
+    let (text, title) = (HSTRING::from(MISSING), HSTRING::from("zipit"));
+    // SAFETY: both texts end with a zero and outlive the call.
+    unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONINFORMATION) };
 }
 
 /// `folder` is for its cache. Waits until the component is ready, as Tauri itself would.

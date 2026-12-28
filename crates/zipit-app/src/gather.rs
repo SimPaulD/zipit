@@ -6,15 +6,15 @@
 //! lock, so a note left at the last moment is never lost.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use std::{process, thread};
+
+use zipit_shell::list;
 
 pub struct Gathering {
     folder: PathBuf,
@@ -126,21 +126,13 @@ fn try_lock(folder: &Path) -> io::Result<Option<File>> {
 fn leave_note(folder: &Path, paths: &[PathBuf]) -> io::Result<()> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let name = format!("{}-{}", process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-    let mut text = Vec::new();
-    for path in paths {
-        // Zero can't be part of a name.
-        text.extend(path.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
-    }
     let unfinished = folder.join(&name);
-    fs::write(&unfinished, text)?;
+    fs::write(&unfinished, list::encode(paths))?;
     fs::rename(unfinished, folder.join(name).with_extension(NOTE))
 }
 
 fn read_note(note: &Path) -> io::Result<Vec<PathBuf>> {
-    let text = fs::read(note)?;
-    let text: Vec<_> = text.as_chunks().0.iter().map(|two| u16::from_le_bytes(*two)).collect();
-    let paths = text.split(|letter| *letter == 0).filter(|path| !path.is_empty());
-    Ok(paths.map(|path| OsString::from_wide(path).into()).collect())
+    Ok(list::decode(&fs::read(note)?))
 }
 
 const NOTE: &str = "note";

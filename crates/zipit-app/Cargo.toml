@@ -22,8 +22,14 @@ tauri-plugin-dialog.workspace = true
 tauri-plugin-opener.workspace = true
 webview2-com.workspace = true
 windows-core.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_System_Registry"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
 zipit-core.workspace = true
+zipit-shell.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
