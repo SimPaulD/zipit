@@ -189,7 +189,9 @@ function Uninstall-App($options) {
 if (Test-Path $app) { throw "$app already exists. Uninstall zipit first." }
 if (Test-Path $settings) { throw "$settings already exists. This check would delete it." }
 if (Get-Process zipit-app -ErrorAction SilentlyContinue) { throw 'zipit is running. Close it first.' }
+# Its full name, because the temporary folder may have a short one like RUNNER~1.
 New-Item -ItemType Directory $work | Out-Null
+$work = (Get-Item $work).FullName
 try {
     $before = @(Get-State); $handlers = @(Get-Handlers)
     Write-Line "before: $($before.Count) lines"

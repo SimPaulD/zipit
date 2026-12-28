@@ -131,6 +131,8 @@ Var ZipitOlderApp
   !insertmacro ZIPIT_REMOVE_MENU "${ZIPIT_CLASSES}\*" "zipit.checksum"
   !insertmacro ZIPIT_REMOVE_MENUS "zipit"
   !insertmacro ZIPIT_EACH_TYPE ZIPIT_REMOVE_TYPE
+  ; On a new PC, nobody had entries here before.
+  DeleteRegKey /ifempty HKCU "${ZIPIT_FILES}"
   DeleteRegValue HKCU "Software\RegisteredApplications" "zipit"
   DeleteRegKey HKCU "${ZIPIT_ABOUT}"
 
