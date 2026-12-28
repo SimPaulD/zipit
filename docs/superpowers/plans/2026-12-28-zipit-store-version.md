@@ -38,7 +38,7 @@ Both can be installed at the same time. Each then has its own menu entries, whic
 ## What only the user can do
 
 1. Open the free account for individual developers at storedeveloper.microsoft.com. Microsoft wants to see an identity card and a selfie. Nobody else may do this, and none of it is ever sent through this project.
-2. Choose the public name. The plan assumes "SimPaulD".
+2. Choose the public name. It is "BMC Studio".
 3. Reserve the app's name. "zipit" may be taken. Then the Store entry is called "zipit archiver", and the app itself stays "zipit".
 4. Press the last button that submits the app.
 
@@ -46,7 +46,7 @@ Both can be installed at the same time. Each then has its own menu entries, whic
 
 ## Global constraints
 
-- Nothing about the author becomes public except "SimPaulD" and the address of the project on GitHub.
+- Nothing about the author becomes public except "SimPaulD", "BMC Studio" and the address of the project on GitHub.
 - Nothing is installed on the author's PC. Packages are installed and tested on GitHub's machines.
 - The GitHub version keeps working exactly as before. Its tests stay as they are.
 - Only open-source libraries that `about.toml` allows.

@@ -1,11 +1,11 @@
 # What the Microsoft Store shows and asks
 
-To be copied into Partner Center. Nothing here names the author beyond "SimPaulD".
+To be copied into Partner Center. The only names in it are "BMC Studio" and "SimPaulD".
 
 | Field | Text |
 |---|---|
 | Name | zipit archiver ("zipit" was taken) |
-| Publisher | SimPaulD |
+| Publisher | BMC Studio |
 | Category | Utilities & tools, File managers |
 | Price | Free, no purchases |
 | Privacy policy | https://github.com/SimPaulD/zipit/blob/main/docs/privacy.md |
