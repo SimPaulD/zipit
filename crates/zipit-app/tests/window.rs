@@ -1719,7 +1719,8 @@ fn pictures() {
     let app = App::start(dir.path(), &[dir.archive().as_ref()]);
     app.wait("document.querySelectorAll('#files > *').length === 4");
     let screens = [
-        ("open", ""),
+        // Not where this test really is, because the pictures are shown to others.
+        ("open", r"hear({ is: 'open', title: 'MyGame.zipit', about: '5 files, 125 MB when extracted', dest: 'D:\\Games\\MyGame', action: 'Extract all', lock: 'none', wrong: false })"),
         ("picked", "files.children[0].querySelector('.tick').click(); files.children[2].querySelector('.tick').click();
                     files.children[1].ariaChecked = 'mixed'"),
         ("renaming", "files.children[3].querySelector('.tick').click(); editName(files.children[3])"),
