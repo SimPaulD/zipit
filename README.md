@@ -10,7 +10,7 @@ Free and open source. No ads, no accounts, no tracking.
 
 ![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-2D5BEB) ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-B7410E) [![MIT licence](https://img.shields.io/badge/licence-MIT-2EA44F)](LICENSE)
 
-[What it can do](#what-it-can-do) · [Formats](#formats) · [Speed](#how-it-compares) · [Get it](#get-it) · [Command line](#command-line)
+[What it can do](#what-it-can-do) · [Formats](#formats) · [Get it](#get-it) · [Command line](#command-line)
 
 <img src="docs/pictures/banner.png" alt="Three windows of zipit in different colour themes: packing a folder, choosing options, and an open archive">
 
@@ -47,24 +47,6 @@ Free and open source. No ads, no accounts, no tracking.
 | **Create** | `.zipit` `.zip` `.7z` `.tar` `.tar.gz` `.tar.bz2` `.tar.xz` `.tar.zst`, and single files as `.gz` `.bz2` `.xz` `.zst` |
 | **Open** | All of these, and `.rar` `.iso` `.cab` `.wim` `.arj` `.lzh` `.cpio` `.deb` `.rpm` `.lz4` `.br` `.lz` `.lzma` `.Z` |
 | **Change** | `.zipit` `.zip` `.7z` and `.tar` files |
-
-## How it compares
-
-A `.zipit` in Balanced, compared with a `.7z` of NanaZip 7.0 at its normal level. Smaller is better:
-
-| Folder | | zipit | NanaZip |
-|---|---|---|---|
-| **A game world**, 833 MB | Size | **69.0 MB** | 87.4 MB |
-| | Packing | **11 s** | 35 s |
-| | Extracting | **1.5 s** | 2.0 s |
-| **A web project** with music and pictures, 358 MB | Size | **141.3 MB** | 145.2 MB |
-| | Packing | **14 s** | 66 s |
-| | Extracting | 15.0 s | **12.2 s** |
-| **An installed program**, 958 MB | Size | 347.0 MB | **313.1 MB** |
-| | Packing | **49 s** | 136 s |
-| | Extracting | **7.6 s** | 9.9 s |
-
-zipit isn't better at everything. Thousands of small files take longer to extract, programs become larger, and creating `.7z` files is slower. These numbers are from one PC in December 2026. Here are all of them: [`.zipit`](docs/benchmarks/2026-12-stage-1.md), [opening other types](docs/benchmarks/2026-12-stage-2b.md), [creating other types](docs/benchmarks/2026-12-stage-2c.md).
 
 ## Get it
 
